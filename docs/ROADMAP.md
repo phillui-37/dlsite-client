@@ -20,7 +20,7 @@ Post-M6 enhancement backlog. Each item is scoped as an independent slice to upda
   - Add per-field debounce and inline localized validation errors for concurrency / rate limit / proxy URL.
 - **Verify:** Headless UI tests for confirm accept/cancel on uninstall + corrupt redownload, folder picker wiring, and invalid settings input retention.
 
-### R2. Search by work ID (`RJ`/`BJ`/`VJ`) + Japanese kana collation — `planned`
+### R2. Search by work ID (`RJ`/`BJ`/`VJ`) + Japanese kana collation — `done`
 - **Problem:** Library search only matches `WorkName` and `MakerName` (typing an RJ code finds nothing), and sorting uses ordinal comparison instead of `ja-JP` kana collation.
 - **Scope:**
   - Include `Workno` (and optionally cached tags) in `LibraryService.Query` search matching.

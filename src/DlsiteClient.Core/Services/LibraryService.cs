@@ -567,7 +567,7 @@ public sealed class LibraryService
         if (!string.IsNullOrWhiteSpace(search))
         {
             var s = search.Trim();
-            q = q.Where(w => Fuzzy(w.WorkName, s) || Fuzzy(w.MakerName, s));
+            q = q.Where(w => Fuzzy(w.WorkName, s) || Fuzzy(w.MakerName, s) || Fuzzy(w.Workno, s));
         }
         if (!string.IsNullOrWhiteSpace(tagFilter))
         {
@@ -585,9 +585,14 @@ public sealed class LibraryService
         return q.ToList();
     }
 
-    public static bool Fuzzy(string haystack, string needle)
+    /// <summary>Japanese (ja-JP) case-insensitive comparer for kana-aware title and maker sorting.</summary>
+    public static readonly StringComparer JapaneseComparer =
+        StringComparer.Create(CultureInfo.GetCultureInfo("ja-JP"), ignoreCase: true);
+
+    public static bool Fuzzy(string? haystack, string needle)
     {
         if (string.IsNullOrEmpty(needle)) return true;
+        if (string.IsNullOrEmpty(haystack)) return false;
         if (haystack.Contains(needle, StringComparison.OrdinalIgnoreCase)) return true;
         // simple subsequence fuzzy
         var hi = 0;

@@ -294,11 +294,27 @@ let private viewCore (sharedState: LibraryViewState option) (onOpenDetail: strin
         let worksRaw = queryWorks ()
 
         let works =
-            let keyed = worksRaw |> List.map (fun w -> sortKey state.SortCol w, w)
-            let ordered =
-                if state.SortAsc then keyed |> List.sortBy fst
-                else keyed |> List.sortByDescending fst
-            ordered |> List.map snd
+            match state.SortCol with
+            | Title | Maker ->
+                let comparer = LibraryService.JapaneseComparer
+                let primary (w: WorkItem) = if state.SortCol = Title then w.WorkName else w.MakerName
+                worksRaw |> List.sortWith (fun a b ->
+                    let d =
+                        if state.SortAsc then comparer.Compare(primary a, primary b)
+                        else comparer.Compare(primary b, primary a)
+                    if d <> 0 then d
+                    elif state.SortCol = Maker then
+                        let titleCmp = comparer.Compare(a.WorkName, b.WorkName)
+                        if titleCmp <> 0 then titleCmp
+                        else StringComparer.OrdinalIgnoreCase.Compare(a.Workno, b.Workno)
+                    else
+                        StringComparer.OrdinalIgnoreCase.Compare(a.Workno, b.Workno))
+            | _ ->
+                let keyed = worksRaw |> List.map (fun w -> sortKey state.SortCol w, w)
+                let ordered =
+                    if state.SortAsc then keyed |> List.sortBy fst
+                    else keyed |> List.sortByDescending fst
+                ordered |> List.map snd
 
         let updatableCount =
             works |> List.sumBy (fun w -> if w.HasUpdate then 1 else 0)

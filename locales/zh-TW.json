@@ -35,7 +35,7 @@
   "auth.queuePaused": "已暫停下載佇列",
   "library.filters": "篩選與顯示設定",
   "library.filters.count": "篩選條件 ({0})",
-  "library.search": "以標題、製作單位搜尋",
+  "library.search": "以標題、製作單位或作品編號搜尋",
   "library.filter.all": "全部",
   "library.filter.games": "遊戲",
   "library.filter.images": "圖像",

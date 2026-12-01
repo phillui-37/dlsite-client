@@ -331,6 +331,20 @@ var tagWorks = new[] {
 };
 db.UpsertWorks(tagWorks);
 var tagLibrary = new LibraryService(db, tagApi, new AuthSession(tagApi,new EmptyCredentials(),NullLogger<AuthSession>.Instance),tagSettings,NullLogger<LibraryService>.Instance);
+var idWorks = new[] {
+    new WorkItem { Workno="RJ87654321", WorkName="First", MakerName="Studio" },
+    new WorkItem { Workno="BJ87654322", WorkName="Second", MakerName="Studio" },
+    new WorkItem { Workno="VJ87654323", WorkName="Third", MakerName="Studio" }
+};
+db.UpsertWorks(idWorks);
+tagLibrary.Reload();
+foreach (var idWork in idWorks)
+    Check(tagLibrary.Query(MediaFilter.All, "  " + idWork.Workno.ToLowerInvariant() + "  ", false, false, false, null).Any(w => w.Workno == idWork.Workno), "work number search finds " + idWork.Workno + " case insensitively");
+Check(tagLibrary.Query(MediaFilter.All, "87654322", false, false, false, null).Select(w => w.Workno).SequenceEqual(new[] { "BJ87654322" }), "partial numeric work ID search matches BJ87654322");
+Check(tagLibrary.Query(MediaFilter.All, "RJ00000000", false, false, false, null).Count == 0, "non-existent work ID search returns no matches");
+Check(LibraryService.JapaneseComparer.Compare("アヒル", "いう") < 0, "ja-JP comparer orders katakana ア before hiragana い (unlike ordinal)");
+Check(LibraryService.JapaneseComparer.Compare("がっこう", "さくら") < 0, "ja-JP comparer orders voiced kana が before さ");
+Check(LibraryService.JapaneseComparer.Compare("alpha", "Beta") < 0, "ja-JP comparer sorts ASCII case insensitively");
 await tagLibrary.EnsureTagsAsync("TAGAPI");
 Check(LibraryService.ParseTags(db.GetWork("TAGAPI")!.TagsJson).SequenceEqual(new[]{"school"}), "store-section product.json genres are cached");
 Check(db.GetWork("TAGAPI")!.InstallPath==install && db.GetWork("TAGAPI")!.IsDownloaded, "tag save preserves install state");

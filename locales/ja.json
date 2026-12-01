@@ -35,7 +35,7 @@
   "auth.queuePaused": "ダウンロードを一時停止しました",
   "library.filters": "絞り込み・表示設定",
   "library.filters.count": "絞り込み ({0})",
-  "library.search": "タイトル・制作元で検索",
+  "library.search": "タイトル・制作元・作品番号で検索",
   "library.filter.all": "すべて",
   "library.filter.games": "ゲーム",
   "library.filter.images": "画像",
