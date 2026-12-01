@@ -194,5 +194,10 @@
   "library.sort.asc": "遞增",
   "library.sort.desc": "遞減",
   "library.uninstallFailed": "部分作品解除安裝失敗，檔案可能正在使用中。",
-  "library.syncFailed": "無法同步媒體庫，請檢查網路與登入狀態。"
+  "library.syncFailed": "無法同步媒體庫，請檢查網路與登入狀態。",
+  "settings.validation.folderRequired": "請輸入資料夾路徑。",
+  "settings.validation.maxDownloads": "請輸入 1 到 16 的整數。",
+  "settings.validation.maxExtracts": "請輸入 1 到 8 的整數。",
+  "settings.validation.rateLimit": "請輸入 0 以上的數值。",
+  "settings.validation.proxyUrl": "請輸入有效的代理伺服器 URL（例如 http://host:port）。"
 }

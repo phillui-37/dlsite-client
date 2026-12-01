@@ -435,15 +435,6 @@ public sealed class LinuxShell : IShell
 
     public void OpenUrl(string url) => XdgOpen(url);
 
-    public bool Confirm(string message, string title)
-    {
-        if (TryZenity(message, title, out var z)) return z;
-        if (TryKDialog(message, title, out var k)) return k;
-        // Headless / no dialog helper: refuse destructive confirm by default.
-        Console.Error.WriteLine($"[{title}] {message} (assumed No — install zenity/kdialog for prompts)");
-        return false;
-    }
-
     private static void XdgOpen(string target)
     {
         try
@@ -459,52 +450,6 @@ public sealed class LinuxShell : IShell
         catch
         {
             /* ignore */
-        }
-    }
-
-    private static bool TryZenity(string message, string title, out bool yes)
-    {
-        yes = false;
-        try
-        {
-            using var p = LinuxHostEnvironment.Start(new ProcessStartInfo
-            {
-                FileName = "zenity",
-                ArgumentList = { "--question", "--title", title, "--text", message },
-                UseShellExecute = false,
-                CreateNoWindow = true
-            });
-            if (p is null) return false;
-            p.WaitForExit(120_000);
-            yes = p.ExitCode == 0;
-            return true;
-        }
-        catch
-        {
-            return false;
-        }
-    }
-
-    private static bool TryKDialog(string message, string title, out bool yes)
-    {
-        yes = false;
-        try
-        {
-            using var p = LinuxHostEnvironment.Start(new ProcessStartInfo
-            {
-                FileName = "kdialog",
-                ArgumentList = { "--title", title, "--yesno", message },
-                UseShellExecute = false,
-                CreateNoWindow = true
-            });
-            if (p is null) return false;
-            p.WaitForExit(120_000);
-            yes = p.ExitCode == 0;
-            return true;
-        }
-        catch
-        {
-            return false;
         }
     }
 }

@@ -246,9 +246,6 @@ public sealed class WindowsStartupRegistration : IStartupRegistration
 [SupportedOSPlatform("windows")]
 public sealed class WindowsShell : IShell
 {
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    private static extern int MessageBoxW(IntPtr hWnd, string text, string caption, uint type);
-
     public void OpenFolder(string path)
     {
         Directory.CreateDirectory(path);
@@ -257,7 +254,4 @@ public sealed class WindowsShell : IShell
 
     public void OpenUrl(string url) =>
         Process.Start(new ProcessStartInfo { FileName = url, UseShellExecute = true });
-
-    public bool Confirm(string message, string title) =>
-        MessageBoxW(IntPtr.Zero, message, title, 0x4u | 0x20u) == 6; // MB_YESNO | MB_ICONQUESTION → IDYES
 }

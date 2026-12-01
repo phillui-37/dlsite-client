@@ -12,7 +12,7 @@ Post-M6 enhancement backlog. Each item is scoped as an independent slice to upda
 
 ## Tier 1 — High-Impact Differentiators (Steam Deck & Core UX)
 
-### R1. In-app confirmation dialog + Settings ergonomics (P1 debt) — `planned`
+### R1. In-app confirmation dialog + Settings ergonomics (P1 debt) — `done`
 - **Problem:** `LinuxShell.Confirm` silently returns `false` on SteamOS/Arch without `zenity`/`kdialog`, making Uninstall and Corrupt Redownload fail silently. Settings uses raw path textboxes (no folder picker), silent numeric clamping, and one shared debounce across unrelated fields.
 - **Scope:**
   - Replace OS confirm dialogs with an in-app Avalonia modal confirm dialog (`Window.ShowDialog`) usable on Windows and Linux/SteamOS.

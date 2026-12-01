@@ -149,6 +149,7 @@ class LintAndArchitectureContracts(unittest.TestCase):
         """ADR-013 / ADR-016: Views, OAuthLogin, and ThumbCache must never block the Avalonia UI thread."""
         banned = re.compile(r"\.GetResult\s*\(|\.Wait\s*\(|\bThread\.Sleep\b")
         targets = list((APP_SRC / "Views").rglob("*.fs")) + [
+            APP_SRC / "Dialogs.fs",
             APP_SRC / "OAuthLogin.fs",
             APP_SRC / "ThumbCache.fs",
         ]

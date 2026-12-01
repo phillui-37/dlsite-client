@@ -57,13 +57,10 @@ type UiCredentials() =
 
 type RecordingShell() =
     let mutable opened = ""
-    let mutable confirmResult = false
     member _.Opened = opened
-    member _.ConfirmResult with get() = confirmResult and set v = confirmResult <- v
     interface IShell with
         member _.OpenFolder path = opened <- path
         member _.OpenUrl _ = ()
-        member _.Confirm(_,_) = confirmResult
 let screenshotDirectory = Environment.GetEnvironmentVariable("DLSITE_UI_SCREENSHOTS")
 AppBuilder.Configure<App>().UseSkia().WithInterFont().UseHeadless(AvaloniaHeadlessPlatformOptions(UseHeadlessDrawing = false)).SetupWithoutStarting() |> ignore
 let root = Path.Combine(Path.GetTempPath(), "dlsite-library-ui-" + Guid.NewGuid().ToString("N"))
@@ -105,6 +102,7 @@ Services.shared <- Some {
     Launcher = provider.GetRequiredService<LauncherService>(); Paths = paths
     Protocol = LinuxProtocolHandler(); Startup = LinuxStartupRegistration(); Shell = provider.GetRequiredService<IShell>(); LocalesDir = Path.GetFullPath "locales" }
 let window = Window(Width = 1600., Height = 1000.)
+Dialogs.setDefaultOwner (Some window)
 window.Content <- Views.LibraryView.view ignore ignore
 window.Show()
 let pump () =
@@ -424,14 +422,37 @@ assertUi (headingExists "downloads.upNext" 3 && headingExists "downloads.complet
 assertUi (not (resumeAllBtn().IsEnabled)) "Resume all disables with nothing paused or failed"
 click (byLabel "downloads.openLibrary")
 assertUi ((provider.GetRequiredService<IShell>() :?> RecordingShell).Opened = settings.Current.LibraryDirectory) "completed row opens the configured library directory"
+let waitConfirmDialog () =
+    let mutable tries = 0
+    while Dialogs.activeConfirmDialog.IsNone && tries < 30 do
+        pump (); tries <- tries + 1
+    match Dialogs.activeConfirmDialog with
+    | Some dlg -> dlg
+    | None -> failwith "Expected in-app confirmation dialog to open"
+let clickConfirmDialogButton (dlg: Window) (btnName: string) =
+    let btn =
+        dlg.GetLogicalDescendants()
+        |> Seq.choose (function :? Button as b when b.Name = btnName -> Some b | _ -> None)
+        |> Seq.head
+    btn.RaiseEvent(RoutedEventArgs(Button.ClickEvent))
+    let mutable tries = 0
+    while Dialogs.activeConfirmDialog.IsSome && tries < 30 do
+        pump (); tries <- tries + 1
+
 click (byLabel "downloads.redownload")
-pump ()
-assertUi ((dbJobs () |> List.find (fun j -> j.Workno = "RJ904")).State = DownloadJobState.CorruptArchive) "corrupt redownload waits for confirmation"
+let redownloadDlgCancel = waitConfirmDialog ()
+assertUi (redownloadDlgCancel.Title = Localization.t "downloads.redownload") "corrupt redownload opens in-app confirmation dialog"
+clickConfirmDialogButton redownloadDlgCancel "confirm-cancel"
+assertUi ((dbJobs () |> List.find (fun j -> j.Workno = "RJ904")).State = DownloadJobState.CorruptArchive) "cancelling corrupt redownload confirm keeps job CorruptArchive"
+click (byLabel "downloads.redownload")
+let redownloadDlgAccept = waitConfirmDialog ()
+clickConfirmDialogButton redownloadDlgAccept "confirm-yes"
+assertUi ((dbJobs () |> List.find (fun j -> j.Workno = "RJ904")).State = DownloadJobState.Queued) "accepting corrupt redownload confirm requeues corrupt job"
 click (byLabel "downloads.clearAll")
 pump ()
 assertUi (headingExists "downloads.completed" 0) "clear completed empties the Completed card"
 assertUi (descendants () |> List.filter (function :? TextBlock as tb -> tb.Text = Localization.t "downloads.empty" | _ -> false) |> List.length = 2) "cleared sections show the localized empty state"
-assertUi (List.length (dbJobs ()) = 3) "clear completed persists the removal"
+assertUi (List.length (dbJobs ()) = 4) "clear completed persists the removal"
 
 // Regression: paging past page 2 (including when catalog grows after initial mount) and
 // preserving Library filters, search, sort, page, and disclosure across page transitions
@@ -622,6 +643,110 @@ langComboBack.SelectedItem <- Localization.t "settings.language.ja"; pump ()
 assertUi (settings.Current.UiLocale = "ja" && settings.Current.ApiLocale = "ja_JP")
     "SettingsView switches back to ja locale cleanly"
 
+// E2E UI (R1): SettingsView folder picker wiring, invalid input retention, inline validation, and independent per-field debounce.
+let pickedLibDir = Path.Combine(root, "picked-library")
+let pickedLogDir = Path.Combine(root, "picked-logs")
+Directory.CreateDirectory pickedLibDir |> ignore
+Directory.CreateDirectory pickedLogDir |> ignore
+let byName name =
+    descendants () |> List.pick (function :? Control as c when c.Name = name -> Some c | _ -> None)
+let textBoxByName name = byName name :?> TextBox
+let buttonByName name = byName name :?> Button
+
+Dialogs.pickFolderOverride <- Some (fun _ _ -> Task.FromResult(Some pickedLibDir))
+click (buttonByName "browse-library")
+pump ()
+assertUi ((textBoxByName "settings-library-folder").Text = pickedLibDir && settings.Current.LibraryDirectory = pickedLibDir)
+    "SettingsView library folder picker updates input and persists immediately"
+
+let cacheBeforeCancel = settings.Current.CacheDirectory
+Dialogs.pickFolderOverride <- Some (fun _ _ -> Task.FromResult(None))
+click (buttonByName "browse-cache")
+pump ()
+assertUi (settings.Current.CacheDirectory = cacheBeforeCancel)
+    "SettingsView folder picker cancellation preserves existing cache directory"
+
+Dialogs.pickFolderOverride <- Some (fun _ _ -> Task.FromResult(Some pickedLogDir))
+click (buttonByName "browse-log")
+pump ()
+assertUi ((textBoxByName "settings-log-folder").Text = pickedLogDir && settings.Current.LogDirectory = pickedLogDir)
+    "SettingsView log folder picker updates input and persists immediately"
+Dialogs.pickFolderOverride <- None
+
+let prevMaxDl = settings.Current.MaxConcurrentDownloads
+let prevMaxEx = settings.Current.MaxConcurrentExtracts
+let prevRate = settings.Current.RateLimitMBps
+let prevProxyUrl = settings.Current.ProxyUrl
+
+(textBoxByName "settings-max-downloads").Text <- "0"; pump ()
+(textBoxByName "settings-max-extracts").Text <- "99"; pump ()
+(textBoxByName "settings-rate-limit").Text <- "-5"; pump ()
+(textBoxByName "settings-proxy-url").Text <- "not-a-url"; pump ()
+assertUi ((textBoxByName "settings-max-downloads").Text = "0" && textExists (fun s -> s = Localization.t "settings.validation.maxDownloads"))
+    "SettingsView retains invalid max downloads input and displays localized error"
+assertUi ((textBoxByName "settings-max-extracts").Text = "99" && textExists (fun s -> s = Localization.t "settings.validation.maxExtracts"))
+    "SettingsView retains invalid max extracts input and displays localized error"
+assertUi ((textBoxByName "settings-rate-limit").Text = "-5" && textExists (fun s -> s = Localization.t "settings.validation.rateLimit"))
+    "SettingsView retains invalid rate limit input and displays localized error"
+assertUi ((textBoxByName "settings-proxy-url").Text = "not-a-url" && textExists (fun s -> s = Localization.t "settings.validation.proxyUrl"))
+    "SettingsView retains invalid custom proxy URL and displays localized error"
+Thread.Sleep 480
+pump ()
+assertUi (settings.Current.MaxConcurrentDownloads = prevMaxDl
+          && settings.Current.MaxConcurrentExtracts = prevMaxEx
+          && Math.Abs(settings.Current.RateLimitMBps - prevRate) < 0.0001
+          && settings.Current.ProxyUrl = prevProxyUrl)
+    "SettingsView does not silently clamp or persist invalid settings"
+
+// Per-field debounce: editing all four fields within the debounce window persists every field without cancelling earlier ones.
+(textBoxByName "settings-max-downloads").Text <- "4"; pump ()
+(textBoxByName "settings-max-extracts").Text <- "2"; pump ()
+(textBoxByName "settings-rate-limit").Text <- "12.5"; pump ()
+(textBoxByName "settings-proxy-url").Text <- "http://127.0.0.1:8080"; pump ()
+assertUi (not (textExists (fun s -> s = Localization.t "settings.validation.maxDownloads"))
+          && not (textExists (fun s -> s = Localization.t "settings.validation.maxExtracts"))
+          && not (textExists (fun s -> s = Localization.t "settings.validation.rateLimit"))
+          && not (textExists (fun s -> s = Localization.t "settings.validation.proxyUrl")))
+    "SettingsView clears inline validation errors once valid values are entered"
+Thread.Sleep 520
+pump ()
+assertUi (settings.Current.MaxConcurrentDownloads = 4
+          && settings.Current.MaxConcurrentExtracts = 2
+          && Math.Abs(settings.Current.RateLimitMBps - 12.5) < 0.0001
+          && settings.Current.ProxyUrl = "http://127.0.0.1:8080")
+    "SettingsView per-field debounce persists concurrent edits across independent fields"
+
+// Reset proxy mode to off so subsequent tests stay clean.
+let proxyOffCombo = comboContaining (Localization.t "settings.proxy.off")
+proxyOffCombo.SelectedItem <- Localization.t "settings.proxy.off"; pump ()
+
+// E2E UI (R1): In-app confirmation dialog for uninstall — Cancel preserves install, Yes deletes it.
+let uninstDir = Path.Combine(root, "confirm-uninstall-game")
+Directory.CreateDirectory uninstDir |> ignore
+File.WriteAllText(Path.Combine(uninstDir, "Game.exe"), "ok")
+let uninstWork = WorkItem(Workno = "RJ_UNINST", WorkName = "UNINST-WORK", MakerName = "MakerU", IsDownloaded = true, InstallPath = uninstDir)
+db.UpsertWorks [ uninstWork ]
+library.Reload()
+window.Content <- Views.LibraryView.view ignore ignore
+pump ()
+let uninstSearch = descendants () |> List.pick (function :? TextBox as tb when string tb.PlaceholderText = Localization.t "library.search" -> Some tb | _ -> None)
+uninstSearch.Text <- "UNINST-WORK"; pump ()
+let uninstCheck = descendants () |> List.pick (function :? CheckBox as cb when cb.Content = null -> Some cb | _ -> None)
+userToggle uninstCheck
+click (byLabel "library.action.uninstall")
+let uninstDlgCancel = waitConfirmDialog ()
+assertUi (uninstDlgCancel.Title = Localization.t "library.action.uninstall") "batch uninstall opens in-app confirmation dialog"
+clickConfirmDialogButton uninstDlgCancel "confirm-cancel"
+assertUi (db.GetWork("RJ_UNINST").IsDownloaded && Directory.Exists uninstDir) "cancelling uninstall confirm preserves installed work and folder"
+click (byLabel "library.action.uninstall")
+let uninstDlgAccept = waitConfirmDialog ()
+clickConfirmDialogButton uninstDlgAccept "confirm-yes"
+let mutable uninstTries = 0
+while db.GetWork("RJ_UNINST").IsDownloaded && uninstTries < 30 do
+    pump (); uninstTries <- uninstTries + 1
+assertUi (not (db.GetWork("RJ_UNINST").IsDownloaded) && not (Directory.Exists uninstDir))
+    "accepting uninstall confirm removes installed folder and clears installed state"
+
 // E2E UI: Protocol deep-link (pendingPlayWorkno) routes MainView -> DetailView multi-exe picker -> launches chosen exe.
 let multiDir = Path.Combine(root, "multi-exe-game")
 Directory.CreateDirectory multiDir |> ignore
@@ -667,8 +792,6 @@ if OperatingSystem.IsWindows() then
     let lockedWork = WorkItem(Workno = "RJ_LOCKED", WorkName = "LOCKED-WORK", MakerName = "MakerL", IsDownloaded = true, InstallPath = lockedDir)
     db.UpsertWorks [ lockedWork ]
     library.Reload()
-    let shell = provider.GetRequiredService<IShell>() :?> RecordingShell
-    shell.ConfirmResult <- true
     window.Content <- Views.LibraryView.view ignore ignore
     pump ()
     let lockSearch = descendants () |> List.pick (function :? TextBox as tb when string tb.PlaceholderText = Localization.t "library.search" -> Some tb | _ -> None)
@@ -677,13 +800,16 @@ if OperatingSystem.IsWindows() then
     userToggle lockedCheck
     use _lock = new FileStream(lockedExe, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
     click (byLabel "library.action.uninstall")
+    let lockedDlg = waitConfirmDialog ()
+    clickConfirmDialogButton lockedDlg "confirm-yes"
     let mutable errTries = 0
     while not (textExists (fun s -> s = Localization.t "library.uninstallFailed")) && errTries < 30 do
         pump (); errTries <- errTries + 1
     assertUi (textExists (fun s -> s = Localization.t "library.uninstallFailed") && db.GetWork("RJ_LOCKED").IsDownloaded)
         "batch uninstall failure shows localized error and preserves installed state"
-    shell.ConfirmResult <- false
 
+Dialogs.setDefaultOwner None
+Dialogs.pickFolderOverride <- None
 window.Close()
 Services.shared <- None
 provider.DisposeAsync().AsTask().GetAwaiter().GetResult()

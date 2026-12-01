@@ -194,5 +194,10 @@
   "library.sort.asc": "昇順",
   "library.sort.desc": "降順",
   "library.uninstallFailed": "アンインストールに失敗した作品があります。作品フォルダが使用中の可能性があります。",
-  "library.syncFailed": "ライブラリを同期できませんでした。ネットワークとログイン状態を確認してください。"
+  "library.syncFailed": "ライブラリを同期できませんでした。ネットワークとログイン状態を確認してください。",
+  "settings.validation.folderRequired": "フォルダパスを入力してください。",
+  "settings.validation.maxDownloads": "1〜16 の整数を入力してください。",
+  "settings.validation.maxExtracts": "1〜8 の整数を入力してください。",
+  "settings.validation.rateLimit": "0 以上の数値を入力してください。",
+  "settings.validation.proxyUrl": "有効なプロキシ URL（例: http://host:port）を入力してください。"
 }

@@ -70,3 +70,44 @@ let debounce (ms: int) =
                     postUi action
                 with :? OperationCanceledException -> ()
             })
+
+/// Per-field debouncer so editing one field never cancels another field's pending save.
+type FieldDebouncer(ms: int) =
+    let timers = System.Collections.Generic.Dictionary<string, CancellationTokenSource>(StringComparer.Ordinal)
+
+    member _.Cancel(key: string) =
+        match timers.TryGetValue key with
+        | true, c ->
+            timers.Remove key |> ignore
+            c.Cancel()
+            c.Dispose()
+        | _ -> ()
+
+    member this.Schedule(key: string, action: unit -> unit) =
+        this.Cancel key
+        let cts = new CancellationTokenSource()
+        timers.[key] <- cts
+        ignore (
+            task {
+                try
+                    do! Task.Delay(ms, cts.Token)
+                    if not cts.IsCancellationRequested then
+                        postUi (fun () ->
+                            if not cts.IsCancellationRequested then
+                                match timers.TryGetValue key with
+                                | true, current when obj.ReferenceEquals(current, cts) ->
+                                    timers.Remove key |> ignore
+                                    cts.Dispose()
+                                    action ()
+                                | _ -> ())
+                with :? OperationCanceledException -> ()
+            })
+
+    member _.Dispose() =
+        for c in timers.Values do
+            c.Cancel()
+            c.Dispose()
+        timers.Clear()
+
+    interface IDisposable with
+        member this.Dispose() = this.Dispose()

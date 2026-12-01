@@ -193,3 +193,16 @@ MSI tests must not upgrade or remove an installed copy on this PC. Check all rel
 - Grid/hybrid works accept keyboard focus and Enter to open detail. Selection checkboxes have localized accessible names.
 - Bound the settings form width and detail-tag height; keep detail actions spaced and the installed work's Play action primary.
 - Use an indeterminate busy indicator for launch preparation/start. No Material-specific shape is required.
+
+## In-app confirmation and Settings ergonomics (R1)
+
+- Use an in-app Avalonia modal confirmation dialog (`Window.ShowDialog`) on both Windows and Linux/SteamOS for single/batch uninstall, corrupt-archive redownload, and Windows Nest path import. Do not rely on OS `MessageBoxW`, `zenity`, or `kdialog`, and never block the UI thread while awaiting confirmation.
+- Provide native folder pickers (`StorageProvider.OpenFolderPickerAsync`) alongside text inputs for library, cache, and log directories in Settings. Selecting a folder applies immediately; cancelling preserves the current path.
+- Debounce Settings text inputs independently per field so editing one setting never cancels another field's pending write.
+- Validate Settings inputs inline with localized errors instead of silently clamping or persisting invalid values:
+  - Library, cache, and log folders must be non-empty.
+  - Max concurrent downloads: integer `1–16`.
+  - Max concurrent extracts: integer `1–8`.
+  - Rate limit (MB/s): finite number `>= 0`.
+  - Custom proxy URL: valid `http`, `https`, `socks4`, `socks4a`, or `socks5` absolute URI with host when proxy mode is `custom`.
+- Retain invalid user input in the field so the user can edit it; persist only valid values.
