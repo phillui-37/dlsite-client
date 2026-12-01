@@ -10,6 +10,7 @@ open Avalonia.FuncUI.DSL
 open Avalonia.FuncUI.Types
 open DlsiteClient.Core.Models
 open DlsiteClient.App.Localization
+open DlsiteClient.App.Dialogs
 open DlsiteClient.App.Services
 open DlsiteClient.App.Fmt
 open DlsiteClient.App.UiAsync
@@ -31,10 +32,14 @@ let private stateColor (s: DownloadJobState) =
 let private fileName (s: string) =
     if String.IsNullOrEmpty s then "" else s
 
-let private confirmRedownload (svc: AppServices) (workno: string) (bump: unit -> unit) =
-    if svc.Shell.Confirm(t "downloads.corruptArchive", t "downloads.redownload") then
-        svc.Downloads.RequestRedownload workno
-        bump ()
+let private confirmRedownload (source: obj option) (svc: AppServices) (workno: string) (bump: unit -> unit) =
+    runAsync
+        (fun () -> confirmAsync source (t "downloads.corruptArchive") (t "downloads.redownload"))
+        (fun accepted ->
+            if accepted then
+                svc.Downloads.RequestRedownload workno
+                bump ())
+        (fun _ -> ())
 
 let private statusLabel (cached: bool) (j: DownloadJob) =
     match j.State with
@@ -107,7 +112,7 @@ let private jobRow
                             | DownloadJobState.CorruptArchive ->
                                 Button.create [
                                     Button.content (t "downloads.redownload")
-                                    Button.onClick (fun _ -> confirmRedownload svc j.Workno bump)
+                                    Button.onClick (fun e -> confirmRedownload (Some (box e.Source)) svc j.Workno bump)
                                 ]
                             | DownloadJobState.Completed ->
                                 Button.create [

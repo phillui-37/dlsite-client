@@ -1,6 +1,7 @@
 module DlsiteClient.App.Views.SettingsView
 
 open System
+open System.Globalization
 open System.Runtime.InteropServices
 open Avalonia.Controls
 open Avalonia.Layout
@@ -8,6 +9,7 @@ open Avalonia.Media
 open Avalonia.FuncUI
 open Avalonia.FuncUI.DSL
 open Avalonia.FuncUI.Types
+open DlsiteClient.App.Dialogs
 open DlsiteClient.App.Localization
 #if WINDOWS
 open DlsiteClient.App.NestImportPrompt
@@ -62,6 +64,66 @@ let private settingRow (labelKey: string) (control: IView) : IView =
     ]
     :> IView
 
+let private withValidation (errorMessage: string) (control: IView) : IView =
+    if String.IsNullOrEmpty errorMessage then
+        control
+    else
+        StackPanel.create [
+            StackPanel.spacing 4.0
+            StackPanel.children [
+                control
+                TextBlock.create [
+                    TextBlock.text errorMessage
+                    TextBlock.fontSize 12.0
+                    TextBlock.foreground Error
+                    TextBlock.textWrapping TextWrapping.Wrap
+                ]
+            ]
+        ]
+        :> IView
+
+let private validateFolder (raw: string) : Result<string, string> =
+    let trimmed = if isNull raw then "" else raw.Trim()
+    if String.IsNullOrWhiteSpace trimmed then
+        Result.Error (t "settings.validation.folderRequired")
+    else
+        Result.Ok trimmed
+
+let private validateIntRange (minVal: int) (maxVal: int) (errKey: string) (raw: string) : Result<int, string> =
+    let trimmed = if isNull raw then "" else raw.Trim()
+    match Int32.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture) with
+    | true, v when v >= minVal && v <= maxVal -> Result.Ok v
+    | _ -> Result.Error (t errKey)
+
+let private validateRate (raw: string) : Result<double, string> =
+    let trimmed = if isNull raw then "" else raw.Trim()
+    let mutable parsed = 0.0
+    let ok =
+        Double.TryParse(trimmed, NumberStyles.Float, CultureInfo.InvariantCulture, &parsed)
+        || Double.TryParse(trimmed, NumberStyles.Float, CultureInfo.CurrentCulture, &parsed)
+    if ok && Double.IsFinite parsed && parsed >= 0.0 then
+        Result.Ok parsed
+    else
+        Result.Error (t "settings.validation.rateLimit")
+
+let private validateProxyUrl (raw: string) : Result<string, string> =
+    let trimmed = if isNull raw then "" else raw.Trim()
+    let mutable uri: Uri = null
+    let supportedScheme (s: string) =
+        String.Equals(s, "http", StringComparison.OrdinalIgnoreCase)
+        || String.Equals(s, "https", StringComparison.OrdinalIgnoreCase)
+        || String.Equals(s, "socks4", StringComparison.OrdinalIgnoreCase)
+        || String.Equals(s, "socks4a", StringComparison.OrdinalIgnoreCase)
+        || String.Equals(s, "socks5", StringComparison.OrdinalIgnoreCase)
+    if not (String.IsNullOrWhiteSpace trimmed)
+       && Uri.TryCreate(trimmed, UriKind.Absolute, &uri)
+       && not (isNull uri)
+       && supportedScheme uri.Scheme
+       && not (String.IsNullOrWhiteSpace uri.Host) then
+        Result.Ok trimmed
+    else
+        Result.Error (t "settings.validation.proxyUrl")
+
 let view () =
     Component(fun ctx ->
         let svc = get ()
@@ -73,7 +135,7 @@ let view () =
         let locale = ctx.useState s0.UiLocale
         let maxDl = ctx.useState (string s0.MaxConcurrentDownloads)
         let maxEx = ctx.useState (string s0.MaxConcurrentExtracts)
-        let rate = ctx.useState (string s0.RateLimitMBps)
+        let rate = ctx.useState (s0.RateLimitMBps.ToString(CultureInfo.InvariantCulture))
         let proxyMode = ctx.useState s0.ProxyMode
         let proxyUrl = ctx.useState (if isNull s0.ProxyUrl then "" else s0.ProxyUrl)
         let protonPath = ctx.useState (if isNull s0.ProtonPath then "" else s0.ProtonPath)
@@ -82,7 +144,25 @@ let view () =
         let sidInput = ctx.useState ""
         let sidOpen = ctx.useState false
         let busy = ctx.useState false
-        let debounce = debounce 400
+
+        let libErr = ctx.useState ""
+        let cacheErr = ctx.useState ""
+        let logPathErr = ctx.useState ""
+        let maxDlErr = ctx.useState ""
+        let maxExErr = ctx.useState ""
+        let rateErr = ctx.useState ""
+        let proxyErr = ctx.useState ""
+
+        let debouncerState = ctx.useState (lazy (new FieldDebouncer(400)))
+        let debouncer = debouncerState.Current.Value
+        ctx.useEffect (
+            (fun () ->
+                { new IDisposable with
+                    member _.Dispose() =
+                        if debouncerState.Current.IsValueCreated then
+                            debouncerState.Current.Value.Dispose() }),
+            [ EffectTrigger.AfterInit ])
+
         let onLinux = RuntimeInformation.IsOSPlatform OSPlatform.Linux
 
         let persist (mutate: DlsiteClient.Core.Models.AppSettings -> unit) =
@@ -91,20 +171,29 @@ let view () =
         let errMsg (ex: exn) =
             if svc.Auth.NeedsRelogin then t "auth.sessionExpired" else errorText ex
 
-        let applyPaths () =
-            persist (fun s ->
-                s.LibraryDirectory <- lib.Current
-                s.CacheDirectory <- cache.Current)
+        let applyLib (path: string) =
+            persist (fun s -> s.LibraryDirectory <- path)
             runPoolAsyncUnit
                 (fun () -> svc.Library.ReconcileLocalInstallsAsync())
                 (fun () -> ())
                 (fun _ -> ())
 
-        let applyLog () =
-            persist (fun s ->
-                s.LogDirectory <- logPath.Current
-                s.LogLevel <- logLevel.Current)
-            applyLogSettings logPath.Current logLevel.Current
+        let applyCache (path: string) =
+            persist (fun s -> s.CacheDirectory <- path)
+
+        let applyLogDir (path: string) =
+            try
+                persist (fun s -> s.LogDirectory <- path)
+                applyLogSettings path logLevel.Current
+            with ex ->
+                logPathErr.Set (errorText ex)
+
+        let applyLogLevel (level: string) =
+            persist (fun s -> s.LogLevel <- level)
+            try
+                applyLogSettings svc.Settings.Current.LogDirectory level
+            with ex ->
+                logPathErr.Set (errorText ex)
 
         let applyLocale (code: string) =
             locale.Set code
@@ -112,24 +201,21 @@ let view () =
                 s.UiLocale <- code
                 s.ApiLocale <- if code = "zh-TW" then "zh_TW" else "ja_JP")
             globalI18n.Load(code, svc.LocalesDir)
+            if not (String.IsNullOrEmpty libErr.Current) then
+                match validateFolder lib.Current with Result.Error e -> libErr.Set e | Result.Ok _ -> libErr.Set ""
+            if not (String.IsNullOrEmpty cacheErr.Current) then
+                match validateFolder cache.Current with Result.Error e -> cacheErr.Set e | Result.Ok _ -> cacheErr.Set ""
+            if not (String.IsNullOrEmpty logPathErr.Current) then
+                match validateFolder logPath.Current with Result.Error e -> logPathErr.Set e | Result.Ok _ -> logPathErr.Set ""
+            if not (String.IsNullOrEmpty maxDlErr.Current) then
+                match validateIntRange 1 16 "settings.validation.maxDownloads" maxDl.Current with Result.Error e -> maxDlErr.Set e | Result.Ok _ -> maxDlErr.Set ""
+            if not (String.IsNullOrEmpty maxExErr.Current) then
+                match validateIntRange 1 8 "settings.validation.maxExtracts" maxEx.Current with Result.Error e -> maxExErr.Set e | Result.Ok _ -> maxExErr.Set ""
+            if not (String.IsNullOrEmpty rateErr.Current) then
+                match validateRate rate.Current with Result.Error e -> rateErr.Set e | Result.Ok _ -> rateErr.Set ""
+            if proxyMode.Current = "custom" && not (String.IsNullOrEmpty proxyErr.Current) then
+                match validateProxyUrl proxyUrl.Current with Result.Error e -> proxyErr.Set e | Result.Ok _ -> proxyErr.Set ""
             status.Set (t "settings.applied")
-
-        let applyDownload () =
-            persist (fun s ->
-                s.MaxConcurrentDownloads <-
-                    match Int32.TryParse maxDl.Current with
-                    | true, v -> max 1 v
-                    | _ -> 2
-                s.MaxConcurrentExtracts <-
-                    match Int32.TryParse maxEx.Current with
-                    | true, v -> max 1 v
-                    | _ -> 1
-                s.RateLimitMBps <-
-                    match Double.TryParse rate.Current with
-                    | true, v -> max 0.0 v
-                    | _ -> 0.0
-                s.ProxyMode <- proxyMode.Current
-                s.ProxyUrl <- if String.IsNullOrWhiteSpace proxyUrl.Current then null else proxyUrl.Current)
 
         let syncAfterLogin () =
             busy.Set true
@@ -261,19 +347,81 @@ let view () =
         let environmentCard =
             sectionCard "settings.environment" [
                 settingRow "settings.libraryFolder" (
-                    TextBox.create [
-                        TextBox.text lib.Current
-                        TextBox.onTextChanged (fun s ->
-                            lib.Set s
-                            debounce applyPaths)
-                    ] :> IView)
+                    withValidation libErr.Current (
+                        DockPanel.create [
+                            DockPanel.children [
+                                Button.create [
+                                    DockPanel.dock Dock.Right
+                                    Button.name "browse-library"
+                                    Button.margin (8.0, 0.0, 0.0, 0.0)
+                                    Button.content (t "settings.change")
+                                    Button.onClick (fun e ->
+                                        runAsync
+                                            (fun () -> pickFolderAsync (Some (box e.Source)) (t "settings.libraryFolder") lib.Current)
+                                            (fun picked ->
+                                                match picked with
+                                                | Some p ->
+                                                    debouncer.Cancel "lib"
+                                                    lib.Set p
+                                                    libErr.Set ""
+                                                    applyLib p
+                                                | None -> ())
+                                            (fun _ -> ()))
+                                ]
+                                TextBox.create [
+                                    TextBox.name "settings-library-folder"
+                                    TextBox.text lib.Current
+                                    TextBox.onTextChanged (fun s ->
+                                        if s <> lib.Current then
+                                            lib.Set s
+                                            match validateFolder s with
+                                            | Result.Ok valid ->
+                                                libErr.Set ""
+                                                debouncer.Schedule("lib", fun () -> applyLib valid)
+                                            | Result.Error err ->
+                                                debouncer.Cancel "lib"
+                                                libErr.Set err)
+                                ]
+                            ]
+                        ] :> IView))
                 settingRow "settings.cacheFolder" (
-                    TextBox.create [
-                        TextBox.text cache.Current
-                        TextBox.onTextChanged (fun s ->
-                            cache.Set s
-                            debounce applyPaths)
-                    ] :> IView)
+                    withValidation cacheErr.Current (
+                        DockPanel.create [
+                            DockPanel.children [
+                                Button.create [
+                                    DockPanel.dock Dock.Right
+                                    Button.name "browse-cache"
+                                    Button.margin (8.0, 0.0, 0.0, 0.0)
+                                    Button.content (t "settings.change")
+                                    Button.onClick (fun e ->
+                                        runAsync
+                                            (fun () -> pickFolderAsync (Some (box e.Source)) (t "settings.cacheFolder") cache.Current)
+                                            (fun picked ->
+                                                match picked with
+                                                | Some p ->
+                                                    debouncer.Cancel "cache"
+                                                    cache.Set p
+                                                    cacheErr.Set ""
+                                                    applyCache p
+                                                | None -> ())
+                                            (fun _ -> ()))
+                                ]
+                                TextBox.create [
+                                    TextBox.name "settings-cache-folder"
+                                    TextBox.text cache.Current
+                                    TextBox.onTextChanged (fun s ->
+                                        if s <> cache.Current then
+                                            cache.Set s
+                                            match validateFolder s with
+                                            | Result.Ok valid ->
+                                                cacheErr.Set ""
+                                                debouncer.Schedule("cache", fun () -> applyCache valid)
+                                            | Result.Error err ->
+                                                debouncer.Cancel "cache"
+                                                cacheErr.Set err)
+                                ]
+                            ]
+                        ] :> IView))
                 CheckBox.create [
                     CheckBox.content (t "settings.startOnLogin")
                     CheckBox.isChecked startLogin.Current
@@ -302,17 +450,17 @@ let view () =
                 Button.create [
                     Button.horizontalAlignment HorizontalAlignment.Left
                     Button.content (t "settings.nestImportTitle")
-                    Button.onClick (fun _ ->
+                    Button.onClick (fun e ->
                         svc.Settings.Update(fun s -> s.NestImportAsked <- false)
-                        maybeAsk svc
-                        let s = svc.Settings.Current
-                        lib.Set s.LibraryDirectory
-                        cache.Set s.CacheDirectory
-                        runPoolAsyncUnit
-                            (fun () -> svc.Library.ReconcileLocalInstallsAsync())
-                            (fun () -> ())
-                            (fun _ -> ())
-                        status.Set (t "settings.nestImportTitle"))
+                        maybeAskAsync svc (resolveOwner (Some (box e.Source))) (fun () ->
+                            let s = svc.Settings.Current
+                            debouncer.Cancel "lib"
+                            debouncer.Cancel "cache"
+                            lib.Set s.LibraryDirectory
+                            cache.Set s.CacheDirectory
+                            libErr.Set ""
+                            cacheErr.Set ""
+                            status.Set (t "settings.nestImportTitle")))
                 ]
 #endif
             ]
@@ -320,64 +468,114 @@ let view () =
         let downloadCard =
             sectionCard "settings.download" [
                 settingRow "settings.maxDownloads" (
-                    TextBox.create [
-                        TextBox.width 120.0
-                        TextBox.horizontalAlignment HorizontalAlignment.Left
-                        TextBox.text maxDl.Current
-                        TextBox.onTextChanged (fun s ->
-                            maxDl.Set s
-                            debounce applyDownload)
-                    ] :> IView)
+                    withValidation maxDlErr.Current (
+                        TextBox.create [
+                            TextBox.name "settings-max-downloads"
+                            TextBox.width 120.0
+                            TextBox.horizontalAlignment HorizontalAlignment.Left
+                            TextBox.text maxDl.Current
+                            TextBox.onTextChanged (fun s ->
+                                if s <> maxDl.Current then
+                                    maxDl.Set s
+                                    match validateIntRange 1 16 "settings.validation.maxDownloads" s with
+                                    | Result.Ok v ->
+                                        maxDlErr.Set ""
+                                        debouncer.Schedule("maxDl", fun () -> persist (fun st -> st.MaxConcurrentDownloads <- v))
+                                    | Result.Error err ->
+                                        debouncer.Cancel "maxDl"
+                                        maxDlErr.Set err)
+                        ] :> IView))
                 settingRow "settings.maxExtracts" (
-                    TextBox.create [
-                        TextBox.width 120.0
-                        TextBox.horizontalAlignment HorizontalAlignment.Left
-                        TextBox.text maxEx.Current
-                        TextBox.onTextChanged (fun s ->
-                            maxEx.Set s
-                            debounce applyDownload)
-                    ] :> IView)
+                    withValidation maxExErr.Current (
+                        TextBox.create [
+                            TextBox.name "settings-max-extracts"
+                            TextBox.width 120.0
+                            TextBox.horizontalAlignment HorizontalAlignment.Left
+                            TextBox.text maxEx.Current
+                            TextBox.onTextChanged (fun s ->
+                                if s <> maxEx.Current then
+                                    maxEx.Set s
+                                    match validateIntRange 1 8 "settings.validation.maxExtracts" s with
+                                    | Result.Ok v ->
+                                        maxExErr.Set ""
+                                        debouncer.Schedule("maxEx", fun () -> persist (fun st -> st.MaxConcurrentExtracts <- v))
+                                    | Result.Error err ->
+                                        debouncer.Cancel "maxEx"
+                                        maxExErr.Set err)
+                        ] :> IView))
                 settingRow "settings.rateLimit" (
-                    TextBox.create [
-                        TextBox.width 120.0
-                        TextBox.horizontalAlignment HorizontalAlignment.Left
-                        TextBox.text rate.Current
-                        TextBox.onTextChanged (fun s ->
-                            rate.Set s
-                            debounce applyDownload)
-                    ] :> IView)
+                    withValidation rateErr.Current (
+                        TextBox.create [
+                            TextBox.name "settings-rate-limit"
+                            TextBox.width 120.0
+                            TextBox.horizontalAlignment HorizontalAlignment.Left
+                            TextBox.text rate.Current
+                            TextBox.onTextChanged (fun s ->
+                                if s <> rate.Current then
+                                    rate.Set s
+                                    match validateRate s with
+                                    | Result.Ok v ->
+                                        rateErr.Set ""
+                                        debouncer.Schedule("rate", fun () -> persist (fun st -> st.RateLimitMBps <- v))
+                                    | Result.Error err ->
+                                        debouncer.Cancel "rate"
+                                        rateErr.Set err)
+                        ] :> IView))
                 settingRow "settings.proxy" (
-                    StackPanel.create [
-                        StackPanel.orientation Orientation.Horizontal
-                        StackPanel.spacing 8.0
-                        StackPanel.children [
-                            ComboBox.create [
-                                ComboBox.width 140.0
-                                ComboBox.dataItems [ proxyLabel "off"; proxyLabel "system"; proxyLabel "custom" ]
-                                ComboBox.selectedItem (proxyLabel proxyMode.Current)
-                                ComboBox.onSelectedItemChanged (fun o ->
-                                    match o with
-                                    | :? string as s ->
-                                        let mode =
-                                            if s = t "settings.proxy.system" then "system"
-                                            elif s = t "settings.proxy.custom" then "custom"
-                                            else "off"
-                                        if mode <> proxyMode.Current then
-                                            proxyMode.Set mode
-                                            applyDownload ()
-                                    | _ -> ())
+                    withValidation proxyErr.Current (
+                        StackPanel.create [
+                            StackPanel.orientation Orientation.Horizontal
+                            StackPanel.spacing 8.0
+                            StackPanel.children [
+                                ComboBox.create [
+                                    ComboBox.width 140.0
+                                    ComboBox.dataItems [ proxyLabel "off"; proxyLabel "system"; proxyLabel "custom" ]
+                                    ComboBox.selectedItem (proxyLabel proxyMode.Current)
+                                    ComboBox.onSelectedItemChanged (fun o ->
+                                        match o with
+                                        | :? string as s ->
+                                            let mode =
+                                                if s = t "settings.proxy.system" then "system"
+                                                elif s = t "settings.proxy.custom" then "custom"
+                                                else "off"
+                                            if mode <> proxyMode.Current then
+                                                proxyMode.Set mode
+                                                if mode = "custom" then
+                                                    match validateProxyUrl proxyUrl.Current with
+                                                    | Result.Ok valid ->
+                                                        proxyErr.Set ""
+                                                        persist (fun st ->
+                                                            st.ProxyMode <- mode
+                                                            st.ProxyUrl <- valid)
+                                                    | Result.Error err ->
+                                                        proxyErr.Set err
+                                                        persist (fun st -> st.ProxyMode <- mode)
+                                                else
+                                                    debouncer.Cancel "proxyUrl"
+                                                    proxyErr.Set ""
+                                                    persist (fun st -> st.ProxyMode <- mode)
+                                        | _ -> ())
+                                ]
+                                TextBox.create [
+                                    TextBox.name "settings-proxy-url"
+                                    TextBox.width 260.0
+                                    TextBox.watermark "http://host:port"
+                                    TextBox.text proxyUrl.Current
+                                    TextBox.isEnabled (proxyMode.Current = "custom")
+                                    TextBox.onTextChanged (fun s ->
+                                        if s <> proxyUrl.Current then
+                                            proxyUrl.Set s
+                                            if proxyMode.Current = "custom" then
+                                                match validateProxyUrl s with
+                                                | Result.Ok valid ->
+                                                    proxyErr.Set ""
+                                                    debouncer.Schedule("proxyUrl", fun () -> persist (fun st -> st.ProxyUrl <- valid))
+                                                | Result.Error err ->
+                                                    debouncer.Cancel "proxyUrl"
+                                                    proxyErr.Set err)
+                                ]
                             ]
-                            TextBox.create [
-                                TextBox.width 260.0
-                                TextBox.watermark "http://host:port"
-                                TextBox.text proxyUrl.Current
-                                TextBox.isEnabled (proxyMode.Current = "custom")
-                                TextBox.onTextChanged (fun s ->
-                                    proxyUrl.Set s
-                                    debounce applyDownload)
-                            ]
-                        ]
-                    ] :> IView)
+                        ] :> IView))
             ]
 
         let logLevels =
@@ -406,28 +604,59 @@ let view () =
                                 match logLevels |> List.tryFind (fun (_, key) -> t key = label) with
                                 | Some (value, _) when value <> logLevel.Current ->
                                     logLevel.Set value
-                                    applyLog ()
+                                    applyLogLevel value
                                 | _ -> ()
                             | _ -> ())
                     ] :> IView)
                 settingRow "settings.logPath" (
-                    StackPanel.create [
-                        StackPanel.orientation Orientation.Horizontal
-                        StackPanel.spacing 8.0
-                        StackPanel.children [
-                            TextBox.create [
-                                TextBox.minWidth 240.0
-                                TextBox.text logPath.Current
-                                TextBox.onTextChanged (fun s ->
-                                    logPath.Set s
-                                    debounce applyLog)
+                    withValidation logPathErr.Current (
+                        DockPanel.create [
+                            DockPanel.children [
+                                StackPanel.create [
+                                    DockPanel.dock Dock.Right
+                                    StackPanel.orientation Orientation.Horizontal
+                                    StackPanel.spacing 8.0
+                                    StackPanel.margin (8.0, 0.0, 0.0, 0.0)
+                                    StackPanel.children [
+                                        Button.create [
+                                            Button.name "browse-log"
+                                            Button.content (t "settings.change")
+                                            Button.onClick (fun e ->
+                                                runAsync
+                                                    (fun () -> pickFolderAsync (Some (box e.Source)) (t "settings.logPath") logPath.Current)
+                                                    (fun picked ->
+                                                        match picked with
+                                                        | Some p ->
+                                                            debouncer.Cancel "logPath"
+                                                            logPath.Set p
+                                                            logPathErr.Set ""
+                                                            applyLogDir p
+                                                        | None -> ())
+                                                    (fun _ -> ()))
+                                        ]
+                                        Button.create [
+                                            Button.content (t "settings.open")
+                                            Button.onClick (fun _ -> svc.Shell.OpenFolder logPath.Current)
+                                        ]
+                                    ]
+                                ]
+                                TextBox.create [
+                                    TextBox.name "settings-log-folder"
+                                    TextBox.minWidth 200.0
+                                    TextBox.text logPath.Current
+                                    TextBox.onTextChanged (fun s ->
+                                        if s <> logPath.Current then
+                                            logPath.Set s
+                                            match validateFolder s with
+                                            | Result.Ok valid ->
+                                                logPathErr.Set ""
+                                                debouncer.Schedule("logPath", fun () -> applyLogDir valid)
+                                            | Result.Error err ->
+                                                debouncer.Cancel "logPath"
+                                                logPathErr.Set err)
+                                ]
                             ]
-                            Button.create [
-                                Button.content (t "settings.open")
-                                Button.onClick (fun _ -> svc.Shell.OpenFolder logPath.Current)
-                            ]
-                        ]
-                    ] :> IView)
+                        ] :> IView))
             ]
 
         let linuxCard =
@@ -438,12 +667,13 @@ let view () =
                               TextBox.watermark "/path/to/Proton/proton"
                               TextBox.text protonPath.Current
                               TextBox.onTextChanged (fun s ->
-                                  protonPath.Set s
-                                  debounce (fun () ->
-                                      persist (fun st ->
-                                          st.ProtonPath <-
-                                              if String.IsNullOrWhiteSpace protonPath.Current then null
-                                              else protonPath.Current)))
+                                  if s <> protonPath.Current then
+                                      protonPath.Set s
+                                      debouncer.Schedule("protonPath", fun () ->
+                                          persist (fun st ->
+                                              st.ProtonPath <-
+                                                  if String.IsNullOrWhiteSpace s then null
+                                                  else s.Trim())))
                           ] :> IView)
                   ] ]
             else []

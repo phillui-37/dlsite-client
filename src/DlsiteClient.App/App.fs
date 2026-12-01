@@ -55,9 +55,14 @@ type App() =
     override this.OnFrameworkInitializationCompleted() =
         match this.ApplicationLifetime with
         | :? IClassicDesktopStyleApplicationLifetime as desktop ->
-            desktop.MainWindow <- MainWindow()
+            let win = MainWindow()
+            desktop.MainWindow <- win
 #if WINDOWS
-            maybeAsk (get ())
+            let mutable asked = false
+            win.Opened.Add(fun _ ->
+                if not asked then
+                    asked <- true
+                    maybeAskAsync (get ()) (Some (win :> Avalonia.Controls.Window)) ignore)
 #endif
         | _ -> ()
         base.OnFrameworkInitializationCompleted()

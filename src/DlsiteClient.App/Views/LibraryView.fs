@@ -14,6 +14,7 @@ open Avalonia.FuncUI.Types
 open DlsiteClient.Core.Models
 open DlsiteClient.Core.Services
 open DlsiteClient.App.Localization
+open DlsiteClient.App.Dialogs
 open DlsiteClient.App.Services
 open DlsiteClient.App.Fmt
 open DlsiteClient.App.ThumbCache
@@ -190,13 +191,17 @@ let private contextMenu
             if w.IsDownloaded then
                 MenuItem.create [
                     MenuItem.header (t "library.action.uninstall")
-                    MenuItem.onClick (fun _ ->
-                        if svc.Shell.Confirm(fmt1 (t "library.confirmUninstallOne") w.WorkName, t "library.action.uninstall") then
-                            clearStatus ()
-                            runAsync
-                                (fun () -> svc.Library.MarkUninstalledAsync w.Workno)
-                                (fun ok -> if not ok then onUninstallFailed (); bump ())
-                                (fun _ -> onUninstallFailed (); bump ()))
+                    MenuItem.onClick (fun e ->
+                        runAsync
+                            (fun () -> confirmAsync (Some (box e.Source)) (fmt1 (t "library.confirmUninstallOne") w.WorkName) (t "library.action.uninstall"))
+                            (fun accepted ->
+                                if accepted then
+                                    clearStatus ()
+                                    runAsync
+                                        (fun () -> svc.Library.MarkUninstalledAsync w.Workno)
+                                        (fun ok -> if not ok then onUninstallFailed (); bump ())
+                                        (fun _ -> onUninstallFailed (); bump ()))
+                            (fun _ -> ()))
                 ]
         ]
     ]
@@ -352,30 +357,36 @@ let private viewCore (sharedState: LibraryViewState option) (onOpenDetail: strin
                 svc.Downloads.Enqueue(items, isUpdate)
                 onGoDownloads ()
 
-        let confirmUninstall () =
+        let confirmUninstall (source: obj option) =
             if state.Selected.IsEmpty then ()
-            elif
-                svc.Shell.Confirm(
-                    fmt1 (t "library.confirmUninstallCount") state.Selected.Count,
-                    t "library.action.uninstall") then
+            else
                 let ids = state.Selected |> Set.toList
-                state.Selected <- Set.empty
-                status.Set ""
-                statusDetail.Set ""
-                bump ()
                 runAsync
                     (fun () ->
-                        task {
-                            let mutable failed = 0
-                            for id in ids do
-                                let! ok = svc.Library.MarkUninstalledAsync id
-                                if not ok then failed <- failed + 1
-                            return failed
-                        })
-                    (fun failed ->
-                        if failed > 0 then status.Set (t "library.uninstallFailed")
-                        bump ())
-                    (fun _ -> status.Set (t "library.uninstallFailed"); bump ())
+                        confirmAsync
+                            source
+                            (fmt1 (t "library.confirmUninstallCount") ids.Length)
+                            (t "library.action.uninstall"))
+                    (fun accepted ->
+                        if accepted then
+                            state.Selected <- Set.empty
+                            status.Set ""
+                            statusDetail.Set ""
+                            bump ()
+                            runAsync
+                                (fun () ->
+                                    task {
+                                        let mutable failed = 0
+                                        for id in ids do
+                                            let! ok = svc.Library.MarkUninstalledAsync id
+                                            if not ok then failed <- failed + 1
+                                        return failed
+                                    })
+                                (fun failed ->
+                                    if failed > 0 then status.Set (t "library.uninstallFailed")
+                                    bump ())
+                                (fun _ -> status.Set (t "library.uninstallFailed"); bump ()))
+                    (fun _ -> ())
 
         let titleWithDlc (w: WorkItem) =
             if w.IsDlc && svc.Library.DlcFeatureEnabled then
@@ -897,7 +908,7 @@ let private viewCore (sharedState: LibraryViewState option) (onOpenDetail: strin
                                           ]
                                           Button.create [
                                               Button.content (t "library.action.uninstall")
-                                              Button.onClick (fun _ -> confirmUninstall ())
+                                              Button.onClick (fun e -> confirmUninstall (Some (box e.Source)))
                                           ]
                                       ]
                                   ]

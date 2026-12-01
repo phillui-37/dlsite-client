@@ -102,3 +102,27 @@ Reviewed merged PR #19 and successfully fetched the DLsite /maniax/fs reference.
 Tag queries and catalog enumeration reuse parsed per-work tag sets until the JSON changes. Library service/thumbnail/launch notifications are coalesced on a 100 ms dispatcher timer during background metadata loading. Four-request network concurrency and session failure caching from PR #19 remain in place.
 
 Validation: both Release app targets build (existing warnings remain); 72 core checks and 44 headless UI checks pass. New checks cover changed metadata invalidating the parsed cache and selection/search/show-more behavior with 132 tags. No live-account backfill timing or desktop visual inspection was performed; installers were not rebuilt.
+
+### E2E tests, historical bug regressions, and static lint rules — 2026-11-29
+
+- Added `tests/lint_contract_tests.py` and wired `lint_contract_tests.py` + `sdk_contract_tests.py` into both Windows and Linux jobs in `.github/workflows/ci.yml`:
+  - ADR-011: forbids F# `sprintf`/`printf`/`failwithf` across `src/DlsiteClient.App/**/*.fs`.
+  - ADR-001: forbids reflection `JsonSerializer` calls without `AppJsonContext.Default` and verifies `AppJsonContext` DTO registrations.
+  - ADR-013 / ADR-016: forbids `.GetResult()`, `.Wait()`, and `Thread.Sleep` in UI views / `OAuthLogin.fs` / `ThumbCache.fs`, and checks `[<STAThread>]` on `Program.main`.
+  - ADR-009: fails on duplicate JSON keys, key/placeholder mismatches between `locales/ja.json` and `locales/zh-TW.json`, and missing referenced locale keys in F# views.
+  - ADR-004 / ADR-014 / ADR-022: verifies Nest importer never touches credentials, Material.Avalonia stays removed, and Linux excludes `NestImportPrompt.fs` and `DlsiteClient.Platform.Windows`.
+- Fixed 7 dead duplicate JSON keys (`downloads.empty` and `downloads.state.*`) in both `locales/ja.json` and `locales/zh-TW.json` caught by the new locale lint rule. Added `.editorconfig` with UTF-8, indentation, and C# AOT/nullability hygiene severities.
+- Backfilled historical bug regression tests and real local-loopback HTTP end-to-end tests in `tests/DlsiteClient.RegressionTests/Program.cs` (now 94 checks):
+  - ADR-001 `AppJsonContext` round-trip and live-array / legacy-envelope `GetProductDetailAsync` + protocol-relative `//` URL normalization.
+  - ADR-017 Nest `Game/{maker}/{workName}`, root `{maker}/{workName}`, and `{workno}` detection, stale `IsDownloaded` clearing, folder-mtime repair of buggy `LocalUpdateDate == UpdateDate`, `RatingText` / `HasUpdate`, and uninstall-failure retention.
+  - ADR-018 / M6 HTTP 401/403 and JSON `meta.code` 401/403 session expiry, credential deletion, idempotency, queue auth-pause, and re-login recovery.
+  - M3 split-archive gap detection (`.001` + `.003` -> `IncompleteSplit`) and `ClearCompleted` cache scoping + path-traversal guard.
+  - Real loopback TCP/HTTP E2E flows: multi-page purchase sync (55 works) -> HTTP download with session cookie -> HTTP Range resume (`206 Partial Content` and `416`) -> corrupt archive `7z t` triage + `RequestRedownload` save preservation -> mid-download HTTP 401 expiry + re-login auto-resume to `Completed`.
+- Backfilled headless UI E2E flows in `tests/DlsiteClient.LibraryUiTests/Program.fs`: M6 session-expiry banner and re-login dismissal in `MainView`, `SettingsView` collapsed masked SID disclosure / proxy URL gating / live locale and log-level persistence, protocol deep-link (`pendingPlayWorkno`) multi-exe picker launch in `DetailView`, and batch uninstall failure retention in `LibraryView`.
+
+### R1: In-app confirmation dialog + Settings ergonomics — 2026-12-02
+
+- Replaced `IShell.Confirm` (Windows `MessageBoxW` and Linux `zenity`/`kdialog` silent-false fallback) with an in-app Avalonia modal confirmation dialog (`DlsiteClient.App.Dialogs.confirmAsync`) across single/batch uninstall (`LibraryView`), corrupt-archive redownload (`DownloadsView`), and Windows Nest path import (`NestImportPrompt` / `App.fs` / `SettingsView`). Added `Dialogs.fs` to `lint_contract_tests.py` UI-thread non-blocking checks.
+- Added native folder pickers (`TopLevel.StorageProvider.OpenFolderPickerAsync`) for library, cache, and log directories in `SettingsView`.
+- Added `UiAsync.FieldDebouncer` persisted per view instance so concurrent edits across independent settings fields no longer cancel each other, and added inline localized validation errors (`locales/ja.json` + `locales/zh-TW.json`) for empty folders, concurrency (`1–16` / `1–8`), rate limit (`>= 0`), and custom proxy URLs while retaining invalid raw input without silent clamping.
+- Validation: `DlsiteClient.App` builds on both `net11.0-windows` and `net11.0` (`PublishAot=false`, 0 errors); `lint_contract_tests.py` + `sdk_contract_tests.py` 12/12 passed; `DlsiteClient.RegressionTests` 94/94 passed; `DlsiteClient.LibraryUiTests` 184/184 passed (new checks cover in-app confirm cancel/accept for uninstall and corrupt redownload, folder picker pick/cancel, invalid settings retention + localized errors, and independent per-field debounce). Native AOT MSI and SteamOS VM AppImage packaging were not rebuilt in this slice.

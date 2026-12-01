@@ -155,3 +155,10 @@ The local CI uses the current stable Node 24 actions: checkout 7.0.1, upload-art
 AppImage first-run testing exposed Environment.GetFolderPath(ApplicationData) returning an empty string when XDG_CONFIG_HOME does not exist. Request SpecialFolderOption.DoNotVerify so path resolution precedes directory creation. Test an absent XDG config directory; do not change process working-directory rules for WebKit.
 
 Apply DoNotVerify to LocalApplicationData for LauncherService's shared lease path too. Linux protocol registration may create XDG_DATA_HOME after that service is constructed; it cannot repair an already captured relative path.
+
+## ADR-027: In-app modal confirmation and Settings validation
+
+- **Status:** Accepted (R1)
+- `LinuxShell.Confirm` silently returned `false` on SteamOS/Arch systems without `zenity`/`kdialog`, making destructive confirmations (uninstall, corrupt redownload) fail without feedback. Replace `IShell.Confirm` (`MessageBoxW` / `zenity` / `kdialog`) with a single in-app Avalonia modal confirmation dialog (`DlsiteClient.App.Dialogs.confirmAsync`) styled with the WabiSabi palette and awaited asynchronously via `UiAsync` (preserving ADR-016).
+- Use Avalonia `TopLevel.StorageProvider.OpenFolderPickerAsync` for Settings folder selection (library, cache, log directories) rather than OS-specific shell bindings.
+- Keep per-field debouncers across FuncUI re-renders in `SettingsView` and validate concurrency (`1–16` / `1–8`), rate limit (`>= 0`), non-empty folders, and custom proxy URLs before calling `SettingsService.Update`, displaying inline localized errors while retaining the user's raw text.

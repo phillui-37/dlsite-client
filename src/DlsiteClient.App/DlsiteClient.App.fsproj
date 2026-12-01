@@ -25,6 +25,7 @@
     <Compile Include="Services.fs" />
     <Compile Include="ThumbCache.fs" />
     <Compile Include="OAuthLogin.fs" />
+    <Compile Include="Dialogs.fs" />
     <Compile Include="NestImportPrompt.fs" Condition="'$(TargetFramework)' == 'net11.0-windows'" />
     <Compile Include="Views/LibraryView.fs" />
     <Compile Include="Views/DownloadsView.fs" />
