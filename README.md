@@ -79,6 +79,7 @@ Settings → Nest import reads **only** `libraryDirectory` / `cacheDirectory` fr
 | [`docs/API.md`](docs/API.md) | Nest HTTP surface notes |
 | [`docs/DECISIONS.md`](docs/DECISIONS.md) | ADRs |
 | [`docs/MILESTONES.md`](docs/MILESTONES.md) | Milestone status |
+| [`docs/ROADMAP.md`](docs/ROADMAP.md) | Post-M6 enhancement roadmap |
 | [`docs/PACKAGING.md`](docs/PACKAGING.md) | Windows MSI / Linux AppImage |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | How to report issues (no external PRs) |
 | [`LICENSE`](LICENSE) | MIT |

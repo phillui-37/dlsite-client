@@ -1,0 +1,83 @@
+# Roadmap — Beyond DLsite Nest
+
+Post-M6 enhancement backlog. Each item is scoped as an independent slice to update `docs/REQUIREMENTS.md` / `docs/DECISIONS.md` first, implement, and verify before moving to the next.
+
+## Status legend
+
+- `planned` — approved direction, not started
+- `in-progress` — actively being implemented
+- `done` — implemented and verified
+
+---
+
+## Tier 1 — High-Impact Differentiators (Steam Deck & Core UX)
+
+### R1. In-app confirmation dialog + Settings ergonomics (P1 debt) — `planned`
+- **Problem:** `LinuxShell.Confirm` silently returns `false` on SteamOS/Arch without `zenity`/`kdialog`, making Uninstall and Corrupt Redownload fail silently. Settings uses raw path textboxes (no folder picker), silent numeric clamping, and one shared debounce across unrelated fields.
+- **Scope:**
+  - Replace OS confirm dialogs with an in-app Avalonia modal confirm dialog (`Window.ShowDialog`) usable on Windows and Linux/SteamOS.
+  - Add native folder pickers (`StorageProvider.OpenFolderPickerAsync`) for library, cache, and log directories.
+  - Add per-field debounce and inline localized validation errors for concurrency / rate limit / proxy URL.
+- **Verify:** Headless UI tests for confirm accept/cancel on uninstall + corrupt redownload, folder picker wiring, and invalid settings input retention.
+
+### R2. Search by work ID (`RJ`/`BJ`/`VJ`) + Japanese kana collation — `planned`
+- **Problem:** Library search only matches `WorkName` and `MakerName` (typing an RJ code finds nothing), and sorting uses ordinal comparison instead of `ja-JP` kana collation.
+- **Scope:**
+  - Include `Workno` (and optionally cached tags) in `LibraryService.Query` search matching.
+  - Collate title/maker sorting with `CultureInfo("ja-JP")` comparer; verify ICU data under Windows Native AOT (`TrimMode=partial`) before shipping.
+- **Verify:** Core regression tests for RJ/BJ/VJ search and kana sort order; Windows Native AOT smoke check for ICU collation.
+
+### R3. Per-game compatibility & launch profiles — `planned`
+- **Problem:** Only global `ProtonPath` and per-work soft `LANG=ja_JP.UTF-8` exist today. Different games require specific Proton builds, env overrides, or real Shift-JIS locale emulation on Windows.
+- **Scope:**
+  - Extend `works` table + `DetailView` launch card with per-work:
+    - Linux Proton/Wine runner override (auto-discovered Steam Proton / GE-Proton list + custom path).
+    - Custom launch arguments and environment variables (`PROTON_USE_WINED3D`, `WINEDLLOVERRIDES`, `gamescope`, etc.).
+    - Optional Windows **Locale Emulator (`LEProc.exe`)** path setting and per-work toggle (user-installed external tool; not bundled).
+- **Verify:** Core launch-command tests for per-work runner/env/args and LEProc invocation; DetailView headless UI persistence tests.
+
+### R4. One-click "Add to Steam" (Steam Deck Gaming Mode) — `planned`
+- **Problem:** Users must manually add non-Steam games and artwork in Desktop Mode to launch DLsite works from Steam Gaming Mode.
+- **Scope:**
+  - Write/update non-Steam shortcut entries in Steam's binary `shortcuts.vdf` (creating backup before write, safe atomic replace).
+  - Copy cached cover/main artwork into Steam `userdata/<id>/config/grid/`.
+  - Launch target uses `dlsite-client://play/{workno}` or direct `umu-run`/Proton with `LANG=ja_JP.UTF-8`.
+- **Verify:** Binary VDF parser/writer round-trip regression tests on isolated temp Steam userdata directories (never touches live Steam config in tests).
+
+---
+
+## Tier 2 — Personal Collection & Media Superpowers
+
+### R5. Playtime tracking, last played, status & personal notes — `planned`
+- **Problem:** `LauncherService` already detects process start and exit (`Running` → `Idle`), but discards session duration; users have no way to track backlog status or store game-specific notes (patches, walkthroughs, unlock codes).
+- **Scope:**
+  - Persist `play_seconds`, `last_played_at`, `play_status` (`none | playing | completed | on_hold`), and `notes` in SQLite.
+  - Add "Last Played" / "Playtime" sort options, custom collections/shelves, and a bounded notes editor on `DetailView`.
+- **Verify:** Core session-duration accumulation tests via `IGameProcesses` fake; UI persistence and sort checks.
+
+### R6. Smart external open for non-game works (keep ADR-006 no built-in Viewer) — `planned`
+- **Problem:** Audio/ASMR (`SOU`/`MUS`), Manga/CG (`MNG`/`ICG`), and Video (`MOV`) works currently show "Launch Game" / "No executable found" on `DetailView`.
+- **Scope:**
+  - Keep ADR-006 (no bundled media viewer), but adapt `DetailView` primary action by `MediaFilter` category.
+  - Allow optional per-media external app paths in Settings (e.g., `mpv`, `foobar2000`, `NeeView`, `CDisplayEx`, `Okular`) with OS default open fallback.
+- **Verify:** DetailView UI tests confirming non-game works show localized media-open action instead of game-exe errors.
+
+### R7. Update backup manager & save-data sync export — `planned`
+- **Problem:** `.dlsite-client/backups` intentionally retains old versions forever, consuming disk space with no UI to inspect, restore, or prune; players moving between Windows PC and Steam Deck need portable save sync.
+- **Scope:**
+  - Add a Backup Manager section (per-work backup size/date, one-click Restore via `InstallStaging`, and Prune old backups).
+  - Add one-click Save Snapshot / Export and optional Ludusavi custom-game YAML export for Syncthing/Rclone cross-device save sync.
+- **Verify:** Core backup enumeration/restore/prune tests ensuring live installs and saves remain intact on failure.
+
+---
+
+## Tier 3 — Ecosystem & Polish
+
+### R8. Multi-account merging & unmanaged local folder import — `planned`
+- **Scope:** Support linking multiple DLsite accounts into one deduplicated catalog, and scanning unmanaged local `RJ*` folders hydrated from public `product.json` metadata.
+
+### R9. Update changelogs, patch-conflict warnings, gamepad nav & MSI polish — `planned`
+- **Scope:**
+  - Fetch revision history via `POST /maniax/product/revision/ajax` (`docs/API.md`) and warn before updating when mod/translation artifacts (`BepInEx`, `MelonLoader`, `patch.xp3`, etc.) exist in the install folder.
+  - Full controller/gamepad focus navigation for Steam Deck Gaming Mode.
+  - Windows MSI discoverability (`ARPPRODUCTICON` + `.ico`, `ARPNOMODIFY`, proper `Manufacturer` — see `ui-review/2026-10-22-pending.md`) and passive GitHub Releases app update check.

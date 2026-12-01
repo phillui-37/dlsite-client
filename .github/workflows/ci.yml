@@ -33,6 +33,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Could not select the SDK from global.json' }
           "DOTNET_ROOT_X64=$env:DOTNET_ROOT" >> $env:GITHUB_ENV
           'MSBuildSDKsPath=' >> $env:GITHUB_ENV
+      - name: Static lint and contract checks
+        run: |
+          python -m unittest tests/lint_contract_tests.py tests/sdk_contract_tests.py -v
+          if ($LASTEXITCODE -ne 0) { throw 'Lint/SDK contract checks failed' }
       - name: Core regression checks
         run: |
           dotnet run --project tests/DlsiteClient.RegressionTests -c Release
@@ -74,6 +78,8 @@ jobs:
           global-json-file: global.json
       - name: Check SDK
         run: dotnet --version
+      - name: Static lint and contract checks on Linux
+        run: python3 -m unittest tests/lint_contract_tests.py tests/sdk_contract_tests.py -v
       - name: Core regression checks on Linux
         run: dotnet run --project tests/DlsiteClient.RegressionTests -c Release
       - name: Library UI checks on Linux

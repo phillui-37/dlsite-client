@@ -37,16 +37,33 @@ type UiGames() =
 
 type UiStarter() =
     let mutable calls = 0
+    let mutable lastExe = ""
     member _.Calls = calls
-    interface IProcessLocale with member _.StartWithLocale(_,_,_,_) = Interlocked.Increment(&calls) |> ignore
+    member _.LastExe = lastExe
+    interface IProcessLocale with
+        member _.StartWithLocale(exe, _, _, _) =
+            lastExe <- exe
+            Interlocked.Increment(&calls) |> ignore
+
+type UiCredentials() =
+    let store = System.Collections.Concurrent.ConcurrentDictionary<string, string>()
+    interface ICredentialStore with
+        member _.SaveAsync(k, v, _) = store[k] <- v; Task.CompletedTask
+        member _.GetAsync(k, _) =
+            match store.TryGetValue k with
+            | true, v -> Task.FromResult<string>(v)
+            | _ -> Task.FromResult<string>(null)
+        member _.DeleteAsync(k, _) = store.TryRemove k |> ignore; Task.CompletedTask
 
 type RecordingShell() =
     let mutable opened = ""
+    let mutable confirmResult = false
     member _.Opened = opened
+    member _.ConfirmResult with get() = confirmResult and set v = confirmResult <- v
     interface IShell with
         member _.OpenFolder path = opened <- path
         member _.OpenUrl _ = ()
-        member _.Confirm(_,_) = false
+        member _.Confirm(_,_) = confirmResult
 let screenshotDirectory = Environment.GetEnvironmentVariable("DLSITE_UI_SCREENSHOTS")
 AppBuilder.Configure<App>().UseSkia().WithInterFont().UseHeadless(AvaloniaHeadlessPlatformOptions(UseHeadlessDrawing = false)).SetupWithoutStarting() |> ignore
 let root = Path.Combine(Path.GetTempPath(), "dlsite-library-ui-" + Guid.NewGuid().ToString("N"))
@@ -59,7 +76,7 @@ let paths =
         member _.DefaultLogDirectory = Path.Combine(root, "logs") }
 let services = ServiceCollection()
 services.AddLogging() |> ignore
-services.AddSingleton<ICredentialStore, LinuxCredentialStore>() |> ignore
+services.AddSingleton<ICredentialStore, UiCredentials>() |> ignore
 services.AddSingleton<IGameProcesses, UiGames>() |> ignore
 services.AddSingleton<IProcessLocale, UiStarter>() |> ignore
 services.AddSingleton<IShell, RecordingShell>() |> ignore
@@ -560,6 +577,112 @@ click (byLabel "nav.library")
 // When filtered to 0 updatable works, Update all disables with count 0.
 (navSearchBox ()).Text <- "WORK-001"; pump ()
 assertUi (string (updateAllBtn ()).Content = Fmt.fmt1 (Localization.t "library.action.updateAll") 0 && not (updateAllBtn ()).IsEnabled) "Update all disables when 0 updatable works match"
+
+// E2E UI: M6 session-expiry banner appears on invalidation and clears on re-login.
+let auth = provider.GetRequiredService<AuthSession>()
+auth.ApplyLoginAsync("ui-sid-1", "ui-user").GetAwaiter().GetResult()
+pump ()
+assertUi (not (textExists (fun s -> s = Localization.t "auth.sessionExpired"))) "signed-in MainView hides session-expired banner"
+auth.InvalidateLocalSessionAsync().GetAwaiter().GetResult()
+pump ()
+assertUi (textExists (fun s -> s = Localization.t "auth.sessionExpired")
+          && textExists (fun s -> s = Localization.t "auth.queuePaused")
+          && (buttons () |> List.exists (fun b -> string b.Content = Localization.t "auth.relogin")))
+    "M6 session expiry reveals localized banner and re-login action in MainView"
+auth.ApplyLoginAsync("ui-sid-2", "ui-user").GetAwaiter().GetResult()
+pump ()
+assertUi (not (textExists (fun s -> s = Localization.t "auth.sessionExpired"))) "re-login clears MainView session-expired banner"
+
+// E2E UI: SettingsView — collapsed masked SID disclosure, proxy mode gating, live locale & log level persistence.
+click (byLabel "nav.settings")
+let sidBoxes () = descendants () |> List.choose (function :? TextBox as tb when tb.PasswordChar = '*' -> Some tb | _ -> None)
+assertUi ((sidBoxes ()).IsEmpty) "SettingsView keeps manual SID fallback collapsed by default"
+click (buttons () |> List.find (fun b -> (string b.Content).EndsWith(Localization.t "auth.sidFallback")))
+assertUi ((sidBoxes ()).Length = 1 && (buttons () |> List.exists (fun b -> string b.Content = Localization.t "auth.sidLogin")))
+    "SettingsView expands masked manual SID input on disclosure click"
+let proxyUrlBox () = descendants () |> List.pick (function :? TextBox as tb when string tb.PlaceholderText = "http://host:port" -> Some tb | _ -> None)
+assertUi (not (proxyUrlBox ()).IsEnabled) "SettingsView disables custom proxy URL when proxy mode is off"
+let comboContaining itemText =
+    descendants () |> List.pick (function
+        | :? ComboBox as cb when cb.ItemsSource <> null && (cb.ItemsSource |> Seq.cast<obj> |> Seq.exists (fun x -> string x = itemText)) -> Some cb
+        | _ -> None)
+let proxyCombo = comboContaining (Localization.t "settings.proxy.custom")
+proxyCombo.SelectedItem <- Localization.t "settings.proxy.custom"; pump ()
+assertUi ((proxyUrlBox ()).IsEnabled && settings.Current.ProxyMode = "custom")
+    "SettingsView custom proxy mode enables URL input and persists immediately"
+let logCombo = comboContaining (Localization.t "settings.logLevel.debug")
+logCombo.SelectedItem <- Localization.t "settings.logLevel.debug"; pump ()
+assertUi (settings.Current.LogLevel = "Debug") "SettingsView log level change persists immediately"
+let langCombo = comboContaining (Localization.t "settings.language.zh-TW")
+langCombo.SelectedItem <- Localization.t "settings.language.zh-TW"; pump ()
+assertUi (settings.Current.UiLocale = "zh-TW" && settings.Current.ApiLocale = "zh_TW" && Localization.t "nav.settings" = "設定")
+    "SettingsView language switch updates UiLocale, ApiLocale, and live i18n bundle"
+let langComboBack = comboContaining (Localization.t "settings.language.ja")
+langComboBack.SelectedItem <- Localization.t "settings.language.ja"; pump ()
+assertUi (settings.Current.UiLocale = "ja" && settings.Current.ApiLocale = "ja_JP")
+    "SettingsView switches back to ja locale cleanly"
+
+// E2E UI: Protocol deep-link (pendingPlayWorkno) routes MainView -> DetailView multi-exe picker -> launches chosen exe.
+let multiDir = Path.Combine(root, "multi-exe-game")
+Directory.CreateDirectory multiDir |> ignore
+let exeAlpha = Path.Combine(multiDir, "Alpha.exe")
+let exeBeta = Path.Combine(multiDir, "Beta.exe")
+File.WriteAllText(exeAlpha, "alpha")
+File.WriteAllText(exeBeta, "beta")
+let multiWork = WorkItem(Workno = "RJ_MULTI", WorkName = "MULTI-EXE-WORK", MakerName = "MakerM", IsDownloaded = true, InstallPath = multiDir)
+db.UpsertWorks [ multiWork ]
+library.Reload()
+Services.pendingPlayWorkno <- Some "RJ_MULTI"
+window.Content <- Views.MainView.view ()
+pump ()
+assertUi (Services.pendingPlayWorkno.IsNone) "MainView protocol deep-link consumes pendingPlayWorkno"
+let waitMultiPicker () =
+    let mutable tries = 0
+    while not (textExists (fun s -> s = Localization.t "launcher.multiExe")) && tries < 30 do
+        pump (); tries <- tries + 1
+waitMultiPicker ()
+assertUi (textExists (fun s -> s = Localization.t "launcher.multiExe")) "protocol deep-link with multiple EXEs opens DetailView picker"
+let exeCombo = comboContaining exeBeta
+exeCombo.SelectedItem <- exeBeta; pump ()
+let starter = provider.GetRequiredService<IProcessLocale>() :?> UiStarter
+let beforeLaunchCalls = starter.Calls
+click (buttons () |> List.find (fun b -> string b.Content = Localization.t "launcher.launch" && not (b.Classes.Contains "primary")))
+let mutable launchTries = 0
+while starter.Calls = beforeLaunchCalls && launchTries < 30 do
+    pump (); launchTries <- launchTries + 1
+assertUi (starter.Calls = beforeLaunchCalls + 1 && starter.LastExe = exeBeta && db.GetWork("RJ_MULTI").SelectedExe = exeBeta)
+    "multi-exe picker launches chosen executable and persists SelectedExe"
+// Clear launch state for clean exit.
+(provider.GetRequiredService<IGameProcesses>() :?> UiGames).Running <- true
+pump ()
+(provider.GetRequiredService<IGameProcesses>() :?> UiGames).Running <- false
+pump ()
+
+// E2E UI: Uninstall failure retains installed state and displays localized library.uninstallFailed error (Windows file lock).
+if OperatingSystem.IsWindows() then
+    let lockedDir = Path.Combine(root, "locked-uninstall-game")
+    Directory.CreateDirectory lockedDir |> ignore
+    let lockedExe = Path.Combine(lockedDir, "Locked.exe")
+    File.WriteAllText(lockedExe, "busy")
+    let lockedWork = WorkItem(Workno = "RJ_LOCKED", WorkName = "LOCKED-WORK", MakerName = "MakerL", IsDownloaded = true, InstallPath = lockedDir)
+    db.UpsertWorks [ lockedWork ]
+    library.Reload()
+    let shell = provider.GetRequiredService<IShell>() :?> RecordingShell
+    shell.ConfirmResult <- true
+    window.Content <- Views.LibraryView.view ignore ignore
+    pump ()
+    let lockSearch = descendants () |> List.pick (function :? TextBox as tb when string tb.PlaceholderText = Localization.t "library.search" -> Some tb | _ -> None)
+    lockSearch.Text <- "LOCKED-WORK"; pump ()
+    let lockedCheck = descendants () |> List.pick (function :? CheckBox as cb when cb.Content = null -> Some cb | _ -> None)
+    userToggle lockedCheck
+    use _lock = new FileStream(lockedExe, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+    click (byLabel "library.action.uninstall")
+    let mutable errTries = 0
+    while not (textExists (fun s -> s = Localization.t "library.uninstallFailed")) && errTries < 30 do
+        pump (); errTries <- errTries + 1
+    assertUi (textExists (fun s -> s = Localization.t "library.uninstallFailed") && db.GetWork("RJ_LOCKED").IsDownloaded)
+        "batch uninstall failure shows localized error and preserves installed state"
+    shell.ConfirmResult <- false
 
 window.Close()
 Services.shared <- None
