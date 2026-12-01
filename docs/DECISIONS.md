@@ -162,3 +162,10 @@ Apply DoNotVerify to LocalApplicationData for LauncherService's shared lease pat
 - `LinuxShell.Confirm` silently returned `false` on SteamOS/Arch systems without `zenity`/`kdialog`, making destructive confirmations (uninstall, corrupt redownload) fail without feedback. Replace `IShell.Confirm` (`MessageBoxW` / `zenity` / `kdialog`) with a single in-app Avalonia modal confirmation dialog (`DlsiteClient.App.Dialogs.confirmAsync`) styled with the WabiSabi palette and awaited asynchronously via `UiAsync` (preserving ADR-016).
 - Use Avalonia `TopLevel.StorageProvider.OpenFolderPickerAsync` for Settings folder selection (library, cache, log directories) rather than OS-specific shell bindings.
 - Keep per-field debouncers across FuncUI re-renders in `SettingsView` and validate concurrency (`1–16` / `1–8`), rate limit (`>= 0`), non-empty folders, and custom proxy URLs before calling `SettingsService.Update`, displaying inline localized errors while retaining the user's raw text.
+
+## ADR-028: Work number search and Japanese collation
+
+- **Status:** Accepted (R2)
+- Library search uses the existing case-insensitive fuzzy matching across `WorkName`, `MakerName`, and `Workno` (supporting `RJ`/`BJ`/`VJ` work IDs and partial digits).
+- Title and maker sorting use a shared `LibraryService.JapaneseComparer` (`StringComparer.Create(CultureInfo.GetCultureInfo("ja-JP"), ignoreCase: true)`) regardless of UI locale, with deterministic secondary tie-breaking (`WorkName` / `Workno`); other sort columns keep their existing ordering.
+- Verified under Windows Native AOT (`PublishAot=true`, `TrimMode=partial`, `InvariantGlobalization=false`) so ICU kana collation works without falling back to ordinal ordering.

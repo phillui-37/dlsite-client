@@ -808,6 +808,31 @@ if OperatingSystem.IsWindows() then
     assertUi (textExists (fun s -> s = Localization.t "library.uninstallFailed") && db.GetWork("RJ_LOCKED").IsDownloaded)
         "batch uninstall failure shows localized error and preserves installed state"
 
+// R2: verify Japanese kana collation (hiragana/katakana order differs from ordinal) through the library UI.
+let japaneseWorks =
+    [ WorkItem(Workno = "RJ_KANA1", WorkName = "アヒル", MakerName = "カラス")
+      WorkItem(Workno = "RJ_KANA2", WorkName = "いう", MakerName = "あひる") ]
+db.UpsertWorks japaneseWorks
+library.Reload()
+window.Content <- Views.LibraryView.view ignore ignore
+pump ()
+let kanaSearch = descendants () |> List.pick (function :? TextBox as tb when string tb.PlaceholderText = Localization.t "library.search" -> Some tb | _ -> None)
+kanaSearch.Text <- "rj_kana"; pump ()
+let kanaTitles () =
+    descendants () |> List.choose (function :? TextBlock as tb when tb.Text = "アヒル" || tb.Text = "いう" -> Some tb.Text | _ -> None)
+let kanaMakers () =
+    descendants () |> List.choose (function :? TextBlock as tb when tb.Text = "あひる" || tb.Text = "カラス" -> Some tb.Text | _ -> None)
+let titleHeader () = buttons () |> List.find (fun b -> (string b.Content).StartsWith(Localization.t "library.col.title", StringComparison.Ordinal))
+let makerHeader () = buttons () |> List.find (fun b -> (string b.Content).StartsWith(Localization.t "library.col.maker", StringComparison.Ordinal))
+click (titleHeader ())
+assertUi (kanaTitles () = [ "アヒル"; "いう" ]) "Japanese title collation orders katakana ア before hiragana い ascending"
+click (titleHeader ())
+assertUi (kanaTitles () = [ "いう"; "アヒル" ]) "Japanese title collation reverses order descending"
+click (makerHeader ())
+assertUi (kanaMakers () = [ "あひる"; "カラス" ]) "Japanese maker collation orders あひる before カラス ascending"
+click (makerHeader ())
+assertUi (kanaMakers () = [ "カラス"; "あひる" ]) "Japanese maker collation reverses order descending"
+
 Dialogs.setDefaultOwner None
 Dialogs.pickFolderOverride <- None
 window.Close()
