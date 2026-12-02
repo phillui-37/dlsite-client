@@ -37,16 +37,24 @@ class SdkContracts(unittest.TestCase):
         after = windows_job.split("      - name: Check SDK\n", 1)[1]
         return after.split("\n      - ", 1)[0]
 
+    @classmethod
+    def _extract_windows_check_sdk_script(cls, windows_job: str) -> str:
+        check_sdk = cls._extract_windows_check_sdk(windows_job)
+        parts = re.split(r"(?m)^\s*run:\s*\|[-+]?\s*\r?$", check_sdk, maxsplit=1)
+        if len(parts) != 2:
+            raise AssertionError("Check SDK step must define a literal block `run: |` script")
+        return parts[1].lstrip("\r\n")
+
     def test_windows_ci_exports_selected_sdk_sdks_path(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         windows_job = workflow.split("\n  windows:\n", 1)[1].split("\n  linux:\n", 1)[0]
 
-        # Ensure extraction terminates at any subsequent step, including unnamed `- run:` steps.
-        sample_unnamed = "      - name: Check SDK\n        run: |\n          echo ok\n      - run: echo next\n"
-        self.assertNotIn("echo next", self._extract_windows_check_sdk(sample_unnamed))
+        # Ensure extraction terminates at any subsequent step (including unnamed `- run:`) and accepts `run: |-`.
+        sample_unnamed = "      - name: Check SDK\n        run: |-\n          echo ok\n      - run: echo next\n"
+        self.assertEqual("echo ok", self._extract_windows_check_sdk_script(sample_unnamed).strip())
 
         check_sdk = self._extract_windows_check_sdk(windows_job)
-        check_sdk_script = check_sdk.split("        run: |\n", 1)[1]
+        check_sdk_script = self._extract_windows_check_sdk_script(windows_job)
         check_sdk_lines = [
             line.strip()
             for line in check_sdk_script.splitlines()
@@ -135,7 +143,7 @@ class SdkContracts(unittest.TestCase):
         self.assertIsNotNone(winps, "powershell.exe is required on Windows to compile the dotnet.exe test stub")
         workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         windows_job = workflow.split("\n  windows:\n", 1)[1].split("\n  linux:\n", 1)[0]
-        check_sdk_script = self._extract_windows_check_sdk(windows_job).split("        run: |\n", 1)[1]
+        check_sdk_script = self._extract_windows_check_sdk_script(windows_job)
 
         major, minor, _ = SDK["version"].split(".", 2)
         rolled_version = f"{major}.{minor}.200"
