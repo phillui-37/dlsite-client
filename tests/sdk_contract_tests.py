@@ -40,18 +40,36 @@ class SdkContracts(unittest.TestCase):
     @classmethod
     def _extract_windows_check_sdk_script(cls, windows_job: str) -> str:
         check_sdk = cls._extract_windows_check_sdk(windows_job)
-        parts = re.split(r"(?m)^\s*run:\s*\|[-+]?(?:\s+#[^\r\n]*)?\s*\r?$", check_sdk, maxsplit=1)
-        if len(parts) != 2:
+        lines = check_sdk.splitlines()
+        run_idx = None
+        run_indent = 0
+        for i, line in enumerate(lines):
+            if re.match(r"^\s*run:\s*\|[-+]?(?:\s+#[^\r\n]*)?\s*$", line):
+                run_idx = i
+                run_indent = len(line) - len(line.lstrip(" "))
+                break
+        if run_idx is None:
             raise AssertionError("Check SDK step must define a literal block `run: |` script")
-        return parts[1].lstrip("\r\n")
+        body: list[str] = []
+        for line in lines[run_idx + 1 :]:
+            if line.strip() and (len(line) - len(line.lstrip(" "))) <= run_indent:
+                break
+            body.append(line)
+        return "\n".join(body).lstrip("\r\n")
 
     def test_windows_ci_exports_selected_sdk_sdks_path(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         windows_job = workflow.split("\n  windows:\n", 1)[1].split("\n  linux:\n", 1)[0]
 
-        # Ensure extraction terminates at any subsequent step (including unnamed `- run:`) and accepts `run: |- # comment`.
-        sample_unnamed = "      - name: Check SDK\n        run: |- # PowerShell\n          echo ok\n      - run: echo next\n"
-        self.assertEqual("echo ok", self._extract_windows_check_sdk_script(sample_unnamed).strip())
+        # Ensure extraction terminates at sibling keys (`shell:`) or subsequent steps and accepts `run: |- # comment`.
+        sample = (
+            "      - name: Check SDK\n"
+            "        run: |- # PowerShell\n"
+            "          echo ok\n"
+            "        shell: pwsh\n"
+            "      - run: echo next\n"
+        )
+        self.assertEqual("echo ok", self._extract_windows_check_sdk_script(sample).strip())
 
         check_sdk = self._extract_windows_check_sdk(windows_job)
         check_sdk_script = self._extract_windows_check_sdk_script(windows_job)
@@ -96,12 +114,12 @@ class SdkContracts(unittest.TestCase):
 
         ps_write_re = re.compile(
             r"(?i)(?:\$\{?env:MSBuildSDKsPath\}?\s*=|"
-            r"\bMSBuildSDKsPath\s*(?:=|<<)[^\r\n]*(?:>>?|\b(?:Add-Content|Set-Content|Out-File)\b)[^\r\n]*GITHUB_ENV|"
+            r"(?:^|['\"(])MSBuildSDKsPath\s*(?:=|<<)[^\r\n]*(?:>>?|\b(?:Add-Content|Set-Content|Out-File)\b)[^\r\n]*GITHUB_ENV|"
             r"\b(?:Remove-Item|Set-Item|Clear-Item|ri|si|rm|del)\s+(?:-(?:LiteralPath|Path)\s+)?['\"]?Env:\\?MSBuildSDKsPath['\"]?(?=\s|$)|"
             r"SetEnvironmentVariable\s*\(\s*['\"]MSBuildSDKsPath['\"])"
         )
         empty_export_re = re.compile(
-            r"(?i)MSBuildSDKsPath=(?:['\"]|\s|$)[^\r\n]*(?:>>?|\b(?:Add-Content|Set-Content|Out-File)\b)[^\r\n]*GITHUB_ENV"
+            r"(?i)(?:^|['\"(])MSBuildSDKsPath=(?:['\"]|\s|$)[^\r\n]*(?:>>?|\b(?:Add-Content|Set-Content|Out-File)\b)[^\r\n]*GITHUB_ENV"
         )
 
         for sample in ("env: { 'MSBuildSDKsPath': '' }", 'env: { "MSBuildSDKsPath": "" }', "MSBuildSDKsPath: ''"):
@@ -125,6 +143,7 @@ class SdkContracts(unittest.TestCase):
             'Write-Host "Selected MSBuildSDKsPath: $env:MSBuildSDKsPath"',
             'Set-Item Env:SDK_PATH_FOR_DIAGNOSTICS $env:MSBuildSDKsPath',
             "Select-String -Pattern '^MSBuildSDKsPath=' -Path $env:GITHUB_ENV",
+            '"SDK_DIAGNOSTIC=MSBuildSDKsPath=$env:MSBuildSDKsPath" >> $env:GITHUB_ENV',
         ):
             self.assertIsNone(ps_write_re.search(allowed), f"PowerShell pattern must allow read-only {allowed}")
 
