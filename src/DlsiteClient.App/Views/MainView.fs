@@ -21,6 +21,17 @@ type Page =
     | Settings
     | Detail of string
 
+let internal steamPicker (decision: DlsiteClient.Core.Services.LaunchDecision) onLaunch onCancel =
+    let exes = decision.Candidates |> Seq.toList
+    Component(fun ctx ->
+        let selected = ctx.useState (List.head exes)
+        let always = ctx.useState false
+        Border.create [
+            Border.padding 16.0
+            Border.background Paper
+            Border.child (DetailView.exePicker exes selected always onLaunch onCancel)
+        ])
+
 let view () =
     Component(fun ctx ->
         let svc = get ()

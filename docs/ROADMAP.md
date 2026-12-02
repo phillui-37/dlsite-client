@@ -36,13 +36,13 @@ Post-M6 enhancement backlog. Each item is scoped as an independent slice to upda
     - Optional Windows **Locale Emulator (`LEProc.exe`)** path setting and per-work toggle (user-installed external tool; not bundled).
 - **Verify:** Core launch-command tests for per-work runner/env/args and LEProc invocation; DetailView headless UI persistence tests.
 
-### R4. One-click "Add to Steam" (Steam Deck Gaming Mode) — `planned`
+### R4. One-click "Add to Steam" (Steam Deck Gaming Mode) — `done`
 - **Problem:** Users must manually add non-Steam games and artwork in Desktop Mode to launch DLsite works from Steam Gaming Mode.
 - **Scope:**
-  - Write/update non-Steam shortcut entries in Steam's binary `shortcuts.vdf` (creating backup before write, safe atomic replace).
-  - Copy cached cover/main artwork into Steam `userdata/<id>/config/grid/`.
-  - Launch target uses `dlsite-client://play/{workno}` or direct `umu-run`/Proton with `LANG=ja_JP.UTF-8`.
-- **Verify:** Binary VDF parser/writer round-trip regression tests on isolated temp Steam userdata directories (never touches live Steam config in tests).
+  - Update Steam's binary `shortcuts.vdf` while Steam is closed, using an account-local lock, VDF limits, backups, and atomic replacement with Unix mode preservation.
+  - Fill vacant slots in `userdata/<id>/config/grid/`, using the cached bitmap if the original cover bytes were evicted.
+  - Launch the persistent client with `--steam-launch dlsite-client://play/{workno}` and keep it alive until the tracked game exits.
+- **Verified:** Isolated VDF, account selection, backup and artwork regressions passed. Headless Detail checks passed in Japanese and Traditional Chinese at 960 px. See [Milestones](MILESTONES.md) for counts and smoke-test coverage.
 
 ---
 

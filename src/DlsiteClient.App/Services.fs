@@ -23,6 +23,7 @@ type AppServices =
       Downloads: DownloadQueueService
       Settings: SettingsService
       Launcher: LauncherService
+      SteamShortcuts: SteamShortcutService
       Paths: IPathConfig
 #if WINDOWS
       NestImport: INestSettingsImporter
@@ -60,6 +61,13 @@ let build (_args: string[]) : AppServices =
         WindowsPathConfig() :> IPathConfig
 #else
         LinuxPathConfig() :> IPathConfig
+#endif
+
+    let steam: ISteamEnvironment =
+#if WINDOWS
+        WindowsSteamEnvironment() :> ISteamEnvironment
+#else
+        LinuxSteamEnvironment() :> ISteamEnvironment
 #endif
 
     Directory.CreateDirectory paths.AppDataRoot |> ignore
@@ -114,6 +122,7 @@ let build (_args: string[]) : AppServices =
       Downloads = sp.GetRequiredService<DownloadQueueService>()
       Settings = settings
       Launcher = sp.GetRequiredService<LauncherService>()
+      SteamShortcuts = SteamShortcutService(steam)
       Paths = paths
 #if WINDOWS
       NestImport = sp.GetRequiredService<INestSettingsImporter>()
@@ -126,6 +135,9 @@ let build (_args: string[]) : AppServices =
 let mutable shared: AppServices option = None
 
 /// When protocol play needs an exe picker, MainView opens this work's detail.
+// Set only while the Steam executable picker owns the desktop lifetime.
+let mutable internal steamLaunchPicker: (LaunchDecision * (string -> bool -> unit)) option = None
+
 let mutable pendingPlayWorkno: string option = None
 
 let applyLogSettings (logDir: string) (level: string) =

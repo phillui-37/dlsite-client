@@ -24,6 +24,28 @@ public sealed class LauncherService
     public string LaunchLockDirectory { get; init; } = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData, Environment.SpecialFolderOption.DoNotVerify), "dlsite-client", "launch-locks");
     public GameLaunchState GetLaunchState(string workno) => _states.GetValueOrDefault(workno);
+    public async Task<GameLaunchState> WaitForGameExitAsync(string workno, CancellationToken ct = default)
+    {
+        var completed = new TaskCompletionSource<GameLaunchState>(TaskCreationOptions.RunContinuationsAsynchronously);
+        void OnChanged()
+        {
+            var state = GetLaunchState(workno);
+            if (state is GameLaunchState.Idle or GameLaunchState.Failed)
+                completed.TrySetResult(state);
+        }
+
+        Changed += OnChanged;
+        try
+        {
+            OnChanged();
+            return await completed.Task.WaitAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            Changed -= OnChanged;
+        }
+    }
+
     public string GetLaunchError(string workno) => _errors.GetValueOrDefault(workno).Key ?? "launcher.startFailed";
     public int GetLaunchErrorLine(string workno) => _errors.GetValueOrDefault(workno).Line;
     public IReadOnlyList<CompatibilityTool> DiscoverCompatibilityTools() => _process.DiscoverCompatibilityTools();
@@ -146,22 +168,24 @@ public sealed class LauncherService
             }
             _errors.TryRemove(workno, out _);
             _states[workno] = alreadyRunning ? GameLaunchState.Running : GameLaunchState.Starting;
+            Process? nativeChild = null;
             try
             {
                 Changed?.Invoke();
                 if (!alreadyRunning && !anotherLaunch)
-                    StartGame(workno, exePath, always, useJapanLocale);
-                _ = Task.Run(() => ObserveLaunchAsync(workno, exePath, lease));
+                    nativeChild = StartGame(workno, exePath, always, useJapanLocale);
+                _ = Task.Run(() => ObserveLaunchAsync(workno, exePath, lease, nativeChild));
             }
             catch
             {
+                nativeChild?.Dispose();
                 lease?.Dispose();
                 throw;
             }
         }
     }
 
-    private void StartGame(string workno, string exePath, bool always, bool useJapanLocale)
+    private Process? StartGame(string workno, string exePath, bool always, bool useJapanLocale)
     {
         var work = _db.GetWork(workno) ?? throw new LaunchConfigurationException("launcher.workNotFound");
         if (!LaunchProfileParser.TryParseArgs(work.LaunchArgs, out var args, out var argsError))
@@ -183,16 +207,27 @@ public sealed class LauncherService
         };
         var wd = Path.GetDirectoryName(exePath) ?? work.InstallPath!;
         _logger.LogInformation("Launching {Exe} for {Workno}", exePath, workno);
-        _db.SetSelectedExe(workno, always || string.IsNullOrEmpty(work.SelectedExe) ? exePath : work.SelectedExe, useJapanLocale);
-        using var process = _process.StartWithLocale(exePath, wd, options);
+        if (always)
+            _db.SetSelectedExe(workno, exePath, useJapanLocale);
+        var wrapped = (OperatingSystem.IsWindows() && options.UseLocaleEmulator) ||
+            exePath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ||
+            exePath.EndsWith(".bat", StringComparison.OrdinalIgnoreCase) ||
+            exePath.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase);
+        var process = _process.StartWithLocale(exePath, wd, options);
+        if (!wrapped) return process;
+        process?.Dispose();
+        return null;
     }
 
-    private async Task ObserveLaunchAsync(string workno, string exePath, FileStream? lease)
+    private async Task ObserveLaunchAsync(string workno, string exePath, FileStream? lease, Process? nativeChild)
     {
+        bool IsRunning() => _games.IsRunning(exePath) || (nativeChild is not null && !nativeChild.HasExited);
+
         try
         {
             var timer = Stopwatch.StartNew();
-            while (!_games.IsRunning(exePath))
+            // A returned native child confirms startup even if it has already exited.
+            while (nativeChild is null && !IsRunning())
             {
                 if (timer.Elapsed >= StartTimeout)
                 {
@@ -205,7 +240,7 @@ public sealed class LauncherService
             }
             _states[workno] = GameLaunchState.Running;
             Changed?.Invoke();
-            while (_games.IsRunning(exePath)) await Task.Delay(PollInterval).ConfigureAwait(false);
+            while (IsRunning()) await Task.Delay(PollInterval).ConfigureAwait(false);
             lease?.Dispose();
             _states[workno] = GameLaunchState.Idle;
         }
@@ -218,6 +253,7 @@ public sealed class LauncherService
         }
         finally
         {
+            nativeChild?.Dispose();
             lease?.Dispose();
             Changed?.Invoke();
         }
@@ -233,7 +269,7 @@ public sealed class LauncherService
         {
             var d = PrepareLaunch(workno);
             if (d.NeedsUserChoice)
-                return ProtocolLaunchResult.NeedsChoice;
+                return ProtocolLaunchResult.NeedsChoice(d);
             ConfirmAndLaunch(workno, d.ExePath!, always: false, d.UseJapanLocale);
             return ProtocolLaunchResult.Launched;
         }
@@ -259,9 +295,11 @@ public readonly struct ProtocolLaunchResult
     public ProtocolLaunchKind Kind { get; init; }
     public string? ErrorKey { get; init; }
     public int ErrorLine { get; init; }
+    public LaunchDecision? Decision { get; init; }
 
     public static ProtocolLaunchResult Launched => new() { Kind = ProtocolLaunchKind.Launched };
-    public static ProtocolLaunchResult NeedsChoice => new() { Kind = ProtocolLaunchKind.NeedsChoice };
+    public static ProtocolLaunchResult NeedsChoice(LaunchDecision decision) =>
+        new() { Kind = ProtocolLaunchKind.NeedsChoice, Decision = decision };
     public static ProtocolLaunchResult Failed(string key, int line = 0) =>
         new() { Kind = ProtocolLaunchKind.Failed, ErrorKey = key, ErrorLine = line };
 }

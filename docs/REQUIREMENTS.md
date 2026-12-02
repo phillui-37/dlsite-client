@@ -214,3 +214,20 @@ MSI tests must not upgrade or remove an installed copy on this PC. Check all rel
 - On Linux, native targets run directly. Windows games use the per-work runner, global runner, or automatic selection in that order. The runner picker includes Steam, GE-Proton, Wine, and a custom path. Automatic selection skips non-executable runners, and a non-executable explicit override produces a localized error.
 - On Windows, configure the user-installed LEProc.exe in Settings. The per-game Locale Emulator toggle and Japan locale hint are independent. Leaving Settings saves the latest valid LEProc path even if validation is still pending. A reopened Settings page reflects an accepted picker result unless the user has started a newer draft.
 - Validate argument and environment drafts before launch and save valid pending edits before Play, EXE confirmation, or navigation via Back or the sidebar. Show invalid drafts and launch configuration failures in the active UI language. Protocol launches also show the localized reason a launch could not be prepared.
+
+## R4. Add to Steam
+
+Installed works can be added or updated from Detail. The shortcut launches the
+persistent client with `--steam-launch dlsite-client://play/{workno}`.
+The Steam invocation lasts until the tracked game exits. When executable selection
+is required, closing or cancelling the picker ends the invocation. The Steam
+picker starts with “always use” unchecked. A launch saves the executable choice
+only when “always use” is checked.
+Registration requires Steam to be closed and rejects shortcut files over 16 MiB
+or 100,000 total fields, including when an update would exceed either limit.
+The app selects one Steam account and locks its canonical account directory across
+client processes. On Unix it stages files with mode 0600 and preserves the existing
+shortcut file's mode on replacement. It reports the account ID on success and
+prompts for a Steam restart. Cached cover artwork fills vacant grid slots, including
+after raw-byte eviction if the decoded cover is still cached. Shortcut registration
+succeeds when artwork is unavailable.

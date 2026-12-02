@@ -21,7 +21,19 @@ type MainWindow() as this =
         base.MinWidth <- 960.0
         base.MinHeight <- 640.0
         base.Height <- 800.0
-        this.Content <- MainView.view ()
+        match steamLaunchPicker with
+        | Some (decision, choose) ->
+            base.MinWidth <- 420.0
+            base.MinHeight <- 200.0
+            base.Width <- 520.0
+            base.Height <- 240.0
+            this.Content <- MainView.steamPicker decision
+                (fun exe remember ->
+                    choose exe remember
+                    this.Close())
+                (fun () -> this.Close())
+        | None ->
+            this.Content <- MainView.view ()
 
 type App() =
     inherit Application()
@@ -60,7 +72,7 @@ type App() =
 #if WINDOWS
             let mutable asked = false
             win.Opened.Add(fun _ ->
-                if not asked then
+                if not asked && steamLaunchPicker.IsNone then
                     asked <- true
                     maybeAskAsync (get ()) (Some (win :> Avalonia.Controls.Window)) ignore)
 #endif

@@ -90,6 +90,60 @@ let private metaRow (labelKey: string) (value: string) : IView =
     ]
     :> IView
 
+let internal exePicker (exes: string list) (selectedExe: IWritable<string>) (always: IWritable<bool>) onLaunch onCancel =
+    StackPanel.create [
+        StackPanel.spacing 6.0
+        StackPanel.children [
+            TextBlock.create [ TextBlock.text (t "launcher.multiExe") ]
+            ComboBox.create [
+                ComboBox.width 360.0
+                ComboBox.horizontalAlignment HorizontalAlignment.Left
+                ComboBox.dataItems exes
+                ComboBox.selectedItem selectedExe.Current
+                ComboBox.onSelectedItemChanged (fun o ->
+                    match o with
+                    | :? string as s -> selectedExe.Set s
+                    | _ -> ())
+            ]
+            CheckBox.create [
+                CheckBox.content (t "launcher.alwaysUse")
+                CheckBox.isChecked always.Current
+                CheckBox.onIsCheckedChanged (fun e ->
+                    match e.Source with
+                    | :? CheckBox as cb -> always.Set (cb.IsChecked = Nullable true)
+                    | _ -> ())
+            ]
+            StackPanel.create [
+                StackPanel.orientation Orientation.Horizontal
+                StackPanel.spacing 8.0
+                StackPanel.children [
+                    Button.create [
+                        Button.content (t "launcher.launch")
+                        Button.onClick (fun _ ->
+                            onLaunch selectedExe.Current always.Current)
+                    ]
+                    Button.create [
+                        Button.content (t "launcher.cancel")
+                        Button.onClick (fun _ -> onCancel ())
+                    ]
+                ]
+            ]
+        ]
+    ]
+
+let private steamMessage (result: SteamShortcutResult) =
+    match result.Error with
+    | SteamShortcutError.None ->
+        let key = if result.ArtworkCopied then "steamShortcut.saved" else "steamShortcut.savedNoArtwork"
+        String.Format(t key, result.AccountId.ToString(Globalization.CultureInfo.InvariantCulture))
+    | SteamShortcutError.SteamRunning -> t "steamShortcut.steamRunning"
+    | SteamShortcutError.NoSteamAccount -> t "steamShortcut.noAccount"
+    | SteamShortcutError.InvalidVdf -> t "steamShortcut.invalidVdf"
+    | SteamShortcutError.UnsupportedVdf -> t "steamShortcut.unsupportedVdf"
+    | SteamShortcutError.Conflict -> t "steamShortcut.conflict"
+    | SteamShortcutError.ClientExecutableUnavailable -> t "steamShortcut.clientUnavailable"
+    | _ -> t "steamShortcut.writeFailed"
+
 let private detail (workno: string) (onBack: unit -> unit) (navigationFlush: ((unit -> unit) -> unit) ref) =
     Component.create(workno, fun ctx ->
         let svc = get ()
@@ -99,6 +153,9 @@ let private detail (workno: string) (onBack: unit -> unit) (navigationFlush: ((u
         let always = ctx.useState true
         let status = ctx.useState ""
         let tick = ctx.useState 0
+        let steamStatus = ctx.useState ""
+        let steamPending = ctx.useState false
+        let steamBusy = (ctx.useState (ref false)).Current
 
         let onLinux = RuntimeInformation.IsOSPlatform OSPlatform.Linux
         let onWindows = RuntimeInformation.IsOSPlatform OSPlatform.Windows
@@ -396,6 +453,28 @@ let private detail (workno: string) (onBack: unit -> unit) (navigationFlush: ((u
                       ]
                   if w.IsDownloaded then
                       Button.create [
+                          Button.name "detail-add-to-steam"
+                          Button.content (if steamPending.Current then t "steamShortcut.adding" else t "steamShortcut.add")
+                          Button.isEnabled (not steamPending.Current)
+                          Button.minHeight 40.0
+                          Button.onClick (fun _ ->
+                              if active.Value && not steamBusy.Value then
+                                  steamBusy.Value <- true
+                                  steamPending.Set true
+                                  steamStatus.Set ""
+                                  let finish message =
+                                      if active.Value then
+                                          steamBusy.Value <- false
+                                          steamPending.Set false
+                                          steamStatus.Set message
+                                  run
+                                      (fun () ->
+                                          let cover = tryGetExportBytes w.MainImageUrl |> Option.orElseWith (fun () -> tryGetExportBytes w.ThumbUrl)
+                                          svc.SteamShortcuts.AddOrUpdateShortcut(w, Option.toObj cover))
+                                      (steamMessage >> finish)
+                                      (fun _ -> finish (t "steamShortcut.writeFailed")))
+                      ] |> View.withKey "detail-add-to-steam"
+                      Button.create [
                           Button.content (t "launcher.changeExe")
                           Button.minHeight 40.0
                           Button.onClick (fun _ ->
@@ -619,45 +698,9 @@ let private detail (workno: string) (onBack: unit -> unit) (navigationFlush: ((u
                     match exeChoice.Current with
                     | None -> TextBlock.create [ TextBlock.text "" ]
                     | Some exes ->
-                        StackPanel.create [
-                            StackPanel.spacing 6.0
-                            StackPanel.children [
-                                TextBlock.create [ TextBlock.text (t "launcher.multiExe") ]
-                                ComboBox.create [
-                                    ComboBox.width 360.0
-                                    ComboBox.horizontalAlignment HorizontalAlignment.Left
-                                    ComboBox.dataItems exes
-                                    ComboBox.selectedItem selectedExe.Current
-                                    ComboBox.onSelectedItemChanged (fun o ->
-                                        match o with
-                                        | :? string as s -> selectedExe.Set s
-                                        | _ -> ())
-                                ]
-                                CheckBox.create [
-                                    CheckBox.content (t "launcher.alwaysUse")
-                                    CheckBox.isChecked always.Current
-                                    CheckBox.onIsCheckedChanged (fun e ->
-                                        match e.Source with
-                                        | :? CheckBox as cb -> always.Set (cb.IsChecked = Nullable true)
-                                        | _ -> ())
-                                ]
-                                StackPanel.create [
-                                    StackPanel.orientation Orientation.Horizontal
-                                    StackPanel.spacing 8.0
-                                    StackPanel.children [
-                                        Button.create [
-                                            Button.content (t "launcher.launch")
-                                            Button.onClick (fun _ ->
-                                                launch selectedExe.Current always.Current w.UseJapanLocale)
-                                        ]
-                                        Button.create [
-                                            Button.content (t "launcher.cancel")
-                                            Button.onClick (fun _ -> exeChoice.Set None)
-                                        ]
-                                    ]
-                                ]
-                            ]
-                        ]
+                        exePicker exes selectedExe always
+                            (fun exe remember -> launch exe remember w.UseJapanLocale)
+                            (fun () -> exeChoice.Set None)
                     TextBlock.create [
                         TextBlock.text status.Current
                         TextBlock.foreground Error
@@ -685,6 +728,12 @@ let private detail (workno: string) (onBack: unit -> unit) (navigationFlush: ((u
                                 StackPanel.children [
                                     headerCard
                                     actionBar
+                                    TextBlock.create [
+                                        TextBlock.name "detail-steam-status"
+                                        TextBlock.isVisible (steamStatus.Current <> "")
+                                        TextBlock.text steamStatus.Current
+                                        TextBlock.textWrapping TextWrapping.Wrap
+                                    ]
                                     infoCard
                                     launchCard
                                 ]

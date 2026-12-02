@@ -1,4 +1,5 @@
 using System.IO.Compression;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
@@ -16,6 +17,15 @@ using DlsiteClient.Platform.Windows;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
+
+if (args.Length == 4 && args[0] == "--write-steam-shortcut")
+{
+    var service = new SteamShortcutService(new ForbiddenSteamEnvironment(), [args[1]], () => args[2]);
+    Console.WriteLine("STEAM_WRITER_READY");
+    var result = service.AddOrUpdateShortcut(new WorkItem { Workno = args[3], WorkName = args[3] }, null);
+    Environment.ExitCode = result.Error == SteamShortcutError.None ? 0 : 1;
+    return;
+}
 
 if (args.Length == 2 && args[0] == "--hold-launch-lease")
 {
@@ -46,6 +56,292 @@ int passed = 0;
 void Check(bool ok, string label) { if (!ok) throw new Exception(label); passed++; Console.WriteLine("PASS " + label); }
 void Write(string path, string text) { Directory.CreateDirectory(Path.GetDirectoryName(path)!); File.WriteAllText(path, text); }
 await CheckLaunchProfiles(root, Check, Write);
+await CheckSteamShortcuts(root, Check);
+
+static async Task CheckSteamShortcuts(string root, Action<bool, string> check)
+{
+    var userdata = Path.Combine(root, "steam", "userdata");
+    var config = Path.Combine(userdata, "17", "config");
+    Directory.CreateDirectory(config);
+    var path = Path.Combine(config, "shortcuts.vdf");
+    var exe = Path.Combine(root, "client build", "dlsite-client.exe");
+    Directory.CreateDirectory(Path.GetDirectoryName(exe)!);
+    File.WriteAllBytes(exe, []);
+    var environment = new ForbiddenSteamEnvironment();
+    SteamShortcutService Service(Action? beforeMove = null, Action<string>? beforeBackup = null) =>
+        new(environment, [userdata], () => exe, beforeMove, beforeBackup);
+    var work = new WorkItem { Workno = "RJ001", WorkName = "Title" };
+    var jpg = new byte[] { 0xff, 0xd8, 0xff, 1 };
+    var png = Convert.FromHexString("89504e470d0a1a0a");
+    var webp = "RIFF\0\0\0\0WEBP"u8.ToArray();
+
+    static byte[] Header(byte tag, string key) => [tag, .. Encoding.UTF8.GetBytes(key), 0];
+    static byte[] Text(string key, string value) => [.. Header(1, key), .. Encoding.UTF8.GetBytes(value), 0];
+    static byte[] Map(string key, params byte[][] fields) => [.. Header(0, key), .. fields.SelectMany(f => f), 8];
+    static byte[] Vdf(params byte[][] fields) => [.. Map("shortcuts", fields), 8];
+    static byte[] Id(params byte[] bytes) => [.. Header(2, "appid"), .. bytes];
+    string[] Backups() => Directory.GetFiles(config, "shortcuts.vdf.bak-*");
+    byte[] Read() => File.ReadAllBytes(path);
+
+    const string playUri = "dlsite-client://play/RJ001";
+    IProtocolHandler protocol = OperatingSystem.IsWindows() ? new WindowsProtocolHandler() : new LinuxProtocolHandler();
+    check(AppProtocol.ParseLaunchArguments(protocol, ["--steam-launch", playUri]) == (true, "RJ001") &&
+        AppProtocol.ParseLaunchArguments(protocol, [playUri]) == (false, "RJ001") &&
+        AppProtocol.ParseLaunchArguments(protocol, [playUri, "--steam-launch"]) == (true, null),
+        "R4 Steam launch arguments distinguish Steam mode from desktop and reject a missing Steam URI");
+
+    var originalTarget = Map("0", Id(0xf7, 0xe8, 0x1f, 0xec), Text("aPPName", "日本語タイトル"),
+        Text("Exe", "\"C:\\Dlsite.exe\""), Text("StartDir", "\"C:\\\""), Text("launchOPTIONS", "dlsite-client://play/rj001"),
+        Text("icon", "custom-icon"), Map("tags", Text("0", "日本語")), Text("Extra", "one"), Text("Extra", "two"));
+    var sibling = Map("5", Id(0x01, 0x00, 0x00, 0xff), Text("AppName", "Other"),
+        Map("tags", Text("4", "日本語")), Text("Unknown", "original"));
+    var fixture = Vdf(originalTarget, sibling);
+    check(SteamShortcutsVdf.Parse(fixture).Serialize().SequenceEqual(fixture), "R4 ordered VDF fixture round-trips byte-identically");
+    check(SteamShortcutsVdf.ComputeShortcutAppId("\"C:\\Dlsite.exe\"", "Title") == 3961514231u,
+        "R4 IEEE CRC32 vector matches unsigned AppID");
+
+    File.WriteAllBytes(path, fixture);
+    var grid = Path.Combine(config, "grid");
+    Directory.CreateDirectory(grid);
+    File.WriteAllBytes(Path.Combine(grid, "3961514231p.png"), png);
+    work.WorkName = "Renamed";
+    var result = Service().AddOrUpdateShortcut(work, jpg);
+    var expectedTarget = Map("0", Id(0xf7, 0xe8, 0x1f, 0xec), Text("aPPName", "Renamed"),
+        Text("Exe", $"\"{exe}\""), Text("StartDir", $"\"{Path.GetDirectoryName(exe)}\""),
+        Text("launchOPTIONS", "--steam-launch dlsite-client://play/RJ001"), Text("icon", "custom-icon"),
+        Map("tags", Text("0", "日本語")), Text("Extra", "one"), Text("Extra", "two"));
+    check(result.Error == SteamShortcutError.None && Read().SequenceEqual(Vdf(expectedTarget, sibling)),
+        "R4 rename and moved executable preserve AppID wire bytes, key casing, unknown fields and sibling bytes");
+    check(Backups().Length == 1 && File.ReadAllBytes(Backups()[0]).SequenceEqual(fixture), "R4 backup preserves exact source bytes");
+    check(result.ArtworkCopied && File.ReadAllBytes(Path.Combine(grid, "3961514231p.png")).SequenceEqual(png) &&
+        !File.Exists(Path.Combine(grid, "3961514231p.jpg")) &&
+        File.ReadAllBytes(Path.Combine(grid, "3961514231.jpg")).SequenceEqual(jpg) &&
+        File.ReadAllBytes(Path.Combine(grid, "3961514231_hero.jpg")).SequenceEqual(jpg),
+        "R4 literal unsigned JPEG grid filenames preserve custom PNG portrait");
+    File.Delete(Path.Combine(grid, "3961514231p.png"));
+    check(Service().AddOrUpdateShortcut(work, jpg).ArtworkCopied && Backups().Length == 1 &&
+        Read().SequenceEqual(Vdf(expectedTarget, sibling)) &&
+        File.ReadAllBytes(Path.Combine(grid, "3961514231p.jpg")).SequenceEqual(jpg),
+        "R4 migrated Steam launch options match on repeat and fill missing portrait without rewriting");
+
+    var second = new WorkItem { Workno = "RJ002", WorkName = "Shared title" };
+    var third = new WorkItem { Workno = "RJ003", WorkName = second.WorkName };
+    check(Service().AddOrUpdateShortcut(second, png).ArtworkCopied, "R4 detects and copies PNG");
+    check(Service().AddOrUpdateShortcut(third, webp).ArtworkCopied, "R4 detects and copies WebP");
+    var secondId = SteamShortcutsVdf.ComputeShortcutAppId($"\"{exe}\"", second.WorkName);
+    var thirdId = SteamShortcutsVdf.ComputeShortcutAppId($"\"{exe}\"", "Shared title [RJ003]");
+    var withCollision = Read();
+    var backupCount = Backups().Length;
+    check(secondId != thirdId && withCollision.AsSpan().IndexOf(Header(0, "6")) >= 0 &&
+        withCollision.AsSpan().IndexOf(Text("AppName", "Shared title [RJ003]")) >= 0 &&
+        File.ReadAllBytes(Path.Combine(grid, $"{secondId}p.png")).SequenceEqual(png) &&
+        File.ReadAllBytes(Path.Combine(grid, $"{thirdId}_hero.webp")).SequenceEqual(webp),
+        "R4 sparse keys append and same-title works receive distinct IDs and display names");
+    check(Service().AddOrUpdateShortcut(third, webp).Error == SteamShortcutError.None &&
+        Read().SequenceEqual(withCollision) && Backups().Length == backupCount,
+        "R4 repeat click keeps disambiguated name and skips rewrite and backup");
+
+    var partialUri = Map("0", Id(0xf7, 0xe8, 0x1f, 0xec),
+        Text("LaunchOptions", "dlsite-client://play/RJ001 --flag"));
+    File.WriteAllBytes(path, Vdf(partialUri));
+    check(Service().AddOrUpdateShortcut(work, null).Error == SteamShortcutError.None &&
+        SteamShortcutsVdf.Parse(Read()).Count == 2 && Read().AsSpan().IndexOf(partialUri) >= 0,
+        "R4 LaunchOptions containing extra arguments do not match the play URI");
+
+    static byte[] IdOf(uint value) => Id((byte)value, (byte)(value >> 8), (byte)(value >> 16), (byte)(value >> 24));
+    var occupiedIds = Vdf(Map("0", IdOf(secondId)), Map("1", IdOf(thirdId)));
+    File.WriteAllBytes(path, occupiedIds);
+    check(Service().AddOrUpdateShortcut(third, null).Error == SteamShortcutError.Conflict && Read().SequenceEqual(occupiedIds),
+        "R4 disambiguated AppID collision fails without changes");
+
+    File.WriteAllBytes(path, Vdf(originalTarget, originalTarget));
+    check(Service().AddOrUpdateShortcut(work, null).Error == SteamShortcutError.Conflict &&
+        Read().SequenceEqual(Vdf(originalTarget, originalTarget)), "R4 duplicate play URI fails without changes");
+    File.WriteAllBytes(path, fixture);
+    var backupCollision = "";
+    result = Service(beforeBackup: backup => { backupCollision = backup; File.WriteAllText(backup, "occupied"); })
+        .AddOrUpdateShortcut(work, null);
+    check(result.Error == SteamShortcutError.WriteFailed && Read().SequenceEqual(fixture) &&
+        File.ReadAllText(backupCollision) == "occupied" && Directory.GetFiles(config, "*.tmp").Length == 0,
+        "R4 backup failure aborts without touching source or leaving temp data");
+    result = Service(beforeMove: () => throw new IOException("pre-move fault")).AddOrUpdateShortcut(work, null);
+    check(result.Error == SteamShortcutError.WriteFailed && Read().SequenceEqual(fixture) &&
+        Directory.GetFiles(config, "*.tmp").Length == 0, "R4 pre-move failure cleans temporary file");
+    result = Service(beforeMove: () => File.WriteAllBytes(path, Vdf())).AddOrUpdateShortcut(work, null);
+    check(result.Error == SteamShortcutError.WriteFailed && Read().SequenceEqual(Vdf()) &&
+        Directory.GetFiles(config, "*.tmp").Length == 0, "R4 concurrent external edit is preserved");
+
+    var deep = Map("leaf");
+    for (var i = 0; i < 33; i++)
+        deep = Map("child", deep);
+
+    // The fields span multiple maps so a per-map limit cannot reject this fixture.
+    var half = Enumerable.Repeat(Text("x", ""), SteamShortcutsVdf.MaxFieldCount / 2 - 1).ToArray();
+    var atFieldLimit = Vdf(Map("a", half), Map("b", half[..^1]));
+    var excessFields = Vdf(Map("a", half), Map("b", half));
+    var oversizedHeader = Vdf(Text("padding", ""));
+    var oversized = new byte[SteamShortcutService.MaxVdfBytes + 1];
+    oversizedHeader.AsSpan(0, oversizedHeader.Length - 3).CopyTo(oversized);
+    oversized.AsSpan(oversizedHeader.Length - 3, oversized.Length - oversizedHeader.Length).Fill((byte)'x');
+    oversized[^2] = oversized[^1] = 8;
+    check(SteamShortcutsVdf.Parse(atFieldLimit).Count == 2, "R4 field budget allows exactly 100,000 fields");
+    foreach (var (bytes, error, label) in new (byte[], SteamShortcutError, string)[]
+    {
+        (fixture[..^1], SteamShortcutError.InvalidVdf, "truncation"),
+        ([.. fixture, 42], SteamShortcutError.InvalidVdf, "trailing garbage"),
+        (Vdf([5, 0]), SteamShortcutError.UnsupportedVdf, "unknown wire tag"),
+        (Vdf([1, 0xff, 0, 0]), SteamShortcutError.InvalidVdf, "invalid UTF-8"),
+        (Vdf(deep), SteamShortcutError.InvalidVdf, "excessive nesting"),
+        (oversized, SteamShortcutError.InvalidVdf, "oversized VDF"),
+        (excessFields, SteamShortcutError.InvalidVdf, "excessive total field count across maps"),
+        (atFieldLimit, SteamShortcutError.InvalidVdf, "an update exceeding the field budget")
+    })
+    {
+        File.WriteAllBytes(path, bytes);
+        backupCount = Backups().Length;
+        check(Service().AddOrUpdateShortcut(work, png).Error == error && Read().SequenceEqual(bytes) &&
+            Backups().Length == backupCount, $"R4 rejects {label} before writing");
+    }
+
+    var guardedUserdata = Path.Combine(root, "steam-running", "userdata");
+    var guardedConfig = Path.Combine(guardedUserdata, "17", "config");
+    Directory.CreateDirectory(guardedConfig);
+    var guardedPath = Path.Combine(guardedConfig, "shortcuts.vdf");
+    File.WriteAllBytes(guardedPath, fixture);
+    foreach (var runningOnProbe in new[] { 1, 2 })
+    {
+        var probes = 0;
+        var guarded = new SteamShortcutService(environment, [guardedUserdata], () => exe,
+            isSteamRunningOverride: () => ++probes >= runningOnProbe);
+        check(guarded.AddOrUpdateShortcut(work, png).Error == SteamShortcutError.SteamRunning &&
+            probes == runningOnProbe && File.ReadAllBytes(guardedPath).SequenceEqual(fixture) &&
+            Directory.GetFileSystemEntries(guardedConfig).SequenceEqual([guardedPath]),
+            $"R4 Steam running on probe {runningOnProbe} leaves the VDF, backups and artwork untouched");
+    }
+
+    if (!OperatingSystem.IsWindows())
+    {
+        const UnixFileMode ownerOnly = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        const UnixFileMode existingMode = ownerOnly | UnixFileMode.GroupRead;
+        File.WriteAllBytes(path, fixture);
+        File.SetUnixFileMode(path, existingMode);
+        UnixFileMode stagedMode = 0;
+        result = Service(beforeMove: () =>
+        {
+            if (!OperatingSystem.IsWindows())
+                stagedMode = File.GetUnixFileMode(Directory.GetFiles(config, "shortcuts.vdf.*.tmp").Single());
+        })
+            .AddOrUpdateShortcut(work, null);
+        check(result.Error == SteamShortcutError.None && stagedMode == ownerOnly,
+            "R4 Unix staging uses mode 0600");
+        check(File.GetUnixFileMode(path) == existingMode && Read().SequenceEqual(Vdf(expectedTarget, sibling)),
+            "R4 replacement preserves the existing Unix mode");
+    }
+
+    File.Delete(path);
+    result = Service().AddOrUpdateShortcut(work, null);
+    check(result.Error == SteamShortcutError.None && !result.ArtworkCopied && SteamShortcutsVdf.Parse(Read()).Count == 1,
+        "R4 missing VDF creates one shortcut without artwork");
+    File.WriteAllBytes(path, []);
+    backupCount = Backups().Length;
+    result = Service().AddOrUpdateShortcut(work, [1, 2, 3]);
+    check(result.Error == SteamShortcutError.None && !result.ArtworkCopied &&
+        Backups().Length == backupCount + 1 && Backups().Any(backup => new FileInfo(backup).Length == 0),
+        "R4 empty file is backed up and invalid artwork is skipped");
+
+    File.WriteAllBytes(path, Vdf());
+    using var enteredMove = new ManualResetEventSlim();
+    using var releaseMove = new ManualResetEventSlim();
+    var first = Task.Run(() => Service(beforeMove: () =>
+    {
+        enteredMove.Set();
+        if (!releaseMove.Wait(TimeSpan.FromSeconds(5))) throw new IOException("Test move timed out.");
+    }).AddOrUpdateShortcut(work, null));
+    var otherTemp = Directory.CreateDirectory(Path.Combine(root, "other-steam-writer-temp")).FullName;
+    var start = new ProcessStartInfo(Environment.ProcessPath!) { RedirectStandardOutput = true, UseShellExecute = false };
+    foreach (var arg in new[] { "--write-steam-shortcut", userdata, exe, second.Workno })
+        start.ArgumentList.Add(arg);
+    foreach (var name in new[] { "TMPDIR", "TEMP", "TMP" })
+        start.Environment[name] = otherTemp;
+    if (!enteredMove.Wait(TimeSpan.FromSeconds(5)))
+        throw new Exception("First Steam writer did not reach the move gate");
+    using var overlapping = Process.Start(start)!;
+    try
+    {
+        var ready = await overlapping.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(3));
+        var childExit = overlapping.WaitForExitAsync();
+        var blocked = await Task.WhenAny(childExit, Task.Delay(200)) != childExit;
+        var lockPath = Path.Combine(userdata, "17", ".dlsite-shortcuts.lock");
+        check(ready == "STEAM_WRITER_READY" && blocked && File.Exists(lockPath) &&
+            Directory.GetFileSystemEntries(otherTemp).Length == 0 && Read().SequenceEqual(Vdf()),
+            "R4 competing process with different temp settings waits on the account-local lock");
+    }
+    finally
+    {
+        releaseMove.Set();
+        await overlapping.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(6));
+    }
+    check((await first).Error == SteamShortcutError.None && overlapping.ExitCode == 0 &&
+        SteamShortcutsVdf.Parse(Read()).Count == 2,
+        "R4 cross-process writers serialize and preserve both shortcut entries");
+
+    var newer = Path.Combine(userdata, "29", "config");
+    var lowest = Path.Combine(userdata, "2");
+    Directory.CreateDirectory(newer);
+    Directory.CreateDirectory(lowest);
+    foreach (var name in new[] { "0", "anonymous", "nonnumeric", "4294967296" })
+        Directory.CreateDirectory(Path.Combine(userdata, name));
+    var local = Path.Combine(newer, "localconfig.vdf");
+    File.WriteAllBytes(local, []);
+    File.SetLastWriteTimeUtc(local, DateTime.UtcNow.AddHours(1));
+    check(Service().AddOrUpdateShortcut(work, null).AccountId == 29, "R4 newest localconfig chooses one account");
+    File.SetLastWriteTimeUtc(local, DateTime.UtcNow.AddHours(-1));
+    check(Service().AddOrUpdateShortcut(work, null).AccountId == 17, "R4 fallback shortcut timestamp outranks older localconfig");
+    File.Delete(local);
+    File.Delete(Path.Combine(newer, "shortcuts.vdf"));
+    File.Delete(path);
+    check(Service().AddOrUpdateShortcut(work, null).AccountId == 2, "R4 no timestamps break ties by positive numeric account ID");
+    static void LinkDirectory(string link, string target)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            Directory.CreateSymbolicLink(link, target);
+            return;
+        }
+
+        using var junction = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
+            "cmd.exe", $"/d /c mklink /J \"{link}\" \"{target}\"") { UseShellExecute = false })!;
+        junction.WaitForExit();
+        if (junction.ExitCode != 0)
+            throw new IOException("Could not create isolated Steam junction fixture.");
+    }
+
+    var alias = Path.Combine(root, "steam-alias");
+    var nestedAlias = Path.Combine(root, "userdata-alias");
+    LinkDirectory(alias, Path.GetDirectoryName(userdata)!);
+    try
+    {
+        var aliasRoot = Path.Combine(alias, "userdata");
+        LinkDirectory(nestedAlias, aliasRoot);
+        string[] roots = [nestedAlias, aliasRoot, userdata];
+        check(SteamPaths.ExistingRoots(roots, StringComparer.Ordinal).Count == 1 &&
+            new SteamShortcutService(environment, roots, () => exe).AddOrUpdateShortcut(work, null).AccountId == 2,
+            "R4 linked userdata roots canonicalize through aliased ancestors to the same account");
+    }
+    finally
+    {
+        if (Directory.Exists(nestedAlias))
+            Directory.Delete(nestedAlias);
+        Directory.Delete(alias);
+    }
+    var placeholders = Path.Combine(root, "placeholders");
+    Directory.CreateDirectory(Path.Combine(placeholders, "0"));
+    Directory.CreateDirectory(Path.Combine(placeholders, "anonymous"));
+    check(new SteamShortcutService(environment, [placeholders], () => exe).AddOrUpdateShortcut(work, null).Error
+        == SteamShortcutError.NoSteamAccount, "R4 placeholder-only root yields no Steam account");
+    check(new SteamShortcutService(environment, [], () => exe).AddOrUpdateShortcut(work, null).Error
+        == SteamShortcutError.NoSteamAccount, "R4 empty override never probes the host");
+}
 
 
 static async Task CheckLaunchProfiles(string root, Action<bool, string> check, Action<string, string> write)
@@ -710,24 +1006,122 @@ Check(launches.TryBeginPreparation("LAUNCH") && !launches.TryBeginPreparation("L
 launches.ConfirmAndLaunch("LAUNCH",gameFile,false,false);
 launches.ConfirmAndLaunch("LAUNCH",gameFile,false,false);
 Check(gameStarter.Calls==1 && launches.GetLaunchState("LAUNCH")==GameLaunchState.Starting, "slow start stays pending and duplicate launch is rejected");
+var gameExit = launches.WaitForGameExitAsync("LAUNCH");
+Check(!gameExit.IsCompleted, "R4 Steam lifetime waits while the game is starting");
 var secondLauncher=NewLauncher();
 secondLauncher.ConfirmAndLaunch("LAUNCH",gameFile,false,false);
 Check(gameStarter.Calls==1, "executable lease prevents a second launcher service from launching again");
 gameProcesses.Running=true;
 for(var i=0;i<100 && launches.GetLaunchState("LAUNCH")!=GameLaunchState.Running;i++) await Task.Delay(5);
 Check(launches.GetLaunchState("LAUNCH")==GameLaunchState.Running, "process detection ends starting status");
+Check(!gameExit.IsCompleted, "R4 Steam lifetime waits while the game is running");
 launches.ConfirmAndLaunch("LAUNCH",gameFile,false,false);
 Check(gameStarter.Calls==1, "running game cannot be launched twice");
 gameProcesses.Running=false;
 for(var i=0;i<100 && (launches.GetLaunchState("LAUNCH")!=GameLaunchState.Idle || secondLauncher.GetLaunchState("LAUNCH")!=GameLaunchState.Idle);i++) await Task.Delay(5);
 Check(launches.GetLaunchState("LAUNCH")==GameLaunchState.Idle, "process exit clears launch state");
+Check(await gameExit.WaitAsync(TimeSpan.FromSeconds(5)) == GameLaunchState.Idle,
+    "R4 Steam lifetime completes when the game exits");
 launches.ConfirmAndLaunch("LAUNCH",gameFile,false,false);
+var failedExit = launches.WaitForGameExitAsync("LAUNCH");
 for(var i=0;i<100 && launches.GetLaunchState("LAUNCH")!=GameLaunchState.Failed;i++) await Task.Delay(5);
 Check(launches.GetLaunchError("LAUNCH")=="launcher.startTimeout" && gameStarter.Calls==2, "missing process times out and releases the previous lease");
+Check(await failedExit.WaitAsync(TimeSpan.FromSeconds(5)) == GameLaunchState.Failed,
+    "R4 Steam lifetime completes when process detection times out");
 gameStarter.Throw=true;
 try { launches.ConfirmAndLaunch("LAUNCH",gameFile,false,false); throw new Exception("Expected launch failure"); }
 catch(IOException) { }
 Check(launches.GetLaunchState("LAUNCH")==GameLaunchState.Failed, "launch exception clears pending state");
+Check(await launches.WaitForGameExitAsync("LAUNCH").WaitAsync(TimeSpan.FromSeconds(5)) == GameLaunchState.Failed,
+    "R4 Steam lifetime observes a launch failure that already happened");
+
+var pickerInstall = Directory.CreateDirectory(Path.Combine(root, "launch-choice")).FullName;
+var pickerExe = Path.Combine(pickerInstall, "first.exe");
+Write(pickerExe, "synthetic");
+db.UpsertWorks([new WorkItem { Workno = "LAUNCH_CHOICE", InstallPath = pickerInstall }]);
+gameStarter.Throw = false;
+var pickerLauncher = NewLauncher();
+async Task FinishPickerLaunchAsync()
+{
+    var exit = pickerLauncher.WaitForGameExitAsync("LAUNCH_CHOICE");
+    gameProcesses.Running = true;
+    for (var i = 0; i < 100 && pickerLauncher.GetLaunchState("LAUNCH_CHOICE") == GameLaunchState.Starting; i++)
+        await Task.Delay(5);
+    gameProcesses.Running = false;
+    if (await exit.WaitAsync(TimeSpan.FromSeconds(5)) != GameLaunchState.Idle)
+        throw new Exception("Picker launch did not finish normally");
+}
+Check(pickerLauncher.TryProtocolLaunch("LAUNCH_CHOICE").Kind == ProtocolLaunchKind.Launched &&
+    string.IsNullOrEmpty(db.GetWork("LAUNCH_CHOICE")!.SelectedExe),
+    "R4 single executable launches without saving a choice");
+await FinishPickerLaunchAsync();
+
+Write(Path.Combine(pickerInstall, "second.exe"), "synthetic");
+Check(pickerLauncher.TryProtocolLaunch("LAUNCH_CHOICE").Kind == ProtocolLaunchKind.NeedsChoice,
+    "R4 multiple executables require a choice");
+pickerLauncher.ConfirmAndLaunch("LAUNCH_CHOICE", pickerExe, false, false);
+await FinishPickerLaunchAsync();
+Check(string.IsNullOrEmpty(db.GetWork("LAUNCH_CHOICE")!.SelectedExe) &&
+    pickerLauncher.TryProtocolLaunch("LAUNCH_CHOICE").Kind == ProtocolLaunchKind.NeedsChoice,
+    "R4 unchecked executable choice is requested again");
+pickerLauncher.ConfirmAndLaunch("LAUNCH_CHOICE", pickerExe, true, false);
+await FinishPickerLaunchAsync();
+Check(db.GetWork("LAUNCH_CHOICE")!.SelectedExe == pickerExe &&
+    pickerLauncher.TryProtocolLaunch("LAUNCH_CHOICE").Kind == ProtocolLaunchKind.Launched,
+    "R4 remembered executable choice launches directly next time");
+await FinishPickerLaunchAsync();
+
+var scriptPath = Path.Combine(install, "start.sh");
+Write(scriptPath, "#!/bin/sh\n");
+db.UpsertWorks([new WorkItem { Workno = "LAUNCH_NATIVE", InstallPath = install }]);
+var nativeStart = new ProcessStartInfo(Environment.ProcessPath!)
+    { RedirectStandardInput = true, RedirectStandardOutput = true, UseShellExecute = false };
+nativeStart.ArgumentList.Add("--hold-launch-lease");
+nativeStart.ArgumentList.Add(Path.Combine(root, "native-child.lock"));
+using (var nativeChild = Process.Start(nativeStart)!)
+using (var nativeInput = nativeChild.StandardInput)
+{
+    if (await nativeChild.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(5)) != "LEASE_READY")
+        throw new Exception("Native child fixture did not start");
+    var nativeLauncher = new LauncherService(db, new CountingStarter { Child = nativeChild },
+        NullLogger<LauncherService>.Instance, new FakeGames())
+    {
+        PollInterval = TimeSpan.FromMilliseconds(5), StartTimeout = TimeSpan.FromMilliseconds(500),
+        LaunchLockDirectory = Path.Combine(root, "launch-locks")
+    };
+    var running = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var starting = false;
+    nativeLauncher.Changed += () =>
+    {
+        var state = nativeLauncher.GetLaunchState("LAUNCH_NATIVE");
+        if (state == GameLaunchState.Starting) starting = true;
+        if (state == GameLaunchState.Running) running.TrySetResult();
+    };
+    nativeLauncher.ConfirmAndLaunch("LAUNCH_NATIVE", scriptPath, false, false);
+    var nativeExit = nativeLauncher.WaitForGameExitAsync("LAUNCH_NATIVE");
+    await Task.WhenAny(running.Task, nativeExit).WaitAsync(TimeSpan.FromSeconds(5));
+    Check(starting && running.Task.IsCompleted && !nativeExit.IsCompleted,
+        "R4 native child enters Running and keeps Steam waiting without an executable path match");
+    nativeInput.Close();
+    Check(await nativeExit.WaitAsync(TimeSpan.FromSeconds(5)) == GameLaunchState.Idle,
+        "R4 native child exit returns Steam lifetime to Idle");
+}
+
+using (var exitedChild = Process.Start(nativeStart)!)
+{
+    exitedChild.StandardInput.Close();
+    exitedChild.WaitForExit();
+    var nativeLauncher = new LauncherService(db, new CountingStarter { Child = exitedChild },
+        NullLogger<LauncherService>.Instance, new FakeGames { Running = false })
+    {
+        PollInterval = TimeSpan.FromMilliseconds(5), StartTimeout = TimeSpan.FromSeconds(5),
+        LaunchLockDirectory = Path.Combine(root, "launch-locks")
+    };
+    nativeLauncher.ConfirmAndLaunch("LAUNCH_NATIVE", scriptPath, false, false);
+    Check(await nativeLauncher.WaitForGameExitAsync("LAUNCH_NATIVE").WaitAsync(TimeSpan.FromSeconds(1)) ==
+        GameLaunchState.Idle, "R4 already-exited native child returns promptly to Idle");
+}
+
 Check(new GameProcesses().IsRunning(Environment.ProcessPath!), "real process monitor finds the current executable by name and path");
 var leaseKey=OperatingSystem.IsWindows() ? Path.GetFullPath(gameFile).ToUpperInvariant() : Path.GetFullPath(gameFile);
 var leaseName=Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(leaseKey)))+".lock";
@@ -1224,7 +1618,8 @@ sealed class CountingStarter : IProcessLocale
     public IReadOnlyList<CompatibilityTool> DiscoverCompatibilityTools() => [];
     public int Calls;
     public bool Throw;
-    public System.Diagnostics.Process? StartWithLocale(string p,string w,GameLaunchOptions options) { if(Throw) throw new IOException("test start failure"); Interlocked.Increment(ref Calls); return null; }
+    public Process? Child;
+    public System.Diagnostics.Process? StartWithLocale(string p,string w,GameLaunchOptions options) { if(Throw) throw new IOException("test start failure"); Interlocked.Increment(ref Calls); return Child; }
 }
 
 sealed class ParallelTagHttpFactory : IHttpClientFactory
@@ -1476,4 +1871,11 @@ sealed class LoopbackArchiveServer : IAsyncDisposable
         try { await _acceptLoop.ConfigureAwait(false); } catch { }
         _cts.Dispose();
     }
+}
+
+sealed class ForbiddenSteamEnvironment : ISteamEnvironment
+{
+    public bool IsSteamRunning() => throw new InvalidOperationException("Host Steam process detection forbidden in tests.");
+    public IReadOnlyList<string> DiscoverUserdataRoots() => throw new InvalidOperationException("Host Steam discovery forbidden in tests.");
+    public string? ResolveClientExecutablePath() => throw new InvalidOperationException("Host executable discovery forbidden in tests.");
 }

@@ -65,4 +65,23 @@ public interface IShell
 public static class AppProtocol
 {
     public const string Scheme = "dlsite-client";
+    public const string SteamLaunchFlag = "--steam-launch";
+
+    public static (bool IsSteamLaunch, string? Workno) ParseLaunchArguments(
+        IProtocolHandler protocol, string[] args)
+    {
+        var index = Array.IndexOf(args, SteamLaunchFlag);
+        var isSteamLaunch = index >= 0;
+        var playArgs = isSteamLaunch
+            ? index + 1 < args.Length ? new[] { args[index + 1] } : []
+            : args;
+        return (isSteamLaunch, protocol.TryParsePlayWorkno(playArgs, out var workno) ? workno : null);
+    }
+}
+
+public interface ISteamEnvironment
+{
+    bool IsSteamRunning();
+    IReadOnlyList<string> DiscoverUserdataRoots();
+    string? ResolveClientExecutablePath();
 }
