@@ -142,7 +142,7 @@ Use the SDK `WINDOWS` symbol for the Windows-specific target. Include NestImport
 
 Use the work's store section for public product.json. Parse genres first, then only genre links in product HTML main_genre blocks. This small parser uses bounded regex operations and no new runtime package. Missing, blocked or invalid metadata leaves tags blank. A semaphore serializes requests; successful and empty results are cached for the session. Persist only tags_json so an asynchronous metadata response cannot replace installation state.
 
-Use LauncherService state events for the indeterminate start indicator. Match the selected executable by process name and path, including Wine argv paths. A file lease keyed by executable path prevents another app instance from starting the same target. Retain the lease until process exit or the three-minute detection timeout. Process monitoring uses IGameProcesses for deterministic tests. This does not infer a different executable spawned by a bootstrap launcher, and process detection does not imply window readiness.
+Use LauncherService state events for the indeterminate start indicator. Match the selected executable by process name and path, including Wine argv paths. For a direct native launch, also track the returned child process so an interpreter can satisfy process detection for a shebang script. A file lease keyed by executable path prevents another app instance from starting the same target. Retain the lease until process exit or the three-minute detection timeout. Process monitoring uses IGameProcesses for deterministic tests. This does not infer a different executable spawned by a bootstrap launcher, and process detection does not imply window readiness.
 
 ## ADR-024: Linux credential-helper early exit
 
@@ -179,3 +179,29 @@ Apply DoNotVerify to LocalApplicationData for LauncherService's shared lease pat
 - Use a shared parser for quoted argument tokens and line-based environment assignments. Pass tokens through ArgumentList and apply user environment overrides last.
 - On Linux, restore the AppImage host environment before applying runner settings. Preserve automatic runner priority and support explicit Proton and Wine paths.
 - On Windows, LEProc receives the absolute game executable and a Windows-quoted argument tail. Launch tracking and leases remain keyed to the game executable. See ADR-015 for the independent Japan locale hint.
+
+## ADR-030: Binary Steam shortcut registration
+
+Use a dependency-free, bounded binary VDF codec and preserve untouched entries
+byte-for-byte. Identify DLsite shortcuts by their play URI and retain existing
+AppIDs on update. New AppIDs use Steam's IEEE CRC32 convention. Snapshots are
+limited to 16 MiB and parsing permits at most 100,000 fields across the entire
+document, including the root map, with the existing nesting limit of 32.
+Updates must also fit the byte and field budgets before committing.
+Legacy bare play URIs migrate in place to `--steam-launch` options.
+Steam launches open a window only for executable selection and keep the process
+alive until the launch tracker reports completion.
+
+Platform adapters discover Steam and the persistent client executable. Core selects
+the most recently used numeric account and serializes updates with a cross-process
+lock stored in the canonical account directory, independent of the process temp
+directory. Registration checks that Steam is closed before and after acquiring
+the lock, verifies the source snapshot, backs it up, and atomically commits
+changed bytes while preserving existing Unix permissions. Files are staged with
+Unix mode 0600. Artwork uses raw cached bytes when available and can export a
+decoded cover as PNG after raw-byte eviction.
+
+Implement and verify in order: codec and fixture round-trip, isolated service
+transactions, then Detail rendering and asynchronous actions under both locales.
+Tests override Steam discovery with isolated userdata roots, including an empty
+override for the no-account case.

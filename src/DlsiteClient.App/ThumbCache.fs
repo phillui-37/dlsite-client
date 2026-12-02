@@ -22,6 +22,28 @@ type ThumbStatus =
     | Failed
 
 let private cache = ConcurrentDictionary<string, ThumbStatus>(StringComparer.Ordinal)
+// Keep at most 64 covers, with a 512 KiB limit per retained image.
+let private rawCache = ConcurrentDictionary<string, byte[]>(StringComparer.Ordinal)
+let private rawOrder = System.Collections.Generic.Queue<string>()
+let private rawGate = obj ()
+
+let private storeBytes url (bytes: byte[]) =
+    if not (String.IsNullOrWhiteSpace url) && bytes.Length <= 512 * 1024 then
+        lock rawGate (fun () ->
+            if not (rawCache.ContainsKey url) then
+                if rawOrder.Count = 64 then rawCache.TryRemove(rawOrder.Dequeue()) |> ignore
+                rawOrder.Enqueue url
+            rawCache[url] <- bytes)
+
+let tryGetBytes (url: string | null) : byte[] option =
+    if String.IsNullOrWhiteSpace url then None
+    else
+        match rawCache.TryGetValue (nonNull url) with
+        | true, bytes -> Some bytes
+        | _ -> None
+
+let internal setCachedBytesForTest url bytes = storeBytes url bytes
+
 let private inFlight = ConcurrentDictionary<string, byte>(StringComparer.Ordinal)
 let private http =
     let c = new HttpClient()
@@ -56,15 +78,34 @@ let tryPeek (url: string) : Bitmap option =
     | Ready bmp -> Some bmp
     | _ -> None
 
+let tryGetExportBytes (url: string | null) : byte[] option =
+    match tryGetBytes url with
+    | Some bytes -> Some bytes
+    | None ->
+        Option.ofObj url
+        |> Option.bind tryPeek
+        |> Option.map (fun bmp ->
+            use stream = new MemoryStream()
+            bmp.Save(stream, PngBitmapEncoderOptions.Default)
+            stream.ToArray())
+
+let private cacheImage url (stream: MemoryStream) =
+    stream.Position <- 0L
+    let bmp = new Bitmap(stream)
+    if stream.Length <= 512L * 1024L then storeBytes url (stream.ToArray())
+    cache[url] <- Ready bmp
+
+let internal setCachedImageForTest url (bytes: byte[]) =
+    use stream = new MemoryStream(bytes)
+    cacheImage url stream
+
 let private download (url: string) =
     task {
         try
             use! stream = http.GetStreamAsync(url)
             use ms = new MemoryStream()
             do! stream.CopyToAsync(ms)
-            ms.Position <- 0L
-            let bmp = new Bitmap(ms)
-            cache[url] <- Ready bmp
+            cacheImage url ms
         with _ ->
             cache[url] <- Failed
         inFlight.TryRemove(url) |> ignore

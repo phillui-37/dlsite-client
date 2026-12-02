@@ -221,5 +221,16 @@
   "launcher.localeEmulatorMissing": "設定で LEProc.exe のパスを指定してください。",
   "launcher.localeEmulatorInvalid": "存在する LEProc.exe の絶対パスを指定してください。",
   "launcher.runnerInvalid": "指定した互換ツールを開けません。ゲーム詳細または設定でパスを確認してください。",
-  "launcher.runnerMissing": "Proton または Wine が見つかりません。インストールするか、互換ツールのパスを指定してください。"
+  "launcher.runnerMissing": "Proton または Wine が見つかりません。インストールするか、互換ツールのパスを指定してください。",
+  "steamShortcut.add": "Steam に追加",
+  "steamShortcut.adding": "Steam に追加中…",
+  "steamShortcut.saved": "Steam アカウント {0} に保存しました。反映するには Steam を再起動してください。",
+  "steamShortcut.savedNoArtwork": "Steam アカウント {0} に保存しました。画像の追加はスキップしました。反映するには Steam を再起動してください。",
+  "steamShortcut.steamRunning": "Steam ????????????????????",
+  "steamShortcut.noAccount": "Steam アカウントが見つかりません。",
+  "steamShortcut.invalidVdf": "Steam のショートカットファイルが壊れています。",
+  "steamShortcut.unsupportedVdf": "Steam のショートカットファイルの形式に対応していません。",
+  "steamShortcut.conflict": "Steam ショートカットが重複しているため保存できません。",
+  "steamShortcut.clientUnavailable": "起動に使えるアプリの実行ファイルが見つかりません。",
+  "steamShortcut.writeFailed": "Steam ショートカットを保存できませんでした。"
 }

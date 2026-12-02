@@ -221,5 +221,16 @@
   "launcher.localeEmulatorMissing": "請在設定中指定 LEProc.exe 的路徑。",
   "launcher.localeEmulatorInvalid": "請輸入現有 LEProc.exe 的絕對路徑。",
   "launcher.runnerInvalid": "無法開啟指定的相容性工具，請在遊戲詳情或設定中檢查路徑。",
-  "launcher.runnerMissing": "找不到 Proton 或 Wine。請安裝其中一項，或指定相容性工具的路徑。"
+  "launcher.runnerMissing": "找不到 Proton 或 Wine。請安裝其中一項，或指定相容性工具的路徑。",
+  "steamShortcut.add": "加入 Steam",
+  "steamShortcut.adding": "正在加入 Steam…",
+  "steamShortcut.saved": "已儲存至 Steam 帳號 {0}。請重新啟動 Steam 以套用變更。",
+  "steamShortcut.savedNoArtwork": "已儲存至 Steam 帳號 {0}，並略過圖片。請重新啟動 Steam 以套用變更。",
+  "steamShortcut.steamRunning": "??? Steam ??????",
+  "steamShortcut.noAccount": "找不到 Steam 帳號。",
+  "steamShortcut.invalidVdf": "Steam 捷徑檔案已損毀。",
+  "steamShortcut.unsupportedVdf": "不支援此 Steam 捷徑檔案格式。",
+  "steamShortcut.conflict": "Steam 捷徑發生衝突，無法儲存。",
+  "steamShortcut.clientUnavailable": "找不到可用於啟動的應用程式執行檔。",
+  "steamShortcut.writeFailed": "無法儲存 Steam 捷徑。"
 }

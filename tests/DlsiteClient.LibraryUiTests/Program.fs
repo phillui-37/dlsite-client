@@ -106,6 +106,7 @@ Services.shared <- Some {
     Provider = provider; Auth = provider.GetRequiredService<AuthSession>(); Library = library
     Downloads = provider.GetRequiredService<DownloadQueueService>(); Settings = settings
     Launcher = provider.GetRequiredService<LauncherService>(); Paths = paths
+    SteamShortcuts = SteamShortcutService(LinuxSteamEnvironment(), steamUserdataRootsOverride = [||])
     Protocol = LinuxProtocolHandler(); Startup = LinuxStartupRegistration(); Shell = provider.GetRequiredService<IShell>(); LocalesDir = Path.GetFullPath "locales" }
 let window = Window(Width = 1600., Height = 1000.)
 Dialogs.setDefaultOwner (Some window)
@@ -604,6 +605,16 @@ click (byLabel "nav.library")
 // When filtered to 0 updatable works, Update all disables with count 0.
 (navSearchBox ()).Text <- "WORK-001"; pump ()
 assertUi (string (updateAllBtn ()).Content = Fmt.fmt1 (Localization.t "library.action.updateAll") 0 && not (updateAllBtn ()).IsEnabled) "Update all disables when 0 updatable works match"
+
+// Retire the queue fixture before signing in. Its seeded jobs would otherwise
+// resume during the auth check and write to the catalog fixture's SQLite connection.
+window.Content <- null
+pump ()
+dlQueue.DisposeAsync().AsTask().GetAwaiter().GetResult()
+db.SaveDownloadJobs [||]
+Services.shared <- Some { Services.get () with Downloads = provider.GetRequiredService<DownloadQueueService>() }
+window.Content <- Views.MainView.view ()
+pump ()
 
 // E2E UI: M6 session-expiry banner appears on invalidation and clears on re-login.
 let auth = provider.GetRequiredService<AuthSession>()
@@ -1157,6 +1168,148 @@ finally
     Views.SettingsView.FilePickerOverride <- None
     Views.SettingsView.FolderPickerOverride <- None
     starter.Tools <- [||]
+
+let checkSteamShortcutUi () =
+    let savedServices = Services.get ()
+    let savedWidth = window.Width
+    let localeDir = Path.GetFullPath "locales"
+    let png = Convert.FromBase64String "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
+    let cover = "r4-fixture-cover"
+    let installed = WorkItem(Workno = "RJ_R4_INSTALLED", WorkName = "Steam fixture", IsDownloaded = true,
+                             MainImageUrl = cover, LocalUpdateDate = "2025-01-01", UpdateDate = "2026-01-01")
+    let uninstalled = WorkItem(Workno = "RJ_R4_UNINSTALLED", WorkName = "Uninstalled fixture")
+    db.UpsertWorks [ installed; uninstalled ]
+    library.Reload()
+    ThumbCache.setCachedBytesForTest cover png
+    let exe = Path.Combine(root, "client.exe")
+    File.WriteAllBytes(exe, [||])
+    let environment =
+        { new ISteamEnvironment with
+            member _.IsSteamRunning() = failwith "Host Steam process detection is forbidden"
+            member _.DiscoverUserdataRoots() = failwith "Host Steam discovery is forbidden"
+            member _.ResolveClientExecutablePath() = failwith "Host executable discovery is forbidden" }
+    let openWork (work: WorkItem) =
+        window.Content <- Views.DetailView.view work.Workno ignore
+        pump ()
+    let steamButton () = buttons () |> List.find (fun b -> b.Name = "detail-add-to-steam")
+    let status () =
+        descendants () |> List.tryPick (function :? TextBlock as tb when tb.Name = "detail-steam-status" && tb.IsVisible -> Some tb | _ -> None)
+    let awaitStatus () =
+        let until = Diagnostics.Stopwatch.StartNew()
+        while (status ()).IsNone && until.Elapsed < TimeSpan.FromSeconds 5.0 do pump ()
+        status () |> Option.defaultWith (fun () -> failwith "Steam result did not appear")
+    window.Width <- 960.
+    openWork uninstalled
+    assertUi (buttons () |> List.forall (fun b -> b.Name <> "detail-add-to-steam"))
+        "R4 uninstalled work hides Add to Steam"
+    for locale in [ "ja"; "zh-TW" ] do
+        Localization.globalI18n.Load(locale, localeDir)
+        let userdata = Path.Combine(root, "steam-" + locale, "userdata")
+        let config = Path.Combine(userdata, "314", "config")
+        Directory.CreateDirectory config |> ignore
+        use entered = new ManualResetEventSlim()
+        use release = new ManualResetEventSlim()
+        let onWorker = ref false
+        let service =
+            SteamShortcutService(environment, [| userdata |], Func<string>(fun () -> exe),
+                Action(fun () ->
+                    onWorker.Value <- not (Dispatcher.UIThread.CheckAccess())
+                    entered.Set()
+                    if not (release.Wait(TimeSpan.FromSeconds 5.0)) then raise (IOException("Steam test gate timed out"))))
+        Services.shared <- Some { savedServices with SteamShortcuts = service }
+        openWork installed
+        let button = steamButton ()
+        assertUi (button.IsEnabled && string button.Content = Localization.t "steamShortcut.add")
+            ("R4 installed work shows localized Add to Steam " + locale)
+        try
+            click button
+            let until = Diagnostics.Stopwatch.StartNew()
+            while not entered.IsSet && (status ()).IsNone && until.Elapsed < TimeSpan.FromSeconds 3.0 do pump ()
+            assertUi (entered.IsSet && onWorker.Value && not (steamButton ()).IsEnabled &&
+                      string (steamButton ()).Content = Localization.t "steamShortcut.adding")
+                ("R4 click runs off UI thread and disables while pending " + locale)
+        finally
+            release.Set()
+        let feedback = awaitStatus ()
+        assertUi (feedback.Text = String.Format(Localization.t "steamShortcut.saved", "314") && (steamButton ()).IsEnabled)
+            ("R4 success identifies account and prompts Steam restart " + locale)
+        let panel = (steamButton ()).GetLogicalParent() :?> WrapPanel
+        assertUi (window.Bounds.Width = 960. && panel.Bounds.Right <= 960. &&
+                  (panel.Children |> Seq.forall (fun child -> child.Bounds.Width > 0. && child.Bounds.Right <= panel.Bounds.Width + 0.5)) &&
+                  feedback.TextWrapping = Avalonia.Media.TextWrapping.Wrap && feedback.Bounds.Right <= 960.)
+            ("R4 actions and wrapping status fit at 960px " + locale)
+        let vdf = Path.Combine(config, "shortcuts.vdf")
+        let bytes = File.ReadAllBytes vdf
+        let appId = SteamShortcutsVdf.ComputeShortcutAppId("\"" + exe + "\"", installed.WorkName).ToString(Globalization.CultureInfo.InvariantCulture)
+        let grid = Path.Combine(config, "grid")
+        assertUi (SteamShortcutsVdf.Parse(bytes).Count = 1 &&
+                  ([ appId + "p.png"; appId + ".png"; appId + "_hero.png" ] |> List.forall (fun name ->
+                      File.ReadAllBytes(Path.Combine(grid, name)) = png)))
+            ("R4 button writes valid VDF and all three cached PNG slots " + locale)
+        click (steamButton ())
+        let repeatStatus = awaitStatus ()
+        assertUi (repeatStatus.Text = String.Format(Localization.t "steamShortcut.savedNoArtwork", "314") &&
+                  File.ReadAllBytes(vdf) = bytes && Directory.GetFiles(config, "shortcuts.vdf.bak-*").Length = 0)
+            ("R4 repeat click preserves a single entry without backup " + locale)
+        let runningService =
+            SteamShortcutService(environment, [| userdata |], Func<string>(fun () -> exe),
+                                 isSteamRunningOverride = Func<bool>(fun () -> true))
+        Services.shared <- Some { savedServices with SteamShortcuts = runningService }
+        openWork installed
+        click (steamButton ())
+        let message = Localization.t "steamShortcut.steamRunning"
+        assertUi (message <> "steamShortcut.steamRunning" && (awaitStatus ()).Text = message && (steamButton ()).IsEnabled)
+            ("R4 running Steam displays localized error and re-enables Add to Steam " + locale)
+
+    for index in 0 .. 64 do
+        let url = if index = 0 then cover else "r4-fixture-cover-" + string index
+        ThumbCache.setCachedImageForTest url png
+    assertUi ((ThumbCache.tryGetBytes cover).IsNone && (ThumbCache.tryPeek cover).IsSome)
+        "R4 first decoded cover stays cached after loading 65 distinct cover URLs"
+    let evictionUserdata = Path.Combine(root, "steam-eviction", "userdata")
+    let evictionConfig = Path.Combine(evictionUserdata, "314", "config")
+    Directory.CreateDirectory evictionConfig |> ignore
+    let evictionService = SteamShortcutService(environment, [| evictionUserdata |], Func<string>(fun () -> exe))
+    Services.shared <- Some { savedServices with SteamShortcuts = evictionService }
+    openWork installed
+    click (steamButton ())
+    let feedback = awaitStatus ()
+    let appId = SteamShortcutsVdf.ComputeShortcutAppId("\"" + exe + "\"", installed.WorkName).ToString(Globalization.CultureInfo.InvariantCulture)
+    let evictionGrid = Path.Combine(evictionConfig, "grid")
+    assertUi (feedback.Text = String.Format(Localization.t "steamShortcut.saved", "314") &&
+              SteamShortcutsVdf.Parse(File.ReadAllBytes(Path.Combine(evictionConfig, "shortcuts.vdf"))).Count = 1 &&
+              Directory.GetFiles(evictionGrid).Length = 3 &&
+              ([ appId + "p.png"; appId + ".png"; appId + "_hero.png" ] |> List.forall (fun name ->
+                  use image = new Avalonia.Media.Imaging.Bitmap(Path.Combine(evictionGrid, name))
+                  image.PixelSize = PixelSize(1, 1))))
+        "R4 Add to Steam exports all three decodable grid files after raw cover eviction"
+
+    Services.shared <- Some { savedServices with SteamShortcuts = SteamShortcutService(environment, [||]) }
+    openWork installed
+    click (steamButton ())
+    assertUi ((awaitStatus ()).Text = Localization.t "steamShortcut.noAccount")
+        "R4 empty isolated override displays localized no-account error"
+    Services.shared <- Some savedServices
+    window.Width <- savedWidth
+
+checkSteamShortcutUi ()
+
+let steamDecision = LaunchDecision.NeedsChoice([| exeAlpha; exeBeta |], multiDir, false)
+for remember in [ false; true ] do
+    let mutable picked = None
+    window.Content <- Views.MainView.steamPicker steamDecision (fun exe always -> picked <- Some(exe, always)) ignore
+    pump ()
+    let alwaysUse =
+        descendants () |> List.pick (function
+            | :? CheckBox as cb when string cb.Content = Localization.t "launcher.alwaysUse" -> Some cb
+            | _ -> None)
+    let initiallyUnchecked = alwaysUse.IsChecked = Nullable false
+    if remember then userToggle alwaysUse
+    (comboContaining exeBeta).SelectedItem <- exeBeta
+    pump ()
+    click (byLabel "launcher.launch")
+    assertUi (initiallyUnchecked && picked = Some(exeBeta, remember))
+        (if remember then "R4 Steam picker forwards a checked choice" else "R4 Steam picker defaults to an unchecked choice")
 
 Dialogs.setDefaultOwner None
 Dialogs.pickFolderOverride <- None
