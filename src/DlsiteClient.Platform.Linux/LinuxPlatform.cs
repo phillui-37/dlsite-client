@@ -395,17 +395,7 @@ public sealed class LinuxProcessLocale : IProcessLocale
     private static string HostPath() => Environment.GetEnvironmentVariable(
         Environment.GetEnvironmentVariable("DLSITE_BUNDLED_RUNTIME") == "1" ? "DLSITE_HOST_PATH" : "PATH") ?? "";
 
-    [DllImport("libc", EntryPoint = "faccessat")]
-    private static extern int CheckAccess(int directory, [MarshalAs(UnmanagedType.LPUTF8Str)] string path, int mode, int flags);
-
-    private static bool IsExecutableFile(string path)
-    {
-        const int currentDirectory = -100; // AT_FDCWD
-        const int execute = 1; // X_OK
-        const int effectiveIds = 0x200; // AT_EACCESS
-        return OperatingSystem.IsLinux() && File.Exists(path)
-            && CheckAccess(currentDirectory, path, execute, effectiveIds) == 0;
-    }
+    private static bool IsExecutableFile(string path) => LaunchProfileParser.HasLinuxExecuteAccess(path);
 
     private static string? FindOnPath(string name, string path, Func<string, bool> isExecutable) =>
         PathCandidates(name, path, isExecutable).FirstOrDefault();
@@ -455,8 +445,75 @@ public sealed class LinuxStartupRegistration : IStartupRegistration
 }
 
 [SupportedOSPlatform("linux")]
-public sealed class LinuxShell : IShell
+public sealed class LinuxShell(Func<string, ProcessStartInfo> openHelper, int openExitWaitMs = 5000) : IShell
 {
+    public LinuxShell() : this(BuildOpenPathStartInfo) { }
+
+    public static ProcessStartInfo BuildOpenPathStartInfo(string target)
+    {
+        var info = new ProcessStartInfo { FileName = "xdg-open", UseShellExecute = false, CreateNoWindow = true };
+        info.ArgumentList.Add(target);
+        LinuxHostEnvironment.Restore(info);
+        return info;
+    }
+
+    public static ProcessStartInfo BuildOpenWithAppStartInfo(string appPath, string targetPath)
+    {
+        var info = new ProcessStartInfo { FileName = appPath, UseShellExecute = false,
+            WorkingDirectory = Path.GetDirectoryName(Path.GetFullPath(appPath)) ?? "" };
+        info.ArgumentList.Add(targetPath);
+        LinuxHostEnvironment.Restore(info);
+        return info;
+    }
+
+    public ShellOpenResult OpenPath(string path)
+    {
+        var process = StartProcess(openHelper(RequireTarget(path)));
+        int code;
+        try
+        {
+            if (!process.WaitForExit(openExitWaitMs))
+                return new ShellOpenResult(false, WaitForExitAsync(process));
+            code = process.ExitCode;
+        }
+        catch
+        {
+            process.Dispose();
+            throw;
+        }
+        process.Dispose();
+        if (code != 0)
+            throw new InvalidOperationException($"Open helper exited with code {code}");
+        return ShellOpenResult.Confirmed;
+    }
+
+    private static async Task<int> WaitForExitAsync(Process process)
+    {
+        using (process)
+        {
+            await process.WaitForExitAsync().ConfigureAwait(false);
+            return process.ExitCode;
+        }
+    }
+
+    public void OpenWithApp(string appPath, string targetPath)
+    {
+        if (!LaunchProfileParser.ValidateExternalAppPath(appPath))
+            throw new FileNotFoundException("External application not found", appPath);
+        Start(BuildOpenWithAppStartInfo(appPath, RequireTarget(targetPath)));
+    }
+
+    private static string RequireTarget(string path) =>
+        File.Exists(path) || Directory.Exists(path) ? path : throw new FileNotFoundException("Open target not found", path);
+
+    private static void Start(ProcessStartInfo info)
+    {
+        using var process = StartProcess(info);
+    }
+
+    private static Process StartProcess(ProcessStartInfo info) =>
+        Process.Start(info) ?? throw new InvalidOperationException("External process could not be started");
+
     public void OpenFolder(string path)
     {
         Directory.CreateDirectory(path);
@@ -469,13 +526,7 @@ public sealed class LinuxShell : IShell
     {
         try
         {
-            LinuxHostEnvironment.Start(new ProcessStartInfo
-            {
-                FileName = "xdg-open",
-                Arguments = $"\"{target}\"",
-                UseShellExecute = false,
-                CreateNoWindow = true
-            });
+            LinuxHostEnvironment.Start(BuildOpenPathStartInfo(target));
         }
         catch
         {

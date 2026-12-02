@@ -63,10 +63,22 @@ type UiCredentials() =
 
 type RecordingShell() =
     let mutable opened = ""
+    let mediaCalls = System.Collections.Concurrent.ConcurrentQueue<string option * string * bool>()
     member _.Opened = opened
+    member _.MediaCalls = mediaCalls.ToArray()
+    member val OpenResult = ShellOpenResult.Confirmed with get, set
     interface IShell with
         member _.OpenFolder path = opened <- path
         member _.OpenUrl _ = ()
+        member this.OpenPath path =
+            mediaCalls.Enqueue((None, path, Dispatcher.UIThread.CheckAccess()))
+            this.OpenResult
+        member _.OpenWithApp(appPath, targetPath) = mediaCalls.Enqueue((Some appPath, targetPath, Dispatcher.UIThread.CheckAccess()))
+let args = Environment.GetCommandLineArgs()
+if args.Length = 3 && args.[1] = "--delayed-open-exit" then
+    Thread.Sleep 200
+    Environment.Exit(int args.[2])
+
 let screenshotDirectory = Environment.GetEnvironmentVariable("DLSITE_UI_SCREENSHOTS")
 AppBuilder.Configure<App>().UseSkia().WithInterFont().UseHeadless(AvaloniaHeadlessPlatformOptions(UseHeadlessDrawing = false)).SetupWithoutStarting() |> ignore
 let root = Path.Combine(Path.GetTempPath(), "dlsite-library-ui-" + Guid.NewGuid().ToString("N"))
@@ -107,7 +119,7 @@ launcher.add_PlaytimeUpdated(Action(library.RefreshPlaytimeSnapshot))
 Services.shared <- Some {
     Provider = provider; Auth = provider.GetRequiredService<AuthSession>(); Library = library
     Downloads = provider.GetRequiredService<DownloadQueueService>(); Settings = settings
-    Launcher = launcher; Paths = paths
+    Launcher = launcher; MediaOpener = provider.GetRequiredService<MediaOpenerService>(); Paths = paths
     SteamShortcuts = SteamShortcutService(LinuxSteamEnvironment(), steamUserdataRootsOverride = [||])
     Protocol = LinuxProtocolHandler(); Startup = LinuxStartupRegistration(); Shell = provider.GetRequiredService<IShell>(); LocalesDir = Path.GetFullPath "locales" }
 let window = Window(Width = 1600., Height = 1000.)
@@ -1089,7 +1101,11 @@ try
         editBox "settings-le-path" lePath
         Dispatcher.UIThread.RunJobs()
         sidebarClick "nav.library"
-        settleProfile (fun () -> persistedLe () = lePath && workerThread.Task.IsCompleted)
+        settleProfile (fun () ->
+            persistedLe () = lePath && workerThread.Task.IsCompleted &&
+            (descendants () |> List.exists (function
+                | :? TextBox as box -> box.Name = "settings-le-path"
+                | _ -> false) |> not))
             "R3 leaving Settings flushes the typed LEProc path to storage"
         assertUi (workerThread.Task.Result <> Environment.CurrentManagedThreadId)
             "R3 LEProc persistence runs off the UI thread"
@@ -1103,8 +1119,7 @@ try
     click (byLabel "nav.settings")
     // Complete the picker only after the view has been disposed.
     (buttonByName "browse-le").RaiseEvent(RoutedEventArgs(Button.ClickEvent))
-    sidebarClick "nav.library"
-    Dispatcher.UIThread.RunJobs()
+    click (byLabel "nav.library")
     click (byLabel "nav.settings")
     assertUi ((textBoxByName "settings-le-path").Text = lePath)
         "R3 reopened Settings displays the previously saved path before picker completion"
@@ -1698,11 +1713,469 @@ let checkPersonalMetadataUi () =
 
 checkPersonalMetadataUi ()
 
+let checkExternalMediaUi () =
+    let recording = provider.GetRequiredService<IShell>() :?> RecordingShell
+    let fixtureFile directory name =
+        let path = Path.Combine(Directory.CreateDirectory(Path.Combine(root, directory)).FullName, name)
+        File.WriteAllText(path, "")
+        path
+    let player = fixtureFile "r6-apps" "external player.exe"
+    let otherPlayer = fixtureFile "r6-apps" "second player.exe"
+    if OperatingSystem.IsLinux() then
+        for path in [player; otherPlayer] do File.SetUnixFileMode(path, UnixFileMode.UserRead ||| UnixFileMode.UserExecute)
+    let media =
+        [ "SOU", "album.m3u", "detail.openAudio"
+          "MNG", "book.cbz", "detail.openImages"
+          "ICG", "image.png", "detail.openImages"
+          "MOV", "video.mp4", "detail.openVideo" ]
+        |> List.map (fun (kind, file, label) ->
+            let target = fixtureFile ("r6-" + kind) file
+            WorkItem(Workno = "RJ-R6-" + kind, WorkName = "R6 " + kind, WorkType = kind,
+                     IsDownloaded = true, InstallPath = Path.GetDirectoryName target), target, label)
+    let games =
+        [ "RPG", "GAME"; "", "UNKNOWN" ]
+        |> List.map (fun (kind, id) ->
+            WorkItem(Workno = "RJ-R6-" + id, WorkName = "R6 " + id, WorkType = kind,
+                     IsDownloaded = true, InstallPath = gameDir))
+    db.UpsertWorks (List.map (fun (work, _, _) -> work) media @ games)
+    let audioWork, audioTarget, _ = List.head media
+    db.SetLaunchArgs(audioWork.Workno, "\"unclosed")
+    db.SetLaunchEnv(audioWork.Workno, "invalid environment")
+    library.Reload()
+
+    let present name = descendants () |> List.exists (function :? Control as c -> c.Name = name | _ -> false)
+    let visible text =
+        descendants () |> List.exists (function :? TextBlock as block -> block.IsEffectivelyVisible && block.Text = text | _ -> false)
+    let fits (control: Control) =
+        match control.TranslatePoint(Point(0., 0.), window) |> Option.ofNullable with
+        | Some p -> p.X >= 0. && control.Bounds.Width > 0. && p.X + control.Bounds.Width <= window.ClientSize.Width + 1.
+        | None -> false
+    let openMedia app target trigger label =
+        let before = recording.MediaCalls.Length
+        trigger ()
+        settleProfile (fun () ->
+            let calls = recording.MediaCalls
+            calls.Length = before + 1 && calls.[before] = (app, target, false)) label
+    let persisted () = SettingsService(db, paths).Current
+    let fields =
+        [ "settings-audio-player-path", "browse-audio-player", "settings.audioPlayerPath"
+          "settings-image-viewer-path", "browse-image-viewer", "settings.imageViewerPath"
+          "settings-video-player-path", "browse-video-player", "settings.videoPlayerPath" ]
+    let invalidMessage () = Localization.t "settings.validation.externalAppInvalid"
+    let localeDir = Path.GetFullPath "locales"
+    let originalLocale = settings.Current.UiLocale
+    let originalWidth = window.Width
+    try
+        window.Width <- 960.
+        for locale, platform in [ "ja", (true, false); "zh-TW", (false, true) ] do
+            let tag = "R6 " + locale + " "
+            settings.Update(fun s ->
+                s.UiLocale <- locale
+                s.AudioPlayerPath <- null
+                s.ImageViewerPath <- null
+                s.VideoPlayerPath <- null)
+            Localization.globalI18n.Load(locale, localeDir)
+            Views.SettingsView.PlatformOverride <- Some platform
+            Views.DetailView.PlatformOverride <- Some platform
+            for work, target, label in media do
+                showDetail work.Workno ignore
+                let button = buttonByName "detail-open-media"
+                assertUi (button.IsEffectivelyVisible && string button.Content = Localization.t label &&
+                          (buttons () |> List.forall (fun b ->
+                              string b.Content <> Localization.t "detail.play" &&
+                              string b.Content <> Localization.t "launcher.changeExe")) &&
+                          not (present "detail-add-to-steam") && not (present "detail-launch-args") &&
+                          not (visible (Localization.t "launcher.noExe")) &&
+                          not (visible (Localization.t "launcher.noExecutable")))
+                    (tag + work.WorkType + " uses the localized media action and omits game controls")
+                let summary = byName "detail-external-app" :?> TextBlock
+                assertUi (fits button && fits summary && fits (byName "detail-notes") &&
+                          summary.Text.Contains(Localization.t "detail.externalAppDefault"))
+                    (tag + work.WorkType + " Detail fits 960px and shows the OS default")
+                if work.Workno = audioWork.Workno then editBox "detail-notes" (tag + "notes")
+                openMedia None target (fun () -> click button) (tag + work.WorkType + " opens the OS handler on a worker")
+                if work.Workno = audioWork.Workno then
+                    assertUi ((db.GetWork(work.Workno)).Notes = tag + "notes")
+                        (tag + "media open flushes notes with malformed legacy args and env")
+                assertUi (not ((byName "detail-media-status").IsVisible))
+                    (tag + work.WorkType + " opens without launcher errors")
+
+            window.Content <- Views.LibraryView.view ignore ignore
+            pump ()
+            let search = descendants () |> List.pick (function
+                | :? TextBox as box when string box.PlaceholderText = Localization.t "library.search" -> Some box
+                | _ -> None)
+            search.Text <- audioWork.WorkName
+            pump ()
+            let row = descendants () |> List.pick (function :? Border as b when b.Classes.Contains("work") -> Some b | _ -> None)
+            let action =
+                row.ContextMenu.Items |> Seq.cast<MenuItem>
+                |> Seq.find (fun item -> string item.Header = Localization.t "detail.openAudio")
+            openMedia None audioTarget (fun () -> action.RaiseEvent(RoutedEventArgs(MenuItem.ClickEvent)))
+                (tag + "Library context menu opens media on a worker")
+            openMedia None audioTarget (fun () ->
+                Services.pendingPlayWorkno <- Some audioWork.Workno
+                window.Content <- Views.MainView.view ()
+                pump ())
+                (tag + "protocol Detail action opens media without game preparation")
+
+            for work in games do
+                showDetail work.Workno ignore
+                assertUi ((byLabel "detail.play").IsEffectivelyVisible && present "detail-launch-args" && not (present "detail-open-media"))
+                    (tag + work.Workno + " keeps the game launcher")
+
+            showSettings ()
+            assertUi (visible (Localization.t "settings.externalOpen") &&
+                      (fields |> List.forall (fun (name, browse, label) ->
+                          fits (byName name) && fits (byName browse) && visible (Localization.t label))))
+                (tag + "External Open card and all path controls fit 960px")
+            editBox "settings-audio-player-path" (" " + player + " ")
+            editBox "settings-image-viewer-path" otherPlayer
+            settleProfile (fun () ->
+                let saved = persisted ()
+                saved.AudioPlayerPath = player && saved.ImageViewerPath = otherPlayer)
+                (tag + "typing saves independently and trims paths")
+            Views.SettingsView.FilePickerOverride <- Some (fun _ _ -> Task.FromResult(Some player))
+            click (buttonByName "browse-video-player")
+            settleProfile (fun () -> (persisted ()).VideoPlayerPath = player && (textBoxByName "settings-video-player-path").Text = player)
+                (tag + "picker saves and displays the selected app")
+            let invalid = " " + player + ".missing"
+            editBox "settings-audio-player-path" invalid
+            settleProfile (fun () ->
+                visible (invalidMessage ()) && (textBoxByName "settings-audio-player-path").Text = invalid &&
+                (persisted ()).AudioPlayerPath = player)
+                (tag + "invalid input stays visible with a localized error and keeps the saved app")
+            let nextLocale = if locale = "ja" then "zh-TW" else "ja"
+            let language () = byName "settings-language" :?> ComboBox
+            let selectLanguage code =
+                let picker = language ()
+                picker.SelectedItem <-
+                    picker.Items |> Seq.find (fun item -> string item = Localization.t ("settings.language." + code))
+            let previousError = invalidMessage ()
+            selectLanguage nextLocale
+            settleProfile (fun () ->
+                invalidMessage () <> previousError && visible (invalidMessage ()) &&
+                (textBoxByName "settings-audio-player-path").Text = invalid)
+                (tag + "language switch re-localizes an existing validation error")
+            selectLanguage locale
+            pump ()
+            editBox "settings-video-player-path" "  "
+            settleProfile (fun () -> isNull (persisted ()).VideoPlayerPath)
+                (tag + "whitespace clears the saved path to null")
+
+            let stalePicker = TaskCompletionSource<string option>(TaskCreationOptions.RunContinuationsAsynchronously)
+            Views.SettingsView.FilePickerOverride <- Some (fun _ _ -> stalePicker.Task)
+            click (buttonByName "browse-audio-player")
+            editBox "settings-audio-player-path" otherPlayer
+            showDetail audioWork.Workno ignore
+            stalePicker.SetResult(Some player)
+            settleProfile (fun () -> (persisted ()).AudioPlayerPath = otherPlayer)
+                (tag + "navigation flushes typed input and ignores the stale picker")
+            showDetail audioWork.Workno ignore
+            let summary = byName "detail-external-app" :?> TextBlock
+            assertUi (summary.Text.Contains(Path.GetFileName otherPlayer)) (tag + "Detail identifies the configured application")
+            openMedia (Some otherPlayer) audioTarget (fun () -> click (buttonByName "detail-open-media"))
+                (tag + "Detail opens with the configured app on a worker")
+            settings.Update(fun s -> s.AudioPlayerPath <- player + ".missing")
+            let before = recording.MediaCalls.Length
+            click (buttonByName "detail-open-media")
+            settleProfile (fun () ->
+                let status = byName "detail-media-status" :?> TextBlock
+                status.IsEffectivelyVisible && status.Text = Localization.t "mediaOpen.appInvalid" &&
+                fits status && recording.MediaCalls.Length = before)
+                (tag + "broken configured app shows an error without shell fallback")
+
+        fixtureFile "r6-SOU" "game.exe" |> ignore
+        settings.Update(fun s -> s.AudioPlayerPath <- null)
+        let svc = Services.get ()
+        let playUri = "dlsite-client://play/" + audioWork.Workno
+        let dispatchWith openMedia args =
+            let errors = ResizeArray<string>()
+            let mutable desktopCalls = 0
+            let mutable launcherCalls = 0
+            let code =
+                DlsiteClient.App.Program.dispatchLaunch svc.Protocol args
+                    (fun id -> LibraryService.IsExternalMedia(svc.Library.GetWork(id).WorkType))
+                    openMedia
+                    (Localization.errorText >> errors.Add)
+                    (fun () -> failwith "unexpected missing protocol target")
+                    (fun () -> desktopCalls <- desktopCalls + 1; 42)
+                    (fun _ id ->
+                        launcherCalls <- launcherCalls + 1
+                        svc.Launcher.TryProtocolLaunch id |> ignore
+                        99)
+            code, desktopCalls, launcherCalls, List.ofSeq errors
+        let dispatch = dispatchWith svc.MediaOpener.Open
+        for args, expectedExit, desktopCalls in
+            [ [|playUri|], 42, 1; [| "--steam-launch"; playUri |], 0, 0 ] do
+            let before = recording.MediaCalls.Length
+            assertUi (dispatch args = (expectedExit, desktopCalls, 0, []) &&
+                      recording.MediaCalls.Length = before + 1)
+                "R6 Round 1 protocol dispatch opens media and bypasses the installed game executable"
+        settings.Update(fun s -> s.AudioPlayerPath <- player + ".missing")
+        let mediaError = Localization.t "mediaOpen.appInvalid"
+        let before = recording.MediaCalls.Length
+        assertUi (dispatch [| "--steam-launch"; playUri |] = (1, 0, 0, [mediaError]) &&
+                  dispatch [|playUri|] = (42, 1, 0, [mediaError]) &&
+                  recording.MediaCalls.Length = before)
+            "R6 Round 1 failed media dispatch reports a localized error and exits Steam with code 1"
+
+        settings.Update(fun s -> s.AudioPlayerPath <- null)
+        let helperExit = TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously)
+        recording.OpenResult <- ShellOpenResult(false, helperExit.Task)
+        showDetail audioWork.Workno ignore
+        openMedia None audioTarget (fun () -> click (buttonByName "detail-open-media"))
+            "R6 Round 2 Detail starts media with a pending helper"
+        settleProfile (fun () -> (buttonByName "detail-open-media").IsEnabled && not helperExit.Task.IsCompleted)
+            "R6 Round 2 Detail re-enables the button while the helper is running"
+        Task.Run(fun () -> helperExit.SetResult 4) |> ignore
+        settleProfile (fun () -> visible (Localization.t "mediaOpen.openFailed"))
+            "R6 Round 2 Detail displays the delayed failure on the UI"
+        recording.OpenResult <- ShellOpenResult.Confirmed
+
+        for exitCode, expectedExit, errors in
+            [ 4, 1, [Localization.t "mediaOpen.openFailed"]; 0, 0, [] ] do
+            let shell =
+                LinuxShell((fun _ ->
+                    let start = Diagnostics.ProcessStartInfo(Environment.ProcessPath, UseShellExecute = false, CreateNoWindow = true)
+                    if String.Equals(Path.GetFileNameWithoutExtension(start.FileName), "dotnet", StringComparison.OrdinalIgnoreCase) then
+                        start.ArgumentList.Add(Reflection.Assembly.GetExecutingAssembly().Location)
+                    start.ArgumentList.Add("--delayed-open-exit")
+                    start.ArgumentList.Add(string exitCode)
+                    start), openExitWaitMs = 50)
+            let opener = MediaOpenerService(db, settings, shell, Microsoft.Extensions.Logging.Abstractions.NullLogger<MediaOpenerService>.Instance)
+            let openDelayed id =
+                let result = opener.Open id
+                if not result.HelperStillRunning then failwith "Expected a pending media helper"
+                result
+            assertUi (dispatchWith openDelayed [| "--steam-launch"; playUri |] = (expectedExit, 0, 0, errors))
+                ("R6 Round 2 Steam waits for the real delayed helper exit " + string exitCode)
+
+        let bareExit = TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously)
+        recording.OpenResult <- ShellOpenResult(false, bareExit.Task)
+        try
+            assertUi (dispatch [| playUri |] = (42, 1, 0, []) && not bareExit.Task.IsCompleted)
+                "R6 Round 2 bare protocol starts desktop while the helper is pending"
+        finally
+            bareExit.SetResult 0
+            recording.OpenResult <- ShellOpenResult.Confirmed
+
+        use connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=" + Path.Combine(root, "library.db"))
+        connection.Open()
+        let sql statement =
+            use command = connection.CreateCommand()
+            command.CommandText <- statement
+            command.ExecuteNonQuery() |> ignore
+        let rejectSettings () =
+            sql "CREATE TRIGGER reject_r6_settings BEFORE UPDATE ON settings WHEN NEW.key = 'app' BEGIN SELECT RAISE(ABORT, 'R6 forced settings write failure'); END;"
+        let allowSettings () = sql "DROP TRIGGER reject_r6_settings"
+        let press key = (byLabel key).RaiseEvent(RoutedEventArgs(Button.ClickEvent))
+        let clearAndNavigate value expectedApp =
+            click (byLabel "nav.settings")
+            sql "BEGIN IMMEDIATE"
+            try
+                editBox "settings-audio-player-path" value
+                Dispatcher.UIThread.RunJobs()
+                press "nav.library"
+                pump ()
+                assertUi (present "settings-audio-player-path")
+                    "R6 Round 1 immediate sidebar navigation waits for the Settings write"
+            finally
+                sql "ROLLBACK"
+            settleProfile (fun () -> not (present "settings-audio-player-path"))
+                "R6 Round 1 sidebar navigation resumes when Settings commits"
+            let search = descendants () |> List.pick (function
+                | :? TextBox as box when string box.PlaceholderText = Localization.t "library.search" -> Some box
+                | _ -> None)
+            search.Text <- audioWork.WorkName
+            pump ()
+            let row = descendants () |> List.pick (function :? Border as b when b.Classes.Contains("work") -> Some b | _ -> None)
+            let detailAction = row.ContextMenu.Items |> Seq.cast<MenuItem> |> Seq.head
+            detailAction.RaiseEvent(RoutedEventArgs(MenuItem.ClickEvent))
+            pump ()
+            openMedia expectedApp audioTarget (fun () -> click (buttonByName "detail-open-media"))
+                "R6 Round 1 Detail opens immediately with the saved or cleared application"
+
+        settings.Update(fun s -> s.AudioPlayerPath <- player)
+        window.Content <- Views.MainView.view ()
+        pump ()
+        clearAndNavigate "" None
+        clearAndNavigate otherPlayer (Some otherPlayer)
+
+        click (byLabel "nav.settings")
+        rejectSettings ()
+        try
+            editBox "settings-audio-player-path" player
+            Dispatcher.UIThread.RunJobs()
+            press "nav.library"
+            settleProfile (fun () ->
+                present "settings-audio-player-path" &&
+                (textBoxByName "settings-audio-player-path").Text = player &&
+                visible (Localization.t "launchProfile.saveFailed") &&
+                settings.Current.AudioPlayerPath = otherPlayer && (persisted ()).AudioPlayerPath = otherPlayer)
+                "R6 Round 1 failed navigation save retains the draft and the last committed setting"
+        finally
+            allowSettings ()
+        press "nav.library"
+        settleProfile (fun () -> not (present "settings-audio-player-path") && (persisted ()).AudioPlayerPath = player)
+            "R6 Round 1 retrying navigation commits the draft before leaving Settings"
+
+        click (byLabel "nav.settings")
+        let invalid = player + ".missing"
+        editBox "settings-audio-player-path" invalid
+        Dispatcher.UIThread.RunJobs()
+        press "nav.library"
+        settleProfile (fun () ->
+            present "settings-audio-player-path" && (textBoxByName "settings-audio-player-path").Text = invalid &&
+            visible (invalidMessage ()) && (persisted ()).AudioPlayerPath = player)
+            "R6 Round 2 immediate Library navigation retains the invalid draft and saved path"
+        press "nav.library"
+        pump ()
+        assertUi (present "settings-audio-player-path" && visible (invalidMessage ()))
+            "R6 Round 2 Library navigation remains blocked after validation completes"
+        editBox "settings-audio-player-path" "  "
+        Dispatcher.UIThread.RunJobs()
+        press "nav.library"
+        settleProfile (fun () -> not (present "settings-audio-player-path") && isNull (persisted ()).AudioPlayerPath)
+            "R6 Round 2 clearing the invalid path commits before Library navigation"
+
+        let currentVideoInput (controls: unit -> ILogical list) =
+            controls () |> List.pick (function
+                | :? TextBox as box when box.Name = "settings-video-player-path" -> Some box
+                | _ -> None)
+
+        let openSettingsWindow () =
+            let settingsWindow = MainWindow(Width = 960., Height = 1000.)
+            settingsWindow.Show()
+            pump ()
+            let controls () = settingsWindow.GetLogicalDescendants() |> Seq.toList
+            let settingsButton = controls () |> List.pick (function
+                | :? Button as b when string b.Content = Localization.t "nav.settings" -> Some b
+                | _ -> None)
+            click settingsButton
+            settingsWindow, controls, currentVideoInput controls
+
+        settings.Update(fun s -> s.AudioPlayerPath <- player; s.VideoPlayerPath <- null)
+        click (byLabel "nav.settings")
+        Views.SettingsView.FilePickerOverride <- Some (fun _ _ -> Task.FromResult(Some otherPlayer))
+        let blockedWrite = ref Task.CompletedTask
+        sql "BEGIN IMMEDIATE"
+        try
+            blockedWrite.Value <- settings.QueueUpdate(fun s -> s.VideoPlayerPath <- otherPlayer)
+            click (buttonByName "browse-audio-player")
+            settleProfile (fun () -> settings.Current.AudioPlayerPath = otherPlayer)
+                "R6 Round 3 queued valid edit A enters settings queue behind an earlier write"
+            editBox "settings-audio-player-path" invalid
+            Dispatcher.UIThread.RunJobs()
+        finally
+            Views.SettingsView.FilePickerOverride <- None
+            sql "ROLLBACK"
+        settleProfile (fun () ->
+            blockedWrite.Value.IsCompletedSuccessfully &&
+            visible (invalidMessage ()) &&
+            settings.Current.AudioPlayerPath = otherPlayer &&
+            (persisted ()).AudioPlayerPath = otherPlayer &&
+            (persisted ()).VideoPlayerPath = otherPlayer)
+            "R6 Round 3 queued valid edit A still persists when invalid edit B follows before SQLite runs"
+        editBox "settings-audio-player-path" "  "
+        Dispatcher.UIThread.RunJobs()
+        press "nav.library"
+        settleProfile (fun () -> not (present "settings-audio-player-path") && isNull (persisted ()).AudioPlayerPath)
+            "R6 Round 3 clearing draft B commits before leaving Settings"
+
+        settings.Update(fun s -> s.VideoPlayerPath <- player)
+        let invalidWindow, invalidControls, invalidInput = openSettingsWindow ()
+        invalidInput.Text <- invalid
+        Dispatcher.UIThread.RunJobs()
+        invalidWindow.Close()
+        settleProfile (fun () ->
+            invalidWindow.IsVisible && (currentVideoInput invalidControls).Text = invalid &&
+            (persisted ()).VideoPlayerPath = player &&
+            (invalidControls () |> List.exists (function
+                | :? TextBlock as block -> block.IsEffectivelyVisible && block.Text = invalidMessage ()
+                | _ -> false)))
+            "R6 Round 2 immediate close retains the invalid draft, localized error and saved path"
+        (currentVideoInput invalidControls).Text <- "  "
+        Dispatcher.UIThread.RunJobs()
+        invalidWindow.Close()
+        settleProfile (fun () -> not invalidWindow.IsVisible && isNull (persisted ()).VideoPlayerPath)
+            "R6 Round 2 clearing the invalid path commits before closing"
+
+        settings.Update(fun s -> s.VideoPlayerPath <- player)
+        let raceWindow, raceControls, raceInput = openSettingsWindow ()
+        let mutable closingCount = 0
+        let mutable canceledClosings = 0
+        raceWindow.Closing.Add(fun e ->
+            closingCount <- closingCount + 1
+            if e.Cancel then canceledClosings <- canceledClosings + 1)
+        let flushQueued = TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously)
+        Views.SettingsView.FlushCompleteQueuedHook <- Some (fun () -> flushQueued.TrySetResult true |> ignore)
+        try
+            sql "BEGIN IMMEDIATE"
+            try
+                raceInput.Text <- otherPlayer
+                Dispatcher.UIThread.RunJobs()
+                raceWindow.Close()
+                pump ()
+                assertUi (raceWindow.IsVisible && closingCount = 1 && canceledClosings = 1)
+                    "R6 Round 3 close waits while the valid edit is still flushing"
+            finally
+                sql "ROLLBACK"
+            assertUi (flushQueued.Task.Wait(5000))
+                "R6 Round 3 flush queues its completion callback on the UI dispatcher"
+        finally
+            Views.SettingsView.FlushCompleteQueuedHook <- None
+        // complete () is now guaranteed to be queued ahead of this edit on the UI dispatcher,
+        // so this edit runs strictly after complete () calls next () and before next ()'s posted Close().
+        Dispatcher.UIThread.Post(fun () ->
+            if raceWindow.IsVisible then
+                (currentVideoInput raceControls).Text <- invalid)
+        settleProfile (fun () ->
+            closingCount = 2 && canceledClosings = 2 && raceWindow.IsVisible &&
+            (currentVideoInput raceControls).Text = invalid &&
+            (persisted ()).VideoPlayerPath = otherPlayer &&
+            (raceControls () |> List.exists (function
+                | :? TextBlock as block -> block.IsEffectivelyVisible && block.Text = invalidMessage ()
+                | _ -> false)))
+            "R6 Round 3 posted close rechecks an invalid edit queued after flush completion"
+        (currentVideoInput raceControls).Text <- "  "
+        Dispatcher.UIThread.RunJobs()
+        raceWindow.Close()
+        settleProfile (fun () -> not raceWindow.IsVisible && isNull (persisted ()).VideoPlayerPath)
+            "R6 Round 3 clearing the post-flush invalid edit allows closing"
+
+        let settingsWindow, windowControls, videoInput = openSettingsWindow ()
+        rejectSettings ()
+        try
+            videoInput.Text <- otherPlayer
+            Dispatcher.UIThread.RunJobs()
+            settingsWindow.Close()
+            settleProfile (fun () ->
+                settingsWindow.IsVisible && (currentVideoInput windowControls).Text = otherPlayer &&
+                (windowControls () |> List.exists (function
+                    | :? TextBlock as block -> block.IsEffectivelyVisible && block.Text = Localization.t "launchProfile.saveFailed"
+                    | _ -> false)) &&
+                isNull settings.Current.VideoPlayerPath && isNull (persisted ()).VideoPlayerPath)
+                "R6 Round 1 failed close keeps the window open with the draft and a localized error"
+        finally
+            allowSettings ()
+        settingsWindow.Close()
+        settleProfile (fun () -> not settingsWindow.IsVisible && (persisted ()).VideoPlayerPath = otherPlayer)
+            "R6 Round 1 retrying close commits the draft before closing"
+    finally
+        Views.DetailView.PlatformOverride <- None
+        Views.SettingsView.PlatformOverride <- None
+        Views.SettingsView.FilePickerOverride <- None
+        window.Width <- originalWidth
+        Localization.globalI18n.Load(originalLocale, localeDir)
+
+checkExternalMediaUi ()
+
 Dialogs.setDefaultOwner None
 Dialogs.pickFolderOverride <- None
 window.Close()
 Services.shared <- None
-Views.SettingsView.flushPendingLocaleEmulator().GetAwaiter().GetResult()
+Views.SettingsView.flushPendingSettings().GetAwaiter().GetResult()
 settings.FlushAsync().GetAwaiter().GetResult()
 provider.DisposeAsync().AsTask().GetAwaiter().GetResult()
 Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools()

@@ -260,5 +260,19 @@
   "collections.invalidName": "名稱含有無法使用的字元。",
   "collections.duplicateName": "已有同名的收藏架。",
   "collections.saveFailed": "無法儲存收藏架。",
-  "launcher.trackingFailed": "無法記錄遊玩時間。"
+  "launcher.trackingFailed": "無法記錄遊玩時間。",
+  "detail.openAudio": "開啟音訊",
+  "detail.openImages": "開啟圖片",
+  "detail.openVideo": "開啟影片",
+  "detail.externalApp": "使用的應用程式",
+  "detail.externalAppDefault": "作業系統預設應用程式",
+  "mediaOpen.installMissing": "找不到安裝資料夾。",
+  "mediaOpen.appInvalid": "無法啟動已設定的外部應用程式。請在設定中指定有效的執行檔。",
+  "mediaOpen.openFailed": "無法使用外部應用程式開啟。請檢查設定與檔案。",
+  "settings.externalOpen": "使用外部應用程式開啟",
+  "settings.externalOpenHint": "留空時使用作業系統預設應用程式。請指定有效執行檔的絕對路徑。",
+  "settings.audioPlayerPath": "音訊播放器",
+  "settings.imageViewerPath": "圖片檢視器",
+  "settings.videoPlayerPath": "影片播放器",
+  "settings.validation.externalAppInvalid": "請指定外部應用程式的有效執行檔絕對路徑。"
 }

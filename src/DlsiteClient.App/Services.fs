@@ -23,6 +23,7 @@ type AppServices =
       Downloads: DownloadQueueService
       Settings: SettingsService
       Launcher: LauncherService
+      MediaOpener: MediaOpenerService
       SteamShortcuts: SteamShortcutService
       Paths: IPathConfig
 #if WINDOWS
@@ -127,6 +128,7 @@ let build (_args: string[]) : AppServices =
       Downloads = sp.GetRequiredService<DownloadQueueService>()
       Settings = settings
       Launcher = launcher
+      MediaOpener = sp.GetRequiredService<MediaOpenerService>()
       SteamShortcuts = SteamShortcutService(steam)
       Paths = paths
 #if WINDOWS

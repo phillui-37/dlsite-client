@@ -253,6 +253,40 @@ public sealed class WindowsStartupRegistration : IStartupRegistration
 [SupportedOSPlatform("windows")]
 public sealed class WindowsShell : IShell
 {
+    public static ProcessStartInfo BuildOpenPathStartInfo(string path) =>
+        new() { UseShellExecute = true, FileName = path };
+
+    public static ProcessStartInfo BuildOpenWithAppStartInfo(string appPath, string targetPath)
+    {
+        var info = new ProcessStartInfo { UseShellExecute = false, FileName = appPath,
+            WorkingDirectory = Path.GetDirectoryName(Path.GetFullPath(appPath)) ?? "" };
+        info.ArgumentList.Add(targetPath);
+        return info;
+    }
+
+    public ShellOpenResult OpenPath(string path)
+    {
+        // Shell activation may succeed through an existing process without returning a handle.
+        using var process = Process.Start(BuildOpenPathStartInfo(RequireTarget(path)));
+        return ShellOpenResult.Confirmed;
+    }
+
+    public void OpenWithApp(string appPath, string targetPath)
+    {
+        if (!LaunchProfileParser.ValidateExternalAppPath(appPath))
+            throw new FileNotFoundException("External application not found", appPath);
+        Start(BuildOpenWithAppStartInfo(appPath, RequireTarget(targetPath)));
+    }
+
+    private static string RequireTarget(string path) =>
+        File.Exists(path) || Directory.Exists(path) ? path : throw new FileNotFoundException("Open target not found", path);
+
+    private static void Start(ProcessStartInfo info)
+    {
+        using var process = Process.Start(info);
+        if (process is null) throw new InvalidOperationException("External process could not be started");
+    }
+
     public void OpenFolder(string path)
     {
         Directory.CreateDirectory(path);

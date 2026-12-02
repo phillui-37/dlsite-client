@@ -11,7 +11,10 @@ public sealed class SettingsService
     private readonly LibraryDatabase _db;
     private readonly IPathConfig _paths;
     private readonly object _stateGate = new();
-    private readonly AppSettings _current;
+    private AppSettings _current;
+    private string _committedJson;
+    private readonly List<(long Id, Action<AppSettings> Mutate)> _pending = [];
+    private long _nextId;
     private Task _pendingWrite = Task.CompletedTask;
 
     public SettingsService(LibraryDatabase db, IPathConfig paths)
@@ -19,34 +22,86 @@ public sealed class SettingsService
         _db = db;
         _paths = paths;
         _current = Load();
+        _committedJson = Serialize(_current);
     }
 
-    public AppSettings Current => _current;
+    public AppSettings Current => Volatile.Read(ref _current);
     public event Action? Changed;
 
     /// <summary>Applies a change and waits for it to reach SQLite.</summary>
     public void Update(Action<AppSettings> mutate) =>
         QueueUpdate(mutate).GetAwaiter().GetResult();
 
-    /// <summary>Applies a change immediately and returns its pending SQLite write.</summary>
+    /// <summary>Applies a replayable settings mutation immediately and returns its pending SQLite write.</summary>
     public Task QueueUpdate(Action<AppSettings> mutate)
     {
-        Task write;
         lock (_stateGate)
         {
-            mutate(_current);
-            var json = JsonSerializer.Serialize(_current, AppJsonContext.Default.AppSettings);
-            // Append under the same lock that orders snapshots. Always attempt the next
-            // full snapshot, even if its predecessor failed.
-            write = _pendingWrite = _pendingWrite.ContinueWith(
-                _ => _db.SetSetting("app", json),
+            var id = ++_nextId;
+            _pending.Add((id, mutate));
+            try
+            {
+                RebuildCurrent();
+            }
+            catch
+            {
+                _pending.RemoveAt(_pending.Count - 1);
+                throw;
+            }
+            return _pendingWrite = _pendingWrite.ContinueWith(
+                _ => Persist(id, mutate),
                 CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
         }
-        Changed?.Invoke();
-        return write;
     }
 
-    /// <summary>Waits for the latest snapshot queued at the time of this call.</summary>
+    private void RebuildCurrent()
+    {
+        var draft = Deserialize(_committedJson);
+        foreach (var (_, mutate) in _pending)
+            mutate(draft);
+        Volatile.Write(ref _current, draft);
+    }
+
+    private void Persist(long id, Action<AppSettings> mutate)
+    {
+        string json;
+        try
+        {
+            lock (_stateGate)
+            {
+                var candidate = Deserialize(_committedJson);
+                mutate(candidate);
+                json = Serialize(candidate);
+            }
+            _db.SetSetting("app", json);
+        }
+        catch
+        {
+            lock (_stateGate)
+            {
+                _pending.RemoveAll(edit => edit.Id == id);
+                RebuildCurrent();
+            }
+            Changed?.Invoke();
+            throw;
+        }
+
+        lock (_stateGate)
+        {
+            _committedJson = json;
+            _pending.RemoveAll(edit => edit.Id == id);
+            RebuildCurrent();
+        }
+        Changed?.Invoke();
+    }
+
+    private static string Serialize(AppSettings settings) =>
+        JsonSerializer.Serialize(settings, AppJsonContext.Default.AppSettings);
+
+    private static AppSettings Deserialize(string json) =>
+        JsonSerializer.Deserialize(json, AppJsonContext.Default.AppSettings) ?? new AppSettings();
+
+    /// <summary>Waits for the latest mutation queued at the time of this call.</summary>
     public Task FlushAsync()
     {
         lock (_stateGate)

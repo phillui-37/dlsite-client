@@ -137,6 +137,9 @@ public sealed class AppSettings
     public int LibraryPageSize { get; set; } = 20;
     public bool NestImportAsked { get; set; }
     public string? LocaleEmulatorPath { get; set; }
+    public string? AudioPlayerPath { get; set; }
+    public string? ImageViewerPath { get; set; }
+    public string? VideoPlayerPath { get; set; }
 
     /// <summary>Optional absolute path to a Proton build (Linux). Empty = auto-detect.</summary>
     public string? ProtonPath { get; set; }

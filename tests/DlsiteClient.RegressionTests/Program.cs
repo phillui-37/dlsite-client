@@ -18,6 +18,21 @@ using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 
+const string MediaProbeOutput = "DLSITE_TEST_MEDIA_PROBE_OUTPUT";
+if (Environment.GetEnvironmentVariable(MediaProbeOutput) is { } output)
+{
+    File.WriteAllLines(output + ".tmp", [Environment.CurrentDirectory, .. args]);
+    File.Move(output + ".tmp", output);
+    return;
+}
+
+if (args is ["--delayed-open-exit", var exitCode])
+{
+    await Task.Delay(200);
+    Environment.ExitCode = int.Parse(exitCode);
+    return;
+}
+
 if (args.Length == 4 && args[0] == "--write-steam-shortcut")
 {
     var service = new SteamShortcutService(new ForbiddenSteamEnvironment(), [args[1]], () => args[2]);
@@ -58,6 +73,295 @@ void Write(string path, string text) { Directory.CreateDirectory(Path.GetDirecto
 await CheckLaunchProfiles(root, Check, Write);
 await CheckPersonalMetadata(root, Check, Write);
 await CheckSteamShortcuts(root, Check);
+await CheckExternalMedia(root, Check, Write, MediaProbeOutput);
+await CheckRejectedSettingsWrite(root, Check);
+
+static async Task CheckRejectedSettingsWrite(string root, Action<bool, string> check)
+{
+    var dbPath = Path.Combine(root, "rejected-settings.db");
+    using var db = new LibraryDatabase(dbPath, NullLogger<LibraryDatabase>.Instance);
+    db.Initialize();
+    var paths = new TestPaths(Path.Combine(root, "rejected-settings"));
+    var settings = new SettingsService(db, paths);
+    settings.Update(s => s.AudioPlayerPath = "original-audio.exe");
+    using var connection = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = dbPath }.ToString());
+    connection.Open();
+    using var command = connection.CreateCommand();
+    // The later payload can reach SQLite even if it wrongly carries the rejected edit.
+    command.CommandText = """
+        CREATE TRIGGER reject_audio_alone BEFORE UPDATE ON settings
+        WHEN NEW.key = 'app' AND instr(NEW.value, 'reject-audio.exe') > 0
+            AND instr(NEW.value, 'new-video.exe') = 0
+        BEGIN SELECT RAISE(ABORT, 'rejected audio edit'); END;
+        """;
+    command.ExecuteNonQuery();
+    command.CommandText = "BEGIN IMMEDIATE";
+    command.ExecuteNonQuery();
+    Task audioWrite, videoWrite;
+    try
+    {
+        audioWrite = settings.QueueUpdate(s => s.AudioPlayerPath = "reject-audio.exe");
+        videoWrite = settings.QueueUpdate(s => s.VideoPlayerPath = "new-video.exe");
+        check(!audioWrite.IsCompleted && !videoWrite.IsCompleted &&
+            settings.Current.AudioPlayerPath == "reject-audio.exe" && settings.Current.VideoPlayerPath == "new-video.exe",
+            "R6 Round 2 both optimistic settings edits queue ahead of the first SQLite write");
+    }
+    finally
+    {
+        command.CommandText = "ROLLBACK";
+        command.ExecuteNonQuery();
+    }
+    try
+    {
+        await audioWrite;
+        throw new Exception("Expected SQLite to reject the audio edit");
+    }
+    catch (SqliteException ex) when (ex.Message.Contains("rejected audio edit", StringComparison.Ordinal)) { }
+    await videoWrite;
+    var reloaded = new SettingsService(db, paths).Current;
+    check(settings.Current.AudioPlayerPath == "original-audio.exe" && settings.Current.VideoPlayerPath == "new-video.exe" &&
+        reloaded.AudioPlayerPath == "original-audio.exe" && reloaded.VideoPlayerPath == "new-video.exe",
+        "R6 Round 2 later SQLite writes exclude the rejected edit in memory and on disk");
+}
+
+static async Task CheckExternalMedia(string root, Action<bool, string> check, Action<string, string> write, string mediaProbeOutput)
+{
+    foreach (var (type, category) in new[] { ("ICG", MediaFilter.Images), ("MNG", MediaFilter.Images), ("CG", MediaFilter.Images),
+        ("ILL", MediaFilter.Images), ("IME", MediaFilter.Images), ("NR2", MediaFilter.Images), ("SOU", MediaFilter.Audio),
+        ("MUS", MediaFilter.Audio), ("VOICE", MediaFilter.Audio), ("MOV", MediaFilter.Videos), ("VDO", MediaFilter.Videos),
+        ("RPG", MediaFilter.Games), ("ADV", MediaFilter.Games), ("ACN", MediaFilter.Games), ("DNV", MediaFilter.Other),
+        ("ET3", MediaFilter.Other), ("", MediaFilter.Other) })
+        check(LibraryService.ClassifyMedia(type) == category && LibraryService.MatchMedia(type, category) &&
+            LibraryService.IsExternalMedia(type) == (category is MediaFilter.Audio or MediaFilter.Images or MediaFilter.Videos),
+            "R6 classification " + type);
+    check(LibraryService.ClassifyMedia(null) == MediaFilter.Other, "R6 null work type remains Other");
+
+    var app = Path.Combine(root, "external app.exe");
+    write(app, "");
+    check(LaunchProfileParser.ValidateExternalAppPath(null) && LaunchProfileParser.ValidateExternalAppPath(" \t "), "R6 empty app uses OS default");
+    check(LaunchProfileParser.ValidateExternalAppPath("  " + app + "  ", _ => true), "R6 existing trimmed app accepted");
+    check(!LaunchProfileParser.ValidateExternalAppPath("player.exe", _ => true) &&
+        !LaunchProfileParser.ValidateExternalAppPath(app + ".missing", _ => true) &&
+        !LaunchProfileParser.ValidateExternalAppPath(root, _ => true) &&
+        !LaunchProfileParser.ValidateExternalAppPath(app + "\ninvalid", _ => true) &&
+        !LaunchProfileParser.ValidateExternalAppPath(app, _ => false), "R6 invalid external app paths rejected");
+    var settings = new AppSettings { AudioPlayerPath = "a", ImageViewerPath = "i", VideoPlayerPath = "v" };
+    var roundTrip = JsonSerializer.Deserialize(JsonSerializer.Serialize(settings, AppJsonContext.Default.AppSettings), AppJsonContext.Default.AppSettings)!;
+    check(roundTrip.AudioPlayerPath == "a" && roundTrip.ImageViewerPath == "i" && roundTrip.VideoPlayerPath == "v", "R6 external app settings round-trip");
+
+    var audio = Path.Combine(root, "audio"); Directory.CreateDirectory(audio);
+    write(Path.Combine(audio, "track02.mp3"), ""); write(Path.Combine(audio, "track01.mp3"), "");
+    write(Path.Combine(audio, "extras", "track00.flac"), ""); write(Path.Combine(audio, ".dlsite-client", "hidden.m3u8"), "");
+    check(MediaOpenerService.ResolveOpenTarget(MediaFilter.Audio, audio, false) == Path.Combine(audio, "track01.mp3"), "R6 audio sorts shallow files first");
+    check(MediaOpenerService.ResolveOpenTarget(MediaFilter.Audio, audio, true) == audio, "R6 custom audio player opens album");
+    write(Path.Combine(audio, "album.m3u8"), "");
+    check(MediaOpenerService.ResolveOpenTarget(MediaFilter.Audio, audio, true) == Path.Combine(audio, "album.m3u8"), "R6 audio playlist priority");
+    var empty = Path.Combine(root, "empty"); Directory.CreateDirectory(empty);
+    check(MediaOpenerService.ResolveOpenTarget(MediaFilter.Audio, empty, false) == empty, "R6 empty audio falls back to folder");
+    if (OperatingSystem.IsLinux())
+    {
+        Directory.CreateSymbolicLink(Path.Combine(empty, "linked-album"), audio);
+        File.CreateSymbolicLink(Path.Combine(empty, "linked-playlist.m3u8"), Path.Combine(audio, "album.m3u8"));
+        check(MediaOpenerService.ResolveOpenTarget(MediaFilter.Audio, empty, false) == empty,
+            "R6 file and directory symlinks are skipped");
+        var linkedRoot = Path.Combine(root, "linked-root");
+        Directory.CreateSymbolicLink(linkedRoot, audio);
+        check(MediaFailure(() => MediaOpenerService.ResolveOpenTarget(MediaFilter.Audio, linkedRoot, false),
+            "mediaOpen.installMissing"), "R6 a symlink install root is rejected");
+    }
+    var single = Path.Combine(root, "single"); write(Path.Combine(single, "track01.mp3"), "");
+    check(MediaOpenerService.ResolveOpenTarget(MediaFilter.Audio, single, true) == Path.Combine(single, "track01.mp3"), "R6 single audio opens file");
+
+    var deepRoot = Path.Combine(root, "deep");
+    var shallowDir = deepRoot;
+    for (var depth = 0; depth < 46; depth++) shallowDir = Path.Combine(shallowDir, "d");
+    var deeperDir = Path.Combine(shallowDir, "d", "d");
+    var shallowTrack = Path.Combine(shallowDir, "z.mp3");
+    var deeperTrack = Path.Combine(deeperDir, "a.mp3");
+    write(shallowTrack, "");
+    write(deeperTrack, "");
+    check(MediaOpenerService.ResolveOpenTarget(MediaFilter.Audio, deepRoot, false) == shallowTrack,
+        "R6 Round 3 deep nesting preserves shallower-depth priority past 47 levels");
+
+    var images = Path.Combine(root, "images"); write(Path.Combine(images, "cover.jpg"), ""); write(Path.Combine(images, "02.png"), "");
+    write(Path.Combine(images, "01.png"), "");
+    check(MediaOpenerService.ResolveOpenTarget(MediaFilter.Images, images, false) == Path.Combine(images, "01.png"), "R6 images sort deterministically");
+    write(Path.Combine(images, "book.cbz"), "");
+    check(MediaOpenerService.ResolveOpenTarget(MediaFilter.Images, images, false) == Path.Combine(images, "book.cbz"), "R6 image book priority");
+    File.Delete(Path.Combine(images, "book.cbz")); write(Path.Combine(images, "book.pdf"), "");
+    check(MediaOpenerService.ResolveOpenTarget(MediaFilter.Images, images, false) == Path.Combine(images, "book.pdf"), "R6 PDF opens externally");
+    check(MediaOpenerService.ResolveOpenTarget(MediaFilter.Images, empty, false) == empty, "R6 empty images falls back to folder");
+    var videos = Path.Combine(root, "videos"); write(Path.Combine(videos, "02.mkv"), ""); write(Path.Combine(videos, "01.mp4"), "");
+    check(MediaOpenerService.ResolveOpenTarget(MediaFilter.Videos, videos, false) == Path.Combine(videos, "01.mp4") &&
+        MediaOpenerService.ResolveOpenTarget(MediaFilter.Videos, empty, false) == empty, "R6 video selection and folder fallback");
+
+    var target = Path.Combine(root, "target with spaces 日本語", "01.mp4"); write(target, "");
+    var windows = WindowsShell.BuildOpenWithAppStartInfo(app, target);
+    check(!windows.UseShellExecute && windows.FileName == app && windows.ArgumentList.SequenceEqual([target]) &&
+        windows.WorkingDirectory == Path.GetDirectoryName(app), "R6 Windows app start info uses one safe argument");
+    var windowsDefault = WindowsShell.BuildOpenPathStartInfo(target);
+    check(windowsDefault.UseShellExecute && windowsDefault.FileName == target, "R6 Windows default open uses shell");
+    var linux = LinuxShell.BuildOpenWithAppStartInfo(app, target);
+    check(!linux.UseShellExecute && linux.ArgumentList.SequenceEqual([target]) && linux.WorkingDirectory == Path.GetDirectoryName(app), "R6 Linux app start info uses argv");
+    var linuxDefault = LinuxShell.BuildOpenPathStartInfo(target);
+    check(linuxDefault.FileName == "xdg-open" && linuxDefault.ArgumentList.SequenceEqual([target]), "R6 Linux default open uses xdg-open argv");
+    var missingTarget = Path.Combine(root, "missing-open-target");
+    foreach (IShell platformShell in new IShell[] { new WindowsShell(), new LinuxShell() })
+        check(MissingPath(() => platformShell.OpenPath(missingTarget)) && !Directory.Exists(missingTarget) &&
+            MissingPath(() => platformShell.OpenWithApp(app + ".missing", target)),
+            "R6 " + platformShell.GetType().Name + " validates paths without creating directories");
+    var oldPath = Environment.GetEnvironmentVariable("PATH");
+    var oldHost = Environment.GetEnvironmentVariable("DLSITE_HOST_PATH");
+    var oldBundled = Environment.GetEnvironmentVariable("DLSITE_BUNDLED_RUNTIME");
+    try
+    {
+        Environment.SetEnvironmentVariable("DLSITE_BUNDLED_RUNTIME", "1");
+        Environment.SetEnvironmentVariable("PATH", "/private/bin"); Environment.SetEnvironmentVariable("DLSITE_HOST_PATH", "/usr/bin:/bin");
+        check(LinuxShell.BuildOpenPathStartInfo(target).Environment["PATH"] == "/usr/bin:/bin" &&
+            LinuxShell.BuildOpenWithAppStartInfo(app, target).Environment["PATH"] == "/usr/bin:/bin",
+            "R6 Linux media restores host environment for both open modes");
+    }
+    finally
+    {
+        Environment.SetEnvironmentVariable("PATH", oldPath);
+        Environment.SetEnvironmentVariable("DLSITE_HOST_PATH", oldHost);
+        Environment.SetEnvironmentVariable("DLSITE_BUNDLED_RUNTIME", oldBundled);
+    }
+
+    using var database = new LibraryDatabase(Path.Combine(root, "media.db"), NullLogger<LibraryDatabase>.Instance);
+    database.Initialize();
+    database.UpsertWorks([new WorkItem { Workno = "RJ_MEDIA", WorkType = "SOU", InstallPath = audio, IsDownloaded = true }]);
+    var settingsService = new SettingsService(database, new TestPaths(Path.Combine(root, "media-settings")));
+    var shell = new MediaShell();
+    var opener = new MediaOpenerService(database, settingsService, shell, NullLogger<MediaOpenerService>.Instance, _ => true);
+    var result = opener.Open("RJ_MEDIA");
+    check(shell.OpenedPath == result.TargetPath && result.AppPath is null, "R6 service uses OS default open");
+    settingsService.Update(s => s.AudioPlayerPath = app);
+    result = opener.Open("RJ_MEDIA");
+    check(shell.OpenedApp == app && shell.OpenedTarget == result.TargetPath, "R6 service uses configured external app");
+    settingsService.Update(s => s.AudioPlayerPath = app + ".missing");
+    check(MediaFailure(() => opener.Open("RJ_MEDIA"), "mediaOpen.appInvalid") && shell.Calls == 2, "R6 invalid app never falls back silently");
+    settingsService.Update(s => s.AudioPlayerPath = app);
+    shell.Fail = true;
+    check(MediaFailure(() => opener.Open("RJ_MEDIA"), "mediaOpen.openFailed"), "R6 shell failures are localized");
+    shell.Fail = false; settingsService.Update(s => s.AudioPlayerPath = null);
+    var document = Path.Combine(root, "ordinary.txt");
+    write(document, "plain text");
+    if (OperatingSystem.IsWindows())
+    {
+        foreach (var extension in new[] { ".cmd", ".bat" })
+        {
+            var batch = Path.ChangeExtension(app, extension);
+            write(batch, "@echo off");
+            check(!LaunchProfileParser.ValidateExternalAppPath(batch, _ => true),
+                "R6 Round 2 Windows rejects " + extension + " external apps");
+        }
+
+        var appHost = Path.Combine(AppContext.BaseDirectory, "DlsiteClient.RegressionTests.exe");
+        var literalTarget = Path.Combine(audio, "track 01 & 50% mix.mp3");
+        write(literalTarget, "");
+        var launchInfo = Path.Combine(root, "windows-player-launch-info");
+        var oldProbeOutput = Environment.GetEnvironmentVariable(mediaProbeOutput);
+        try
+        {
+            Environment.SetEnvironmentVariable(mediaProbeOutput, launchInfo);
+            new WindowsShell().OpenWithApp(appHost, literalTarget);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(mediaProbeOutput, oldProbeOutput);
+        }
+        var timeout = Stopwatch.StartNew();
+        while (!File.Exists(launchInfo) && timeout.Elapsed < TimeSpan.FromSeconds(5))
+            await Task.Delay(20);
+        check(File.Exists(launchInfo) &&
+            File.ReadAllLines(launchInfo).SequenceEqual([Path.GetDirectoryName(appHost), literalTarget]),
+            "R6 Round 2 real Windows player receives the literal media path and uses its own directory");
+
+        var windowsOpener = new MediaOpenerService(database, settingsService, new WindowsShell(),
+            NullLogger<MediaOpenerService>.Instance);
+        settingsService.Update(s => s.AudioPlayerPath = document);
+        check(!LaunchProfileParser.ValidateExternalAppPath(document), "R6 Round 1 Windows rejects ordinary documents");
+        check(MediaFailure(() => windowsOpener.Open("RJ_MEDIA"), "mediaOpen.appInvalid"),
+            "R6 Round 1 Windows reports a document configured as the app");
+        write(app, "This is not a Windows executable.");
+        settingsService.Update(s => s.AudioPlayerPath = app);
+        check(MediaFailure(() => windowsOpener.Open("RJ_MEDIA"), "mediaOpen.appInvalid"),
+            "R6 Round 1 real Windows process startup rejects a malformed executable");
+    }
+    if (OperatingSystem.IsLinux())
+    {
+        File.SetUnixFileMode(document, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.OtherExecute);
+        // Root can execute a regular file whenever any execute bit is set.
+        if (Environment.UserName != "root")
+            check(!LaunchProfileParser.ValidateExternalAppPath(document),
+                "R6 Round 1 Linux uses effective owner execute access for mode 0601");
+        check(!LaunchProfileParser.ValidateExternalAppPath(root), "R6 Round 1 Linux rejects executable directories");
+    }
+
+    static ProcessStartInfo ExitHelper(int code)
+    {
+        var info = new ProcessStartInfo(OperatingSystem.IsWindows() ? "cmd.exe" : "/bin/sh")
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true
+        };
+        info.ArgumentList.Add(OperatingSystem.IsWindows() ? "/c" : "-c");
+        info.ArgumentList.Add($"exit {code}");
+        return info;
+    }
+
+    settingsService.Update(s => s.AudioPlayerPath = null);
+    var rejectedHelper = new LinuxShell(_ => ExitHelper(4));
+    try
+    {
+        rejectedHelper.OpenPath(audio);
+        check(false, "R6 Round 1 helper exit 4 should throw");
+    }
+    catch (InvalidOperationException ex)
+    {
+        check(ex.Message == "Open helper exited with code 4", "R6 Round 1 LinuxShell observes a real helper exiting 4");
+    }
+    var helperOpener = new MediaOpenerService(database, settingsService, rejectedHelper, NullLogger<MediaOpenerService>.Instance);
+    check(MediaFailure(() => helperOpener.Open("RJ_MEDIA"), "mediaOpen.openFailed"),
+        "R6 Round 1 nonzero helper exit is a localized open failure");
+    var acceptedHelper = new MediaOpenerService(database, settingsService, new LinuxShell(_ => ExitHelper(0)),
+        NullLogger<MediaOpenerService>.Instance);
+    check(acceptedHelper.Open("RJ_MEDIA").TargetPath == result.TargetPath,
+        "R6 Round 1 helper exit 0 opens media successfully");
+
+    foreach (var code in new[] { 4, 0 })
+    {
+        var delayedShell = new LinuxShell(_ =>
+        {
+            var info = new ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute = false, CreateNoWindow = true };
+            if (Path.GetFileNameWithoutExtension(info.FileName).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
+                info.ArgumentList.Add(Assembly.GetExecutingAssembly().Location);
+            info.ArgumentList.Add("--delayed-open-exit");
+            info.ArgumentList.Add(code.ToString());
+            return info;
+        }, openExitWaitMs: 50);
+        var elapsed = Stopwatch.StartNew();
+        var pending = delayedShell.OpenPath(audio);
+        check(!pending.ConfirmedExited && elapsed.Elapsed < TimeSpan.FromSeconds(2),
+            $"R6 Round 2 default open returns promptly for delayed helper exit {code}");
+        check(await pending.ExitCodeTask.WaitAsync(TimeSpan.FromSeconds(5)) == code,
+            $"R6 Round 2 observes delayed helper exit {code}");
+    }
+
+    database.SetDownloaded("RJ_MEDIA", true, Path.Combine(root, "absent"), null);
+    check(MediaFailure(() => opener.Open("RJ_MEDIA"), "mediaOpen.installMissing"), "R6 missing install is localized");
+
+    static bool MediaFailure(Action action, string key)
+    {
+        try { action(); return false; } catch (MediaOpenException ex) { return ex.ErrorKey == key; }
+    }
+
+    static bool MissingPath(Action action)
+    {
+        try { action(); return false; } catch (FileNotFoundException) { return true; }
+    }
+}
 
 static async Task CheckPersonalMetadata(string root, Action<bool, string> check, Action<string, string> write)
 {
@@ -1875,6 +2179,19 @@ sealed record TestPaths(string AppDataRoot) : IPathConfig
     public string DefaultCacheDirectory => Path.Combine(AppDataRoot, "cache");
     public string DefaultLogDirectory => Path.Combine(AppDataRoot, "logs");
 }
+sealed class MediaShell : IShell
+{
+    public int Calls { get; private set; }
+    public string? OpenedPath { get; private set; }
+    public string? OpenedApp { get; private set; }
+    public string? OpenedTarget { get; private set; }
+    public bool Fail { get; set; }
+    public ShellOpenResult OpenPath(string path) { Calls++; if (Fail) throw new IOException(); OpenedPath = path; return ShellOpenResult.Confirmed; }
+    public void OpenWithApp(string appPath, string targetPath) { Calls++; if (Fail) throw new IOException(); OpenedApp = appPath; OpenedTarget = targetPath; }
+    public void OpenFolder(string path) { }
+    public void OpenUrl(string url) { }
+}
+
 sealed class EmptyCredentials : ICredentialStore
 {
     public Task SaveAsync(string k, string v, CancellationToken ct = default) => Task.CompletedTask;

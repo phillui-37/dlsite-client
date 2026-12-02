@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Diagnostics;
 using System.Text;
 
@@ -133,6 +134,31 @@ public static class LaunchProfileParser
         || (Path.IsPathFullyQualified(path)
             && string.Equals(Path.GetFileName(path), "LEProc.exe", StringComparison.OrdinalIgnoreCase)
             && File.Exists(path));
+
+    public static bool ValidateExternalAppPath(string? path, Func<string, bool>? isExecutable = null)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return true;
+        var trimmed = path.Trim();
+        if (trimmed.IndexOfAny(['\0', '\r', '\n']) >= 0
+            || !Path.IsPathFullyQualified(trimmed)
+            || !File.Exists(trimmed)) return false;
+        if (OperatingSystem.IsWindows()
+            && Path.GetExtension(trimmed).ToLowerInvariant() is not (".exe" or ".com"))
+            return false;
+        return isExecutable?.Invoke(trimmed) ?? (!OperatingSystem.IsLinux() || HasLinuxExecuteAccess(trimmed));
+    }
+
+    public static bool HasLinuxExecuteAccess(string path)
+    {
+        const int currentDirectory = -100; // AT_FDCWD
+        const int execute = 1; // X_OK
+        const int effectiveIds = 0x200; // AT_EACCESS
+        return OperatingSystem.IsLinux() && File.Exists(path)
+            && CheckAccess(currentDirectory, path, execute, effectiveIds) == 0;
+    }
+
+    [DllImport("libc", EntryPoint = "faccessat")]
+    private static extern int CheckAccess(int directory, [MarshalAs(UnmanagedType.LPUTF8Str)] string path, int mode, int flags);
 
     public static void ApplyEnvironment(ProcessStartInfo process, GameLaunchOptions options)
     {

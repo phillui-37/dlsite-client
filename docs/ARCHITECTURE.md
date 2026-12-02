@@ -23,7 +23,7 @@ Queue → Range download → cache → 7z extract → library folder
 
 SQLite under app data: purchases cache, fav/hide, install paths, exe choice, queue order, update_date.
 
-Settings changes publish in memory immediately. A single background writer saves snapshots in order through a separate SQLite connection. Shutdown drains pending settings writes.
+Settings changes publish in memory immediately. A single background writer applies each queued mutation to the last committed state and saves it through a separate SQLite connection. Memory replays pending mutations over the committed state after each write. Shutdown drains pending settings writes.
 
 ## Secrets
 

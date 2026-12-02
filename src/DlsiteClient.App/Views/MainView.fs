@@ -200,7 +200,7 @@ let internal viewWithNavigation (navigationFlush: NavigationFlush ref) =
                             (fun () -> navigate Downloads)
                         :> obj
                     | Downloads -> DownloadsView.view () :> obj
-                    | Settings -> SettingsView.view () :> obj
+                    | Settings -> SettingsView.viewWithNavigation navigationFlush :> obj
                     | Detail workno -> DetailView.viewWithNavigation workno (fun () -> page.Set Library) navigationFlush :> obj)
             ]
             :> IView

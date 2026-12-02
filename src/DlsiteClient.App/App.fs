@@ -36,18 +36,15 @@ type MainWindow() as this =
         | None ->
             let navigationFlush = ref emptyNavigationFlush
             let mutable waitingForFlush = false
-            let mutable closeAfterFlush = false
             this.Closing.Add(fun e ->
                 if waitingForFlush then
                     e.Cancel <- true
-                elif not closeAfterFlush then
+                else
                     waitingForFlush <- true
                     let next () =
                         Avalonia.Threading.Dispatcher.UIThread.Post(fun () ->
                             waitingForFlush <- false
-                            closeAfterFlush <- true
-                            try this.Close()
-                            finally closeAfterFlush <- false)
+                            this.Close())
                     let blocked () = waitingForFlush <- false
                     if navigationFlush.Value true next blocked then
                         e.Cancel <- true

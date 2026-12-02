@@ -157,6 +157,7 @@ let private detail (workno: string) (onBack: unit -> unit) (navigationFlush: Nav
         let selectedExe = ctx.useState ""
         let always = ctx.useState true
         let status = ctx.useState ""
+        let mediaOpening = ctx.useState false
         let tick = ctx.useState 0
         let steamStatus = ctx.useState ""
         let steamPending = ctx.useState false
@@ -189,6 +190,13 @@ let private detail (workno: string) (onBack: unit -> unit) (navigationFlush: Nav
         let queue = (ctx.useState (ref Task.CompletedTask)).Current
         let submitted = (ctx.useState (ref Map.empty<string, (unit -> unit) * Task>)).Current
         let envComparer = if showWindows then StringComparer.OrdinalIgnoreCase else StringComparer.Ordinal
+        let mediaCategory = work |> Option.map (fun w -> LibraryService.ClassifyMedia w.WorkType) |> Option.defaultValue MediaFilter.Other
+        let isExternalMedia = LibraryService.IsExternalMedia mediaCategory
+        let mediaLabel () =
+            match mediaCategory with
+            | MediaFilter.Audio -> t "detail.openAudio"
+            | MediaFilter.Images -> t "detail.openImages"
+            | _ -> t "detail.openVideo"
 
         let saveError ex =
             if active.Value then
@@ -276,10 +284,9 @@ let private detail (workno: string) (onBack: unit -> unit) (navigationFlush: Nav
                 if problem.IsNone then schedule key (fun () -> persist (optionalText raw))
 
         let rec flush requireValid next blocked =
-            let argsProblem = readArgs launchArgs.Current
-            let envProblem = readEnv launchEnv.Current
-            argsError.Set argsProblem
-            envError.Set envProblem
+            if not isExternalMedia then
+                argsError.Set(readArgs launchArgs.Current)
+                envError.Set(readEnv launchEnv.Current)
             let saved = save (pending.Value |> Map.toList |> List.map fst)
             runAsyncUnit (fun () -> saved)
                 (fun () ->
@@ -357,11 +364,34 @@ let private detail (workno: string) (onBack: unit -> unit) (navigationFlush: Nav
                 else blocked ()
             if waitForWrite collectionWrite.Value resume blocked then true
             elif not (Map.isEmpty pending.Value) || not queue.Value.IsCompletedSuccessfully ||
-               (requireValid && ((readArgs launchArgs.Current).IsSome || (readEnv launchEnv.Current).IsSome)) then
+               (requireValid && not isExternalMedia &&
+                ((readArgs launchArgs.Current).IsSome || (readEnv launchEnv.Current).IsSome)) then
                 flush requireValid (fun () ->
                     if not (waitForWrite collectionWrite.Value resume blocked) then next ()) blocked
                 true
             else false
+
+        let openMedia () =
+            let openTarget () =
+                mediaOpening.Set true
+                let delayedFailure () =
+                    if active.Value then status.Set (t "mediaOpen.openFailed")
+                run
+                    (fun () -> svc.MediaOpener.Open workno)
+                    (fun result ->
+                        if active.Value then
+                            mediaOpening.Set false
+                            status.Set ""
+                        if result.HelperStillRunning then
+                            runAsync
+                                (fun () -> nonNull result.HelperExitCode)
+                                (fun code -> if code <> 0 then delayedFailure ())
+                                (fun _ -> delayedFailure ()))
+                    (fun ex ->
+                        if active.Value then
+                            mediaOpening.Set false
+                            status.Set (errorText ex))
+            if not (flushNavigation false openTarget ignore) then openTarget ()
 
         let back () =
             if not (flushNavigation false onBack ignore) then onBack ()
@@ -370,9 +400,10 @@ let private detail (workno: string) (onBack: unit -> unit) (navigationFlush: Nav
             (fun () ->
                 let registeredFlush: NavigationFlush = flushNavigation
                 navigationFlush.Value <- registeredFlush
-                argsError.Set(readArgs launchArgs.Current)
-                envError.Set(readEnv launchEnv.Current)
-                if showLinux then
+                if not isExternalMedia then
+                    argsError.Set(readArgs launchArgs.Current)
+                    envError.Set(readEnv launchEnv.Current)
+                if showLinux && not isExternalMedia then
                     run
                         (fun () -> svc.Launcher.DiscoverCompatibilityTools() |> Seq.toList)
                         (fun found -> if active.Value then tools.Set found)
@@ -397,6 +428,8 @@ let private detail (workno: string) (onBack: unit -> unit) (navigationFlush: Nav
                 | Some w when w = workno ->
                     pendingPlayWorkno <- None
                     match svc.Library.Works |> Seq.tryFind (fun x -> x.Workno = workno) with
+                    | Some ww when ww.IsDownloaded && isExternalMedia ->
+                        openMedia ()
                     | Some ww when ww.IsDownloaded ->
                         beginPlay ww.UseJapanLocale
                         tick.Set(tick.Current + 1)
@@ -410,7 +443,7 @@ let private detail (workno: string) (onBack: unit -> unit) (navigationFlush: Nav
                         debouncer.Dispose()
                         pending.Value <- Map.empty
                         submitted.Value <- Map.empty
-                        cancelPreparation ()
+                        if not isExternalMedia then cancelPreparation ()
                         thumbSub.Dispose()
                         svc.Library.remove_Changed changed
                         svc.Launcher.remove_Changed changed }),
@@ -495,7 +528,16 @@ let private detail (workno: string) (onBack: unit -> unit) (navigationFlush: Nav
                 ]
 
             let actionButtons : IView list =
-                [ if w.IsDownloaded then
+                [ if w.IsDownloaded && isExternalMedia then
+                      Button.create [
+                          Button.name "detail-open-media"
+                          Button.classes [ "primary" ]
+                          Button.content (mediaLabel ())
+                          Button.isEnabled (not mediaOpening.Current)
+                          Button.minHeight 40.0
+                          Button.onClick (fun _ -> openMedia ())
+                      ]
+                  elif w.IsDownloaded then
                       Button.create [
                           Button.classes [ "primary" ]
                           Button.content (if launchState = GameLaunchState.Running then t "launcher.running" else t "detail.play")
@@ -522,7 +564,7 @@ let private detail (workno: string) (onBack: unit -> unit) (navigationFlush: Nav
                           Button.onClick (fun _ ->
                               svc.Downloads.Enqueue([ w ], true))
                       ]
-                  if w.IsDownloaded then
+                  if w.IsDownloaded && not isExternalMedia then
                       Button.create [
                           Button.name "detail-add-to-steam"
                           Button.content (if steamPending.Current then t "steamShortcut.adding" else t "steamShortcut.add")
@@ -666,6 +708,16 @@ let private detail (workno: string) (onBack: unit -> unit) (navigationFlush: Nav
                                             :> IView))
                                 ]
                             )
+                        ]
+                    if isExternalMedia then
+                        TextBlock.create [
+                            TextBlock.name "detail-external-app"
+                            TextBlock.text (
+                                fmt2 "{0}: {1}" (t "detail.externalApp") (
+                                    match svc.MediaOpener.GetConfiguredAppPath mediaCategory |> Option.ofObj with
+                                    | Some path when not (String.IsNullOrWhiteSpace path) -> fileNameOrPath path
+                                    | _ -> t "detail.externalAppDefault"))
+                            TextBlock.textWrapping TextWrapping.Wrap
                         ]
                 ]
 
@@ -929,10 +981,17 @@ let private detail (workno: string) (onBack: unit -> unit) (navigationFlush: Nav
                                         TextBlock.text steamStatus.Current
                                         TextBlock.textWrapping TextWrapping.Wrap
                                     ]
+                                    TextBlock.create [
+                                        TextBlock.name "detail-media-status"
+                                        TextBlock.isVisible (status.Current <> "" && isExternalMedia)
+                                        TextBlock.text status.Current
+                                        TextBlock.foreground Error
+                                        TextBlock.textWrapping TextWrapping.Wrap
+                                    ]
                                     infoCard
                                     collectionsCard
                                     notesCard
-                                    launchCard
+                                    if not isExternalMedia then launchCard
                                 ]
                             ])
                     ]

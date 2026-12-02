@@ -56,6 +56,7 @@ let launchErrorText key line = if line > 0 then tf key [| box line |] else t key
 let errorText (ex: exn) =
     match ex with
     | :? WorkMetadataException as validation -> t validation.ErrorKey
+    | :? DlsiteClient.Core.Services.MediaOpenException as media -> t media.ErrorKey
     | :? DlsiteClient.Platform.LaunchConfigurationException as config ->
         launchErrorText config.ErrorKey config.Line
     | _ ->

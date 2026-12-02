@@ -26,6 +26,7 @@ open DlsiteClient.Platform
 let mutable internal PlatformOverride: (bool * bool) option = None
 let mutable internal FilePickerOverride: (string -> string -> Task<string option>) option = None
 let mutable internal FolderPickerOverride: (string -> string -> Task<string option>) option = None
+let mutable internal FlushCompleteQueuedHook: (unit -> unit) option = None
 
 let private pickSettingsFolder source title initial =
     match FolderPickerOverride with
@@ -144,7 +145,23 @@ let private leSaveQueue = ref Task.CompletedTask
 
 let flushPendingLocaleEmulator () = leSaveQueue.Value
 
-let view () =
+type private ExternalAppField =
+    { Revision: int ref
+      PickerGeneration: int ref
+      SaveQueue: Task ref }
+
+let private externalAppFields =
+    [ "audio", { Revision = ref 0; PickerGeneration = ref 0; SaveQueue = ref Task.CompletedTask }
+      "image", { Revision = ref 0; PickerGeneration = ref 0; SaveQueue = ref Task.CompletedTask }
+      "video", { Revision = ref 0; PickerGeneration = ref 0; SaveQueue = ref Task.CompletedTask } ]
+    |> dict
+
+let flushPendingExternalApps () =
+    Task.WhenAll(externalAppFields.Values |> Seq.map (fun field -> field.SaveQueue.Value))
+
+let flushPendingSettings () = Task.WhenAll(flushPendingLocaleEmulator (), flushPendingExternalApps ())
+
+let internal viewWithNavigation (navigationFlush: NavigationFlush ref) =
     Component(fun ctx ->
         let svc = get ()
         let s0 = svc.Settings.Current
@@ -161,10 +178,23 @@ let view () =
         let protonPath = ctx.useState (if isNull s0.ProtonPath then "" else s0.ProtonPath)
         let lePath = ctx.useState (Option.ofObj s0.LocaleEmulatorPath |> Option.defaultValue "")
         let leError = ctx.useState ""
+        let audioPath = ctx.useState (Option.ofObj s0.AudioPlayerPath |> Option.defaultValue "")
+        let imagePath = ctx.useState (Option.ofObj s0.ImageViewerPath |> Option.defaultValue "")
+        let videoPath = ctx.useState (Option.ofObj s0.VideoPlayerPath |> Option.defaultValue "")
+        let audioError = ctx.useState ""
+        let imageError = ctx.useState ""
+        let videoError = ctx.useState ""
+        let externalDrafts = dict [ "audio", audioPath; "image", imagePath; "video", videoPath ]
+        let externalErrors = dict [ "audio", audioError; "image", imageError; "video", videoError ]
+        let pendingExternal = (ctx.useState (ref Map.empty<string, unit -> unit>)).Current
+        let editedExternal = (ctx.useState (ref Set.empty<string>)).Current
         let leEdited = (ctx.useState (ref false)).Current
         let observedLe = (ctx.useState (ref lePath.Current)).Current
         let isDisposed = (ctx.useState (ref false)).Current
         let pendingLe = (ctx.useState (ref (None: (unit -> unit) option))).Current
+        let submitted = (ctx.useState (ref Map.empty<string, Task<string> * (unit -> unit)>)).Current
+        let flushInFlight = (ctx.useState (ref false)).Current
+
         let startLogin = ctx.useState s0.StartOnLogin
         let status = ctx.useState ""
         let sidInput = ctx.useState ""
@@ -181,9 +211,62 @@ let view () =
 
         let debouncerState = ctx.useState (lazy (new FieldDebouncer(400)))
         let debouncer = debouncerState.Current.Value
+        let submitPending () =
+            debouncer.Cancel "localeEmulatorPath"
+            pendingLe.Value |> Option.iter (fun submit -> submit ())
+            for KeyValue(key, submit) in pendingExternal.Value do
+                debouncer.Cancel key
+                submit ()
+
+        let flushNavigation _ next blocked =
+            if flushInFlight.Value then
+                blocked ()
+                true
+            else
+                let failed = submitted.Value |> Map.filter (fun _ (write, _) -> write.IsFaulted)
+                submitPending ()
+                for KeyValue(key, (write, retry)) in failed do
+                    if obj.ReferenceEquals(write, fst submitted.Value.[key]) then retry ()
+                let canLeave writes =
+                    (writes |> Map.forall (fun _ ((write: Task<string>), _) ->
+                        write.IsCompletedSuccessfully && write.Result = "")) &&
+                    (externalErrors.Values |> Seq.forall (fun error -> error.Current = ""))
+                if submitted.Value |> Map.forall (fun _ (write, _) -> write.IsCompleted) then
+                    if canLeave submitted.Value then false
+                    else
+                        blocked ()
+                        true
+                else
+                    flushInFlight.Value <- true
+                    let finish action =
+                        flushInFlight.Value <- false
+                        if not isDisposed.Value then action ()
+                    let rec awaitLatest () =
+                        submitPending ()
+                        let writes = submitted.Value
+                        let complete () =
+                            if isDisposed.Value then finish blocked
+                            elif not (obj.ReferenceEquals(writes, submitted.Value)) ||
+                                 pendingLe.Value.IsSome || not pendingExternal.Value.IsEmpty then
+                                awaitLatest ()
+                            else finish (if canLeave writes then next else blocked)
+                        ignore (
+                            task {
+                                try
+                                    let! _ = Task.WhenAll(writes |> Seq.map (fun (KeyValue(_, (write, _))) -> write)).ConfigureAwait(false)
+                                    ()
+                                with _ -> ()
+                                postUi complete
+                                FlushCompleteQueuedHook |> Option.iter (fun signal -> signal ())
+                            })
+                    awaitLatest ()
+                    true
+
         ctx.useEffect (
             (fun () ->
-                let refreshLe () =
+                let registeredFlush: NavigationFlush = flushNavigation
+                navigationFlush.Value <- registeredFlush
+                let refreshPaths () =
                     postUi (fun () ->
                         if not isDisposed.Value then
                             let path = Option.ofObj svc.Settings.Current.LocaleEmulatorPath |> Option.defaultValue ""
@@ -191,15 +274,24 @@ let view () =
                                 observedLe.Value <- path
                                 if not leEdited.Value then
                                     lePath.Set path
-                                    leError.Set "")
-                svc.Settings.add_Changed refreshLe
-                refreshLe ()
+                                    leError.Set ""
+                            let media = svc.Settings.Current
+                            for key, value in [ "audio", media.AudioPlayerPath; "image", media.ImageViewerPath; "video", media.VideoPlayerPath ] do
+                                if not (Set.contains key editedExternal.Value) then
+                                    let path = Option.ofObj value |> Option.defaultValue ""
+                                    let draft = externalDrafts.[key]
+                                    if path <> draft.Current then draft.Set path)
+                svc.Settings.add_Changed refreshPaths
+                refreshPaths ()
                 { new IDisposable with
                     member _.Dispose() =
+                        if obj.ReferenceEquals(navigationFlush.Value, registeredFlush) then
+                            navigationFlush.Value <- emptyNavigationFlush
                         isDisposed.Value <- true
-                        svc.Settings.remove_Changed refreshLe
+                        svc.Settings.remove_Changed refreshPaths
                         debouncer.Dispose()
-                        pendingLe.Value |> Option.iter (fun submit -> submit ()) }),
+                        pendingLe.Value |> Option.iter (fun submit -> submit ())
+                        for KeyValue(_, submit) in pendingExternal.Value do submit () }),
             [ EffectTrigger.AfterInit ])
 
         let onLinux = RuntimeInformation.IsOSPlatform OSPlatform.Linux
@@ -225,7 +317,7 @@ let view () =
             let isLatest () = Volatile.Read(&leRevision.contents) = version
             let showError key =
                 if not isDisposed.Value && isLatest () then leError.Set key
-            let submit () =
+            let rec submit () =
                 pendingLe.Value <- None
                 let path = raw.Trim()
                 let previous = leSaveQueue.Value
@@ -239,13 +331,15 @@ let view () =
                                 return "launcher.localeEmulatorInvalid"
                             else
                                 if isLatest () then
-                                    do! svc.Settings.QueueUpdate(fun s ->
-                                        if isLatest () then
-                                            s.LocaleEmulatorPath <- if path = "" then null else path)
+                                    let value = if path = "" then null else path
+                                    do! svc.Settings.QueueUpdate(fun s -> s.LocaleEmulatorPath <- value)
                                 return ""
                         }))
                 leSaveQueue.Value <- saved
-                runAsync (fun () -> saved) showError (fun _ -> showError "launchProfile.saveFailed")
+                submitted.Value <- Map.add "localeEmulatorPath" (saved, submit) submitted.Value
+                let report message =
+                    if obj.ReferenceEquals(leSaveQueue.Value, saved) then showError message
+                runAsync (fun () -> saved) report (fun _ -> report "launchProfile.saveFailed")
             debouncer.Cancel "localeEmulatorPath"
             if immediate then submit ()
             else
@@ -296,6 +390,90 @@ let view () =
                 match validateRate rate.Current with Result.Error e -> rateErr.Set e | Result.Ok _ -> rateErr.Set ""
             if proxyMode.Current = "custom" && not (String.IsNullOrEmpty proxyErr.Current) then
                 match validateProxyUrl proxyUrl.Current with Result.Error e -> proxyErr.Set e | Result.Ok _ -> proxyErr.Set ""
+
+        let editExternalApp key (raw: string) immediate =
+            let field = externalAppFields.[key]
+            let draft = externalDrafts.[key]
+            let error = externalErrors.[key]
+            let raw = Option.ofObj raw |> Option.defaultValue ""
+            editedExternal.Value <- Set.add key editedExternal.Value
+            draft.Set raw
+            error.Set ""
+            let version = Interlocked.Increment(&field.Revision.contents)
+            let isLatest () = Volatile.Read(&field.Revision.contents) = version
+            let showError message = if not isDisposed.Value && isLatest () then error.Set message
+            let rec submit () =
+                pendingExternal.Value <- Map.remove key pendingExternal.Value
+                showError ""
+                let path = raw.Trim()
+                let previous = field.SaveQueue.Value
+                let saved =
+                    Task.Run<string>(Func<Task<string>>(fun () ->
+                        task {
+                            try do! previous with _ -> ()
+                            if not (isLatest ()) then return ""
+                            elif not (LaunchProfileParser.ValidateExternalAppPath path) then
+                                return "settings.validation.externalAppInvalid"
+                            else
+                                if isLatest () then
+                                    let value = if path = "" then null else path
+                                    do! svc.Settings.QueueUpdate(fun settings ->
+                                        match key with
+                                        | "audio" -> settings.AudioPlayerPath <- value
+                                        | "image" -> settings.ImageViewerPath <- value
+                                        | _ -> settings.VideoPlayerPath <- value)
+                                return ""
+                        }))
+                field.SaveQueue.Value <- saved
+                submitted.Value <- Map.add key (saved, submit) submitted.Value
+                let report message =
+                    if obj.ReferenceEquals(field.SaveQueue.Value, saved) then showError message
+                runAsync (fun () -> saved) report (fun _ -> report "launchProfile.saveFailed")
+            debouncer.Cancel key
+            if immediate then submit ()
+            else
+                pendingExternal.Value <- Map.add key submit pendingExternal.Value
+                debouncer.Schedule(key, submit)
+
+        let browseExternalApp key source =
+            let field = externalAppFields.[key]
+            let draft = externalDrafts.[key]
+            let version = Volatile.Read(&field.Revision.contents)
+            let generation = Interlocked.Increment(&field.PickerGeneration.contents)
+            let isCurrentPicker () =
+                Volatile.Read(&field.PickerGeneration.contents) = generation &&
+                Volatile.Read(&field.Revision.contents) = version
+            let labelKey = match key with | "audio" -> "settings.audioPlayerPath" | "image" -> "settings.imageViewerPath" | _ -> "settings.videoPlayerPath"
+            runAsync
+                (fun () ->
+                    match FilePickerOverride with
+                    | Some picker -> picker (t labelKey) draft.Current
+                    | None -> pickFileAsync source (t labelKey) None)
+                (fun picked -> if not isDisposed.Value && isCurrentPicker () then picked |> Option.iter (fun path -> editExternalApp key path true))
+                (fun ex -> if not isDisposed.Value && isCurrentPicker () then status.Set (errorText ex))
+
+        let externalRow key labelKey name browseName =
+            let errorKey = externalErrors.[key].Current
+            settingRow labelKey (
+                withValidation (if errorKey = "" then "" else t errorKey) (
+                    DockPanel.create [
+                        DockPanel.children [
+                            Button.create [
+                                DockPanel.dock Dock.Right
+                                Button.name browseName
+                                Button.margin (8.0, 0.0, 0.0, 0.0)
+                                Button.content (t "launchProfile.browseFile")
+                                Button.onClick (fun e -> browseExternalApp key e.Source)
+                            ]
+                            TextBox.create [
+                                TextBox.name name
+                                TextBox.minWidth 200.0
+                                TextBox.text externalDrafts.[key].Current
+                                TextBox.onTextChanged (fun raw ->
+                                    if not isDisposed.Value && raw <> externalDrafts.[key].Current then editExternalApp key raw false)
+                            ]
+                        ]
+                    ] :> IView))
         let syncAfterLogin () =
             busy.Set true
             status.Set (t "auth.syncing")
@@ -515,6 +693,7 @@ let view () =
                 ]
                 settingRow "settings.language" (
                     ComboBox.create [
+                        ComboBox.name "settings-language"
                         ComboBox.width 220.0
                         ComboBox.horizontalAlignment HorizontalAlignment.Left
                         ComboBox.dataItems [ langName "ja"; langName "zh-TW" ]
@@ -739,6 +918,18 @@ let view () =
                         ] :> IView))
             ]
 
+        let externalOpenCard =
+            sectionCard "settings.externalOpen" [
+                TextBlock.create [
+                    TextBlock.text (t "settings.externalOpenHint")
+                    TextBlock.textWrapping TextWrapping.Wrap
+                    TextBlock.foreground colorOnSurfaceVariant
+                ]
+                externalRow "audio" "settings.audioPlayerPath" "settings-audio-player-path" "browse-audio-player"
+                externalRow "image" "settings.imageViewerPath" "settings-image-viewer-path" "browse-image-viewer"
+                externalRow "video" "settings.videoPlayerPath" "settings-video-player-path" "browse-video-player"
+            ]
+
         let windowsCard =
             if showWindows then
                 [ sectionCard "settings.windowsCompatibility" [
@@ -802,7 +993,7 @@ let view () =
             else []
 
         let pageCards : IView list =
-            [ accountCard; environmentCard; downloadCard; loggingCard ] @ linuxCard @ windowsCard
+            [ accountCard; environmentCard; downloadCard; loggingCard; externalOpenCard ] @ linuxCard @ windowsCard
 
         ScrollViewer.create [
             ScrollViewer.background Paper
@@ -823,3 +1014,5 @@ let view () =
                            ] :> IView ])
                 ])
         ])
+
+let view () = viewWithNavigation (ref emptyNavigationFlush)

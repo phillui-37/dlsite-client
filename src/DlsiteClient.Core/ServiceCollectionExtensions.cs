@@ -27,6 +27,7 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<ArchiveExtractor>();
         services.AddSingleton<DownloadQueueService>();
         services.AddSingleton<LauncherService>();
+        services.AddSingleton<MediaOpenerService>();
 
         services.AddHttpClient("dlsite", (sp, client) =>
             {
