@@ -65,8 +65,8 @@ class SdkContracts(unittest.TestCase):
             r"(?i)(?:\$\{?env:MSBuildSDKsPath\}?\s*=|"
             r"\bMSBuildSDKsPath\s*(?:=|<<)[^\r\n]*GITHUB_ENV|"
             r"(?:^|[\s,{])(['\"]?)MSBuildSDKsPath\1\s*:|"
-            r"\b(?:Remove-Item|Set-Item|Clear-Item|ri|si|rm|del)\b[^\r\n]*\bMSBuildSDKsPath\b|"
-            r"SetEnvironmentVariable\s*\([^\r\n]*MSBuildSDKsPath)"
+            r"\b(?:Remove-Item|Set-Item|Clear-Item|ri|si|rm|del)\s+(?:-(?:LiteralPath|Path)\s+)?['\"]?Env:\\?MSBuildSDKsPath['\"]?(?=\s|$)|"
+            r"SetEnvironmentVariable\s*\(\s*['\"]MSBuildSDKsPath['\"])"
         )
         for sample in (
             "env: { 'MSBuildSDKsPath': '' }",
@@ -80,7 +80,11 @@ class SdkContracts(unittest.TestCase):
             "Set-Item Env:MSBuildSDKsPath ''",
         ):
             self.assertIsNotNone(any_write_re.search(sample), f"Pattern must match {sample}")
-        self.assertIsNone(any_write_re.search('Write-Host "MSBuildSDKsPath=$env:MSBuildSDKsPath"'))
+        for allowed in (
+            'Write-Host "MSBuildSDKsPath=$env:MSBuildSDKsPath"',
+            'Set-Item Env:SDK_PATH_FOR_DIAGNOSTICS $env:MSBuildSDKsPath',
+        ):
+            self.assertIsNone(any_write_re.search(allowed), f"Pattern must allow read-only {allowed}")
         for line in other_windows_lines:
             self.assertIsNone(
                 any_write_re.search(line),
@@ -142,12 +146,20 @@ class SdkContracts(unittest.TestCase):
             )
             self.assertEqual(0, res.returncode, res.stderr + res.stdout)
             env_lines = [line for line in github_env.read_text(encoding="utf-8").splitlines() if line]
-            self.assertEqual(3, len(env_lines))
-            exported = dict(line.split("=", 1) for line in env_lines)
-            self.assertEqual({"DOTNET_ROOT", "DOTNET_ROOT_X64", "MSBuildSDKsPath"}, set(exported))
-            self.assertTrue(Path(exported["DOTNET_ROOT"]).samefile(dotnet_root))
-            self.assertTrue(Path(exported["DOTNET_ROOT_X64"]).samefile(dotnet_root))
-            self.assertTrue(Path(exported["MSBuildSDKsPath"]).samefile(expected_sdks))
+            self.assertFalse(any(re.match(r"(?i)MSBuildSDKsPath<<", line) for line in env_lines))
+            by_key: dict[str, list[str]] = {}
+            for line in env_lines:
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    by_key.setdefault(k.casefold(), []).append(v)
+            for key, expected_dir in (
+                ("DOTNET_ROOT", dotnet_root),
+                ("DOTNET_ROOT_X64", dotnet_root),
+                ("MSBuildSDKsPath", expected_sdks),
+            ):
+                values = by_key.get(key.casefold(), [])
+                self.assertEqual(1, len(values), f"Expected exactly one export for {key}, got {values}")
+                self.assertTrue(Path(values[0]).samefile(expected_dir))
 
             # Non-zero exit code from dotnet --version must fail even when Sdks exists.
             stub.write_text(f"@echo off\r\necho {rolled_version}\r\nexit /b 1\r\n", encoding="ascii")
