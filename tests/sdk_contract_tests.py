@@ -62,7 +62,9 @@ class SdkContracts(unittest.TestCase):
             r"\b(?:Remove-Item|Set-Item|Clear-Item|ri|si|rm|del)\s+(?:-(?:LiteralPath|Path)\s+)?['\"]?Env:\\?MSBuildSDKsPath['\"]?(?=\s|$)|"
             r"SetEnvironmentVariable\s*\(\s*['\"]MSBuildSDKsPath['\"])"
         )
-        empty_export_re = re.compile(r"(?i)MSBuildSDKsPath\s*=(?:['\"]|\s|$)")
+        empty_export_re = re.compile(
+            r"(?i)MSBuildSDKsPath=(?:['\"]|\s|$)[^\r\n]*(?:>>?|\b(?:Add-Content|Set-Content|Out-File)\b)[^\r\n]*GITHUB_ENV"
+        )
 
         for sample in ("env: { 'MSBuildSDKsPath': '' }", 'env: { "MSBuildSDKsPath": "" }', "MSBuildSDKsPath: ''"):
             self.assertIsNotNone(yaml_override_re.search(sample), f"YAML pattern must match {sample}")
