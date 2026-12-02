@@ -61,9 +61,39 @@ class SdkContracts(unittest.TestCase):
             if line.strip() and not line.strip().startswith("#")
         ]
         other_windows_text = windows_job.replace(check_sdk, "", 1)
-        # Separate YAML `env:` mappings from `run:` script bodies so read-only logs inside `run:`
-        # (e.g. `Write-Host "Selected MSBuildSDKsPath: $env:MSBuildSDKsPath"`) are never misclassified as YAML keys.
-        yaml_override_re = re.compile(r"(?i)(?:^|[\s,{])(['\"]?)MSBuildSDKsPath\1\s*:")
+        # Separate YAML `env:` mapping keys from `run:` script bodies so read-only logs or env values
+        # mentioning `MSBuildSDKsPath` are never misclassified as overrides.
+        def has_msbuild_env_key(entry: str) -> bool:
+            text = entry.strip()
+            inline = re.match(r"^(?:-\s+)?env\s*:\s*\{(.*)\}\s*(?:#.*)?$", text)
+            if inline:
+                body = inline.group(1)
+                # Walk top-level flow-mapping entries (ignoring quoted strings).
+                quote = ""
+                part: list[str] = []
+                entries: list[str] = []
+                for ch in body:
+                    if quote:
+                        if ch == quote:
+                            quote = ""
+                        part.append(ch)
+                    elif ch in ("'", '"'):
+                        quote = ch
+                        part.append(ch)
+                    elif ch == ",":
+                        entries.append("".join(part))
+                        part = []
+                    else:
+                        part.append(ch)
+                entries.append("".join(part))
+                return any(has_msbuild_env_key(item) for item in entries if item.strip())
+            if ":" not in text:
+                return False
+            key = text.split(":", 1)[0].strip()
+            if len(key) >= 2 and key[0] == key[-1] and key[0] in ("'", '"'):
+                key = key[1:-1]
+            return key.casefold() == "msbuildsdkspath"
+
         ps_write_re = re.compile(
             r"(?i)(?:\$\{?env:MSBuildSDKsPath\}?\s*=|"
             r"\bMSBuildSDKsPath\s*(?:=|<<)[^\r\n]*(?:>>?|\b(?:Add-Content|Set-Content|Out-File)\b)[^\r\n]*GITHUB_ENV|"
@@ -75,7 +105,12 @@ class SdkContracts(unittest.TestCase):
         )
 
         for sample in ("env: { 'MSBuildSDKsPath': '' }", 'env: { "MSBuildSDKsPath": "" }', "MSBuildSDKsPath: ''"):
-            self.assertIsNotNone(yaml_override_re.search(sample), f"YAML pattern must match {sample}")
+            self.assertTrue(has_msbuild_env_key(sample), f"YAML env-key check must match {sample}")
+        for allowed_env in (
+            "SDK_DIAGNOSTIC: 'Selected MSBuildSDKsPath: verified'",
+            "env: { SDK_DIAGNOSTIC: 'MSBuildSDKsPath: ok' }",
+        ):
+            self.assertFalse(has_msbuild_env_key(allowed_env), f"YAML env-key check must allow {allowed_env}")
         for sample in (
             '"MSBuildSDKsPath=$null" >> $env:GITHUB_ENV',
             "@('MSBuildSDKsPath<<EOF', 'EOF') >> $env:GITHUB_ENV",
@@ -109,14 +144,14 @@ class SdkContracts(unittest.TestCase):
                 self.assertIsNone(ps_write_re.search(stripped), f"Only Check SDK may write MSBuildSDKsPath: {stripped}")
                 continue
             if in_env_indent is not None:
-                self.assertIsNone(yaml_override_re.search(stripped), f"YAML MSBuildSDKsPath override forbidden: {stripped}")
+                self.assertFalse(has_msbuild_env_key(stripped), f"YAML MSBuildSDKsPath override forbidden: {stripped}")
                 continue
 
             if re.match(r"^(?:-\s+)?env\s*:", stripped):
                 if re.match(r"^(?:-\s+)?env\s*:\s*(?:#.*)?$", stripped):
                     in_env_indent = indent
                 else:
-                    self.assertIsNone(yaml_override_re.search(stripped), f"YAML MSBuildSDKsPath override forbidden: {stripped}")
+                    self.assertFalse(has_msbuild_env_key(stripped), f"YAML MSBuildSDKsPath override forbidden: {stripped}")
             elif re.match(r"^(?:-\s+)?run\s*:", stripped):
                 if re.match(r"^(?:-\s+)?run\s*:\s*[|>][-+]?(?:\s+#.*)?\s*$", stripped):
                     in_run_indent = indent
