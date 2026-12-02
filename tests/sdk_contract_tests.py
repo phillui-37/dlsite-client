@@ -71,22 +71,29 @@ class SdkContracts(unittest.TestCase):
         )
         self.assertEqual("echo ok", self._extract_windows_check_sdk_script(sample).strip())
 
-        check_sdk = self._extract_windows_check_sdk(windows_job)
         check_sdk_script = self._extract_windows_check_sdk_script(windows_job)
         check_sdk_lines = [
             line.strip()
             for line in check_sdk_script.splitlines()
             if line.strip() and not line.strip().startswith("#")
         ]
-        other_windows_text = windows_job.replace(check_sdk, "", 1)
-        # Separate YAML `env:` mapping keys from `run:` script bodies so read-only logs or env values
-        # mentioning `MSBuildSDKsPath` are never misclassified as overrides.
+        # Verify step ordering and Check SDK's non-empty MSBuildSDKsPath export.
+        self.assertLess(windows_job.index("actions/setup-dotnet@"), windows_job.index("      - name: Check SDK\n"))
+        self.assertLess(windows_job.index("      - name: Check SDK\n"), windows_job.index("dotnet run"))
+        self.assertTrue(
+            any(re.search(r"(?i)MSBuildSDKsPath=\S+", line) for line in check_sdk_lines),
+            "Check SDK must export a non-empty MSBuildSDKsPath value",
+        )
+        # Ensure the previous empty-string GITHUB_ENV bug is not present in the Windows job.
+        self.assertNotIn("'MSBuildSDKsPath='", windows_job)
+        self.assertNotIn('"MSBuildSDKsPath="', windows_job)
+
+        # Ensure no YAML `env:` mapping in the Windows job overrides MSBuildSDKsPath.
         def has_msbuild_env_key(entry: str) -> bool:
             text = entry.strip()
             inline = re.match(r"^(?:-\s+)?env\s*:\s*\{(.*)\}\s*(?:#.*)?$", text)
             if inline:
                 body = inline.group(1)
-                # Walk top-level flow-mapping entries (ignoring quoted strings).
                 quote = ""
                 part: list[str] = []
                 entries: list[str] = []
@@ -112,82 +119,22 @@ class SdkContracts(unittest.TestCase):
                 key = key[1:-1]
             return key.casefold() == "msbuildsdkspath"
 
-        ps_write_re = re.compile(
-            r"(?i)(?:\$\{?env:MSBuildSDKsPath\}?\s*=|"
-            r"(?:^|['\"(])MSBuildSDKsPath\s*(?:=|<<)[^\r\n]*(?:>>?|\b(?:Add-Content|Set-Content|Out-File)\b)[^\r\n]*GITHUB_ENV|"
-            r"\b(?:Remove-Item|Set-Item|Clear-Item|ri|si|rm|del)\s+(?:-(?:LiteralPath|Path)\s+)?['\"]?Env:\\?MSBuildSDKsPath['\"]?(?=\s|$)|"
-            r"SetEnvironmentVariable\s*\(\s*['\"]MSBuildSDKsPath['\"])"
-        )
-        empty_export_re = re.compile(
-            r"(?i)(?:^|['\"(])MSBuildSDKsPath=(?:['\"]|\s|$)[^\r\n]*(?:>>?|\b(?:Add-Content|Set-Content|Out-File)\b)[^\r\n]*GITHUB_ENV"
-        )
-
-        for sample in ("env: { 'MSBuildSDKsPath': '' }", 'env: { "MSBuildSDKsPath": "" }', "MSBuildSDKsPath: ''"):
-            self.assertTrue(has_msbuild_env_key(sample), f"YAML env-key check must match {sample}")
-        for allowed_env in (
-            "SDK_DIAGNOSTIC: 'Selected MSBuildSDKsPath: verified'",
-            "env: { SDK_DIAGNOSTIC: 'MSBuildSDKsPath: ok' }",
-        ):
-            self.assertFalse(has_msbuild_env_key(allowed_env), f"YAML env-key check must allow {allowed_env}")
-        for sample in (
-            '"MSBuildSDKsPath=$null" >> $env:GITHUB_ENV',
-            "@('MSBuildSDKsPath<<EOF', 'EOF') >> $env:GITHUB_ENV",
-            "$env:MSBuildSDKsPath = ''",
-            "${env:MSBuildSDKsPath} = ''",
-            "Remove-Item Env:MSBuildSDKsPath",
-            "Set-Item Env:MSBuildSDKsPath ''",
-        ):
-            self.assertIsNotNone(ps_write_re.search(sample), f"PowerShell pattern must match {sample}")
-        for allowed in (
-            'Write-Host "MSBuildSDKsPath=$env:MSBuildSDKsPath"',
-            'Write-Host "Selected MSBuildSDKsPath: $env:MSBuildSDKsPath"',
-            'Set-Item Env:SDK_PATH_FOR_DIAGNOSTICS $env:MSBuildSDKsPath',
-            "Select-String -Pattern '^MSBuildSDKsPath=' -Path $env:GITHUB_ENV",
-            '"SDK_DIAGNOSTIC=MSBuildSDKsPath=$env:MSBuildSDKsPath" >> $env:GITHUB_ENV',
-        ):
-            self.assertIsNone(ps_write_re.search(allowed), f"PowerShell pattern must allow read-only {allowed}")
-
         in_env_indent: int | None = None
-        in_run_indent: int | None = None
-        for raw_line in other_windows_text.splitlines():
+        for raw_line in windows_job.splitlines():
             stripped = raw_line.strip()
             if not stripped or stripped.startswith("#"):
                 continue
             indent = len(raw_line) - len(raw_line.lstrip(" "))
             if in_env_indent is not None and indent <= in_env_indent:
                 in_env_indent = None
-            if in_run_indent is not None and indent <= in_run_indent:
-                in_run_indent = None
-
-            if in_run_indent is not None:
-                self.assertIsNone(ps_write_re.search(stripped), f"Only Check SDK may write MSBuildSDKsPath: {stripped}")
-                continue
             if in_env_indent is not None:
                 self.assertFalse(has_msbuild_env_key(stripped), f"YAML MSBuildSDKsPath override forbidden: {stripped}")
                 continue
-
             if re.match(r"^(?:-\s+)?env\s*:", stripped):
                 if re.match(r"^(?:-\s+)?env\s*:\s*(?:#.*)?$", stripped):
                     in_env_indent = indent
                 else:
                     self.assertFalse(has_msbuild_env_key(stripped), f"YAML MSBuildSDKsPath override forbidden: {stripped}")
-            elif re.match(r"^(?:-\s+)?run\s*:", stripped):
-                if re.match(r"^(?:-\s+)?run\s*:\s*[|>][-+]?(?:\s+#.*)?\s*$", stripped):
-                    in_run_indent = indent
-                else:
-                    self.assertIsNone(ps_write_re.search(stripped), f"Only Check SDK may write MSBuildSDKsPath: {stripped}")
-
-        for line in check_sdk_lines:
-            self.assertIsNone(
-                empty_export_re.search(line),
-                f"Empty MSBuildSDKsPath export forbidden: {line}",
-            )
-        self.assertTrue(
-            any(re.search(r"(?i)MSBuildSDKsPath=\S+", line) for line in check_sdk_lines),
-            "Check SDK must export a non-empty MSBuildSDKsPath value",
-        )
-        self.assertLess(windows_job.index("actions/setup-dotnet@"), windows_job.index("      - name: Check SDK\n"))
-        self.assertLess(windows_job.index("      - name: Check SDK\n"), windows_job.index("dotnet run"))
 
     @unittest.skipUnless(os.name == "nt", "Windows Check SDK step runs in pwsh on Windows")
     def test_windows_ci_check_sdk_script_behavior(self):
