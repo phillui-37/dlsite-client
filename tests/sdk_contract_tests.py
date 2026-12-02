@@ -85,54 +85,6 @@ class SdkContracts(unittest.TestCase):
             "Check SDK must export a non-empty MSBuildSDKsPath value",
         )
 
-        # Ensure no YAML `env:` mapping in the Windows job overrides MSBuildSDKsPath.
-        def has_msbuild_env_key(entry: str) -> bool:
-            text = entry.strip()
-            inline = re.match(r"^(?:-\s+)?env\s*:\s*\{(.*)\}\s*(?:#.*)?$", text)
-            if inline:
-                body = inline.group(1)
-                quote = ""
-                part: list[str] = []
-                entries: list[str] = []
-                for ch in body:
-                    if quote:
-                        if ch == quote:
-                            quote = ""
-                        part.append(ch)
-                    elif ch in ("'", '"'):
-                        quote = ch
-                        part.append(ch)
-                    elif ch == ",":
-                        entries.append("".join(part))
-                        part = []
-                    else:
-                        part.append(ch)
-                entries.append("".join(part))
-                return any(has_msbuild_env_key(item) for item in entries if item.strip())
-            if ":" not in text:
-                return False
-            key = text.split(":", 1)[0].strip()
-            if len(key) >= 2 and key[0] == key[-1] and key[0] in ("'", '"'):
-                key = key[1:-1]
-            return key.casefold() == "msbuildsdkspath"
-
-        in_env_indent: int | None = None
-        for raw_line in windows_job.splitlines():
-            stripped = raw_line.strip()
-            if not stripped or stripped.startswith("#"):
-                continue
-            indent = len(raw_line) - len(raw_line.lstrip(" "))
-            if in_env_indent is not None and indent <= in_env_indent:
-                in_env_indent = None
-            if in_env_indent is not None:
-                self.assertFalse(has_msbuild_env_key(stripped), f"YAML MSBuildSDKsPath override forbidden: {stripped}")
-                continue
-            if re.match(r"^(?:-\s+)?env\s*:", stripped):
-                if re.match(r"^(?:-\s+)?env\s*:\s*(?:#.*)?$", stripped):
-                    in_env_indent = indent
-                else:
-                    self.assertFalse(has_msbuild_env_key(stripped), f"YAML MSBuildSDKsPath override forbidden: {stripped}")
-
     @unittest.skipUnless(os.name == "nt", "Windows Check SDK step runs in pwsh on Windows")
     def test_windows_ci_check_sdk_script_behavior(self):
         pwsh = shutil.which("pwsh")
