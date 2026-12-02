@@ -89,9 +89,7 @@ let build (_args: string[]) : AppServices =
     sc.AddSingleton<IProtocolHandler, LinuxProtocolHandler>() |> ignore
     sc.AddSingleton<IStartupRegistration, LinuxStartupRegistration>() |> ignore
     sc.AddSingleton<IShell, LinuxShell>() |> ignore
-    sc.AddSingleton<IProcessLocale>(fun sp ->
-        let settings = sp.GetRequiredService<SettingsService>()
-        LinuxProcessLocale(fun () -> settings.Current.ProtonPath) :> IProcessLocale) |> ignore
+    sc.AddSingleton<IProcessLocale, LinuxProcessLocale>() |> ignore
 #endif
 
     sc.AddDlsiteCore(paths) |> ignore

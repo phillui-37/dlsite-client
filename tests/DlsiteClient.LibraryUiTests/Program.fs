@@ -38,12 +38,18 @@ type UiGames() =
 type UiStarter() =
     let mutable calls = 0
     let mutable lastExe = ""
+    let mutable lastOptions = GameLaunchOptions()
+    member val Tools: CompatibilityTool array = [||] with get, set
+    member _.LastOptions = lastOptions
     member _.Calls = calls
     member _.LastExe = lastExe
     interface IProcessLocale with
-        member _.StartWithLocale(exe, _, _, _) =
+        member _.StartWithLocale(exe, _, options) =
             lastExe <- exe
+            lastOptions <- options
             Interlocked.Increment(&calls) |> ignore
+            null
+        member this.DiscoverCompatibilityTools() = this.Tools
 
 type UiCredentials() =
     let store = System.Collections.Concurrent.ConcurrentDictionary<string, string>()
@@ -81,7 +87,7 @@ services.AddDlsiteCore paths |> ignore
 services.AddSingleton<IHttpClientFactory, OfflineClients>() |> ignore
 services.AddSingleton<LauncherService>(fun sp ->
     LauncherService(sp.GetRequiredService<LibraryDatabase>(), sp.GetRequiredService<IProcessLocale>(),
-        sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<LauncherService>>(), sp.GetRequiredService<IGameProcesses>(),
+        sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<LauncherService>>(), sp.GetRequiredService<IGameProcesses>(), sp.GetRequiredService<SettingsService>(),
         LaunchLockDirectory = Path.Combine(root, "launch-locks"))) |> ignore
 let provider = services.BuildServiceProvider()
 let settings = provider.GetRequiredService<SettingsService>()
@@ -833,10 +839,331 @@ assertUi (kanaMakers () = [ "あひる"; "カラス" ]) "Japanese maker collatio
 click (makerHeader ())
 assertUi (kanaMakers () = [ "カラス"; "あひる" ]) "Japanese maker collation reverses order descending"
 
+// R3 launch profiles exercise both platform views in a single-target headless run.
+let profileWork = WorkItem(Workno = "RJ_PROFILE_UI", WorkName = "R3 profile", InstallPath = gameDir,
+                           SelectedExe = gameExe, IsDownloaded = true, UseJapanLocale = true)
+let switchedWork = WorkItem(Workno = "RJ_PROFILE_OTHER", WorkName = "R3 other", LaunchArgs = "--other")
+let discoveredRunner = Path.Combine(root, "GE-Proton-test", "proton")
+let customRunner = Path.Combine(root, "custom-proton")
+let lePath = Path.Combine(root, "LEProc.exe")
+File.WriteAllText(lePath, "")
+// The work upsert intentionally uses profile defaults.
+db.UpsertWorks [ profileWork; switchedWork ]
+db.SetLaunchArgs(switchedWork.Workno, "--other")
+library.Reload()
+let showDetail workno onBack =
+    window.Content <- Views.DetailView.view workno onBack
+    pump ()
+let showSettings () =
+    window.Content <- Views.SettingsView.view ()
+    pump ()
+let loadedProfile () = db.GetWork profileWork.Workno
+let editBox name value = (textBoxByName name).Text <- value
+let settleProfile condition label =
+    let mutable attempts = 0
+    while not (condition ()) && attempts < 20 do
+        attempts <- attempts + 1
+        pump ()
+    assertUi (condition ()) label
+
+try
+    Views.DetailView.PlatformOverride <- Some (false, false)
+    showDetail profileWork.Workno ignore
+    let args = "--flag \"two words\" \"\""
+    let env = "A=first\nB= second;# "
+    let before = starter.Calls
+    editBox "detail-launch-args" args
+    editBox "detail-launch-env" env
+    Dispatcher.UIThread.RunJobs()
+    click (byLabel "detail.play")
+    settleProfile (fun () -> starter.Calls = before + 1) "R3 immediate Play flushes both launch profile drafts"
+    assertUi (starter.LastOptions.Args |> Seq.toList = [ "--flag"; "two words"; "" ]) "R3 launch receives freshly saved argument tokens"
+    assertUi (starter.LastOptions.EnvOverrides |> Seq.exists (fun pair -> pair.Key = "B" && pair.Value = " second;# "))
+        "R3 launch receives freshly saved environment values"
+    let games = provider.GetRequiredService<IGameProcesses>() :?> UiGames
+    games.Running <- true
+    settleProfile (fun () -> launcher.GetLaunchState profileWork.Workno = GameLaunchState.Running) "R3 profile launch observes game start"
+    games.Running <- false
+    settleProfile (fun () -> launcher.GetLaunchState profileWork.Workno = GameLaunchState.Idle) "R3 profile launch observes game exit"
+
+    let mutable backed = false
+    showDetail profileWork.Workno (fun () -> backed <- true; window.Content <- null)
+    assertUi ((textBoxByName "detail-launch-args").Text = args && (textBoxByName "detail-launch-env").Text = env)
+        "R3 both Play-flushed fields reload"
+    editBox "detail-launch-args" "--back"
+    editBox "detail-launch-env" "BACK=1"
+    Dispatcher.UIThread.RunJobs()
+    click (byLabel "common.back")
+    settleProfile (fun () -> backed && (loadedProfile ()).LaunchArgs = "--back" && (loadedProfile ()).LaunchEnv = "BACK=1")
+        "R3 Back flushes both fields before navigating"
+
+    showDetail profileWork.Workno ignore
+    editBox "detail-launch-args" "\"unclosed"
+    editBox "detail-launch-env" "A=x\nINVALID"
+    Dispatcher.UIThread.RunJobs()
+    click (byLabel "detail.play")
+    assertUi (starter.Calls = before + 1 && launcher.GetLaunchState profileWork.Workno = GameLaunchState.Idle &&
+              (textBoxByName "detail-launch-args").Text = "\"unclosed" &&
+              (textBoxByName "detail-launch-env").Text = "A=x\nINVALID")
+        "R3 invalid arguments and environment block Play and retain both drafts"
+    assertUi (textExists ((=) (Localization.t "launcher.argsUnmatchedQuote")) &&
+              textExists ((=) (Localization.tf "launcher.envInvalidLine" [| box 2 |])))
+        "R3 Details show localized argument and line-number errors"
+    editBox "detail-launch-args" "--stale"
+    Dispatcher.UIThread.RunJobs()
+    showDetail switchedWork.Workno ignore
+    for _ in 1..5 do pump ()
+    assertUi ((textBoxByName "detail-launch-args").Text = "--other" &&
+              db.GetWork(switchedWork.Workno).LaunchArgs = "--other" && (loadedProfile ()).LaunchArgs = "--back")
+        "R3 switching work cancels old debounce and resets draft"
+
+    Views.DetailView.PlatformOverride <- Some (false, true)
+    starter.Tools <- [| CompatibilityTool("GE-Proton-test", discoveredRunner, CompatibilityToolKind.Proton) |]
+    showDetail profileWork.Workno ignore
+    let selectRunner () = byName "detail-proton-select" :?> ComboBox
+    settleProfile (fun () -> (selectRunner ()).ItemCount = 3) "R3 Linux runner discovery populates the picker"
+    assertUi ((selectRunner ()).SelectedIndex = 0 && isNull (loadedProfile ()).ProtonPath) "R3 Linux defaults to global or auto"
+    (selectRunner ()).SelectedIndex <- 1
+    settleProfile (fun () -> (loadedProfile ()).ProtonPath = discoveredRunner) "R3 selecting discovered runner persists its executable"
+    (selectRunner ()).SelectedIndex <- 2
+    pump ()
+    editBox "detail-proton-custom" customRunner
+    settleProfile (fun () -> (loadedProfile ()).ProtonPath = customRunner) "R3 custom runner persists after debounce"
+    Views.DetailView.FilePickerOverride <- Some (fun _ _ -> Task.FromResult(None))
+    click (buttonByName "detail-proton-browse-file")
+    assertUi ((textBoxByName "detail-proton-custom").Text = customRunner && (loadedProfile ()).ProtonPath = customRunner)
+        "R3 custom runner file picker cancel preserves the draft"
+    let pickedRunner = customRunner + "-picked"
+    Views.DetailView.FolderPickerOverride <- Some (fun _ _ -> Task.FromResult(Some pickedRunner))
+    click (buttonByName "detail-proton-browse-folder")
+    settleProfile (fun () -> (loadedProfile ()).ProtonPath = pickedRunner) "R3 custom runner folder picker persists accepted path"
+    showDetail switchedWork.Workno ignore
+    showDetail profileWork.Workno ignore
+    settleProfile (fun () -> (selectRunner ()).SelectedIndex = 2) "R3 unknown saved runner reopens in Custom"
+    assertUi ((textBoxByName "detail-proton-custom").Text = pickedRunner) "R3 custom picker path survives reopening the work"
+    (selectRunner ()).SelectedIndex <- 0
+    settleProfile (fun () -> isNull (loadedProfile ()).ProtonPath) "R3 selecting global clears only the runner override"
+
+    settings.Update(fun s -> s.LocaleEmulatorPath <- null)
+    Views.DetailView.PlatformOverride <- Some (true, false)
+    showDetail switchedWork.Workno ignore
+    showDetail profileWork.Workno ignore
+    assertUi ((byName "detail-le-hint" :?> TextBlock).Text = Localization.t "detail.localeEmulatorHint")
+        "R3 Windows work with no LEProc setting shows the localized hint"
+    userToggle (byName "detail-use-le" :?> CheckBox)
+    settleProfile (fun () -> (loadedProfile ()).UseLocaleEmulator && (loadedProfile ()).UseJapanLocale)
+        "R3 per-game Locale Emulator persists independently of Japan locale"
+    showDetail switchedWork.Workno ignore
+    showDetail profileWork.Workno ignore
+    assertUi ((byName "detail-use-le" :?> CheckBox).IsChecked = Nullable true) "R3 per-game Locale Emulator survives reopening the work"
+
+    Views.SettingsView.PlatformOverride <- Some (true, false)
+
+    for destination in [ "nav.library"; "nav.downloads"; "nav.settings" ] do
+        // Use a non-installed work to open Details without invoking Play.
+        Services.pendingPlayWorkno <- Some switchedWork.Workno
+        window.Content <- Views.MainView.view ()
+        pump ()
+        let args = "--sidebar " + destination
+        let env = "SIDEBAR=" + destination
+        editBox "detail-launch-args" args
+        editBox "detail-launch-env" env
+        Dispatcher.UIThread.RunJobs()
+        click (byLabel destination)
+        settleProfile (fun () ->
+            let saved = db.GetWork switchedWork.Workno
+            saved.LaunchArgs = args && saved.LaunchEnv = env &&
+            not (buttons () |> List.exists (fun b -> string b.Content = Localization.t "common.back")))
+            ("R3 sidebar flushes both drafts and leaves Detail via " + destination)
+
+    Services.pendingPlayWorkno <- Some switchedWork.Workno
+    window.Content <- Views.MainView.view ()
+    pump ()
+    editBox "detail-launch-args" "\"unclosed"
+    editBox "detail-launch-env" "VALID=1"
+    Dispatcher.UIThread.RunJobs()
+    click (byLabel "nav.settings")
+    settleProfile (fun () ->
+        let saved = db.GetWork switchedWork.Workno
+        saved.LaunchArgs = "--sidebar nav.settings" && saved.LaunchEnv = "VALID=1" &&
+        (buttons () |> List.exists (fun b -> b.Name = "browse-le")))
+        "R3 sidebar saves the valid field and leaves the invalid draft unpersisted"
+
+    let sidebarClick key = (byLabel key).RaiseEvent(RoutedEventArgs(Button.ClickEvent))
+    let persistedLe () = SettingsService(db, paths).Current.LocaleEmulatorPath
+
+    settings.FlushAsync().GetAwaiter().GetResult()
+    use failureConnection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=" + Path.Combine(root, "library.db"))
+    failureConnection.Open()
+    use failureCommand = failureConnection.CreateCommand()
+    let previousLogDir = SettingsService(db, paths).Current.LogDirectory
+    let failedLogDir = Directory.CreateDirectory(Path.Combine(root, "failed-logs")).FullName
+    failureCommand.CommandText <-
+        "CREATE TRIGGER reject_app_settings BEFORE UPDATE ON settings WHEN NEW.key = 'app' BEGIN SELECT RAISE(ABORT, 'forced settings write failure'); END;"
+    failureCommand.ExecuteNonQuery() |> ignore
+    try
+        Views.SettingsView.FolderPickerOverride <- Some (fun _ _ -> Task.FromResult(Some failedLogDir))
+        click (buttonByName "browse-log")
+        settleProfile (fun () ->
+            settings.FlushAsync().IsFaulted &&
+            textExists (fun message -> message.Contains("forced settings write failure")) &&
+            SettingsService(db, paths).Current.LogDirectory = previousLogDir)
+            "R3 Settings reports a SQLite log-folder save failure and leaves the stored path intact"
+    finally
+        failureCommand.CommandText <- "DROP TRIGGER reject_app_settings"
+        failureCommand.ExecuteNonQuery() |> ignore
+        Views.SettingsView.FolderPickerOverride <- None
+    let recoveredLogDir = Directory.CreateDirectory(Path.Combine(root, "recovered-logs")).FullName
+    try
+        Views.SettingsView.FolderPickerOverride <- Some (fun _ _ -> Task.FromResult(Some recoveredLogDir))
+        click (buttonByName "browse-log")
+        settleProfile (fun () ->
+            settings.FlushAsync().IsCompletedSuccessfully &&
+            textExists ((=) (Localization.t "settings.applied")) &&
+            SettingsService(db, paths).Current.LogDirectory = recoveredLogDir)
+            "R3 Settings reports success and persists a later save after the SQLite failure"
+    finally
+        Views.SettingsView.FolderPickerOverride <- None
+
+    let lockReady = TaskCompletionSource()
+    use releaseWriter = new ManualResetEventSlim(false)
+    let writer = Task.Run(fun () ->
+        use connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=" + Path.Combine(root, "library.db"))
+        connection.Open()
+        use command = connection.CreateCommand()
+        command.CommandText <- "BEGIN IMMEDIATE"
+        command.ExecuteNonQuery() |> ignore
+        lockReady.SetResult()
+        // Release even if the dispatcher regresses and waits for this lock.
+        let released = releaseWriter.Wait(TimeSpan.FromSeconds 8.)
+        command.CommandText <- "ROLLBACK"
+        command.ExecuteNonQuery() |> ignore
+        released)
+    try
+        lockReady.Task.WaitAsync(TimeSpan.FromSeconds 3.).GetAwaiter().GetResult()
+        Views.SettingsView.FilePickerOverride <- Some (fun _ _ -> Task.FromResult(Some lePath))
+        click (buttonByName "browse-le")
+        settleProfile (fun () -> settings.Current.LocaleEmulatorPath = lePath)
+            "R3 accepts LEProc while SQLite holds a write lock"
+        let leWrite = settings.FlushAsync()
+        assertUi (not leWrite.IsCompleted && isNull (persistedLe ()))
+            "R3 LEProc persistence is pending behind the SQLite write lock"
+        let logCombo = byName "settings-log-level" :?> ComboBox
+        let uiChange = TaskCompletionSource()
+        let timer = System.Diagnostics.Stopwatch.StartNew()
+        Dispatcher.UIThread.Post(fun () -> logCombo.SelectedIndex <- 3)
+        Dispatcher.UIThread.Post(fun () -> uiChange.SetResult())
+        Dispatcher.UIThread.RunJobs()
+        assertUi (uiChange.Task.IsCompletedSuccessfully && timer.Elapsed < TimeSpan.FromSeconds 2. &&
+                  settings.Current.LogLevel = "Warning" && not leWrite.IsCompleted)
+            "R3 dispatcher applies a log-level change while SQLite still blocks the LEProc write"
+    finally
+        releaseWriter.Set()
+        writer.GetAwaiter().GetResult() |> ignore
+    settings.FlushAsync().GetAwaiter().GetResult()
+    let storedSettings = SettingsService(db, paths).Current
+    assertUi (storedSettings.LocaleEmulatorPath = lePath && storedSettings.LogLevel = "Warning")
+        "R3 both settings persist after SQLite releases its write lock"
+    settings.Update(fun s -> s.LocaleEmulatorPath <- null)
+    click (byLabel "nav.library")
+    click (byLabel "nav.settings")
+
+    let workerThread = TaskCompletionSource<int>()
+    let onSettingsChange () =
+        if settings.Current.LocaleEmulatorPath = lePath then
+            workerThread.TrySetResult(Environment.CurrentManagedThreadId) |> ignore
+    settings.add_Changed onSettingsChange
+    try
+        editBox "settings-le-path" lePath
+        Dispatcher.UIThread.RunJobs()
+        sidebarClick "nav.library"
+        settleProfile (fun () -> persistedLe () = lePath && workerThread.Task.IsCompleted)
+            "R3 leaving Settings flushes the typed LEProc path to storage"
+        assertUi (workerThread.Task.Result <> Environment.CurrentManagedThreadId)
+            "R3 LEProc persistence runs off the UI thread"
+    finally
+        settings.remove_Changed onSettingsChange
+
+    let anotherLe = Path.Combine(Directory.CreateDirectory(Path.Combine(root, "alternate-le")).FullName, "LEProc.exe")
+    File.WriteAllText(anotherLe, "")
+    let picker = TaskCompletionSource<string option>(TaskCreationOptions.RunContinuationsAsynchronously)
+    Views.SettingsView.FilePickerOverride <- Some (fun _ _ -> picker.Task)
+    click (byLabel "nav.settings")
+    // Complete the picker only after the view has been disposed.
+    (buttonByName "browse-le").RaiseEvent(RoutedEventArgs(Button.ClickEvent))
+    sidebarClick "nav.library"
+    Dispatcher.UIThread.RunJobs()
+    click (byLabel "nav.settings")
+    assertUi ((textBoxByName "settings-le-path").Text = lePath)
+        "R3 reopened Settings displays the previously saved path before picker completion"
+    picker.SetResult(Some anotherLe)
+    settleProfile (fun () -> persistedLe () = anotherLe && (textBoxByName "settings-le-path").Text = anotherLe)
+        "R3 a late picker updates both reopened Settings and the persisted path"
+
+    let pickerA = TaskCompletionSource<string option>(TaskCreationOptions.RunContinuationsAsynchronously)
+    let pickerB = TaskCompletionSource<string option>(TaskCreationOptions.RunContinuationsAsynchronously)
+    Views.SettingsView.FilePickerOverride <- Some (fun _ _ -> pickerA.Task)
+    click (buttonByName "browse-le")
+    click (byLabel "nav.library")
+    click (byLabel "nav.settings")
+    Views.SettingsView.FilePickerOverride <- Some (fun _ _ -> pickerB.Task)
+    click (buttonByName "browse-le")
+    pickerA.SetResult(Some lePath)
+    pump ()
+    assertUi (persistedLe () = anotherLe && (textBoxByName "settings-le-path").Text = anotherLe)
+        "R3 opening a second picker immediately supersedes the first picker"
+    let latestLe = Directory.CreateDirectory(Path.Combine(root, "latest-le")).FullName |> fun dir -> Path.Combine(dir, "LEProc.exe")
+    File.WriteAllText(latestLe, "")
+    pickerB.SetResult(Some latestLe)
+    settleProfile (fun () -> persistedLe () = latestLe && (textBoxByName "settings-le-path").Text = latestLe)
+        "R3 the second picker shows and persists its path when the first picker completes earlier"
+
+    let stalePicker = TaskCompletionSource<string option>(TaskCreationOptions.RunContinuationsAsynchronously)
+    Views.SettingsView.FilePickerOverride <- Some (fun _ _ -> stalePicker.Task)
+    click (buttonByName "browse-le")
+    click (byLabel "nav.library")
+    click (byLabel "nav.settings")
+    editBox "settings-le-path" lePath
+    settleProfile (fun () -> persistedLe () = lePath) "R3 Settings persists valid LEProc path"
+    stalePicker.SetResult(Some anotherLe)
+    for _ in 1..5 do pump ()
+    assertUi (persistedLe () = lePath && (textBoxByName "settings-le-path").Text = lePath)
+        "R3 a delayed picker cannot overwrite a newer visible or persisted Settings edit"
+    editBox "settings-le-path" "relative/LEProc.exe"
+    settleProfile (fun () -> textExists ((=) (Localization.t "launcher.localeEmulatorInvalid")))
+        "R3 Settings displays localized invalid LEProc path error"
+    assertUi ((textBoxByName "settings-le-path").Text = "relative/LEProc.exe" && settings.Current.LocaleEmulatorPath = lePath)
+        "R3 Settings retains invalid draft and last valid LEProc path"
+    Views.SettingsView.FilePickerOverride <- Some (fun _ _ -> Task.FromResult(None))
+    click (buttonByName "browse-le")
+    assertUi ((textBoxByName "settings-le-path").Text = "relative/LEProc.exe") "R3 Settings file picker cancel leaves draft untouched"
+    Views.SettingsView.FilePickerOverride <- Some (fun _ _ -> Task.FromResult(Some lePath))
+    click (buttonByName "browse-le")
+    settleProfile (fun () -> (textBoxByName "settings-le-path").Text = lePath &&
+                             not (textExists ((=) (Localization.t "launcher.localeEmulatorInvalid"))))
+        "R3 Settings file picker accepts and validates LEProc"
+    showDetail profileWork.Workno ignore
+    showSettings ()
+    assertUi ((textBoxByName "settings-le-path").Text = lePath &&
+              SettingsService(db, paths).Current.LocaleEmulatorPath = lePath) "R3 Settings reloads persisted LEProc path"
+    editBox "settings-le-path" ""
+    settleProfile (fun () -> isNull settings.Current.LocaleEmulatorPath && isNull (SettingsService(db, paths).Current.LocaleEmulatorPath))
+        "R3 empty Settings field clears persisted LEProc path"
+finally
+    Views.DetailView.PlatformOverride <- None
+    Views.DetailView.FilePickerOverride <- None
+    Views.DetailView.FolderPickerOverride <- None
+    Views.SettingsView.PlatformOverride <- None
+    Views.SettingsView.FilePickerOverride <- None
+    Views.SettingsView.FolderPickerOverride <- None
+    starter.Tools <- [||]
+
 Dialogs.setDefaultOwner None
 Dialogs.pickFolderOverride <- None
 window.Close()
 Services.shared <- None
+Views.SettingsView.flushPendingLocaleEmulator().GetAwaiter().GetResult()
+settings.FlushAsync().GetAwaiter().GetResult()
 provider.DisposeAsync().AsTask().GetAwaiter().GetResult()
 Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools()
 Directory.Delete(root, true)

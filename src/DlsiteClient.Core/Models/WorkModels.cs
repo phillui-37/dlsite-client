@@ -37,6 +37,10 @@ public sealed class WorkItem
     public bool IsDownloaded { get; set; }
     public string? InstallPath { get; set; }
     public string? SelectedExe { get; set; }
+    public string? ProtonPath { get; set; }
+    public string? LaunchArgs { get; set; }
+    public string? LaunchEnv { get; set; }
+    public bool UseLocaleEmulator { get; set; }
     public bool UseJapanLocale { get; set; }
     public string? LocalUpdateDate { get; set; }
     public string? ParentWorkno { get; set; }
@@ -107,6 +111,7 @@ public sealed class AppSettings
     /// <summary>Library page size: 20 (default), 50, or 100.</summary>
     public int LibraryPageSize { get; set; } = 20;
     public bool NestImportAsked { get; set; }
+    public string? LocaleEmulatorPath { get; set; }
 
     /// <summary>Optional absolute path to a Proton build (Linux). Empty = auto-detect.</summary>
     public string? ProtonPath { get; set; }

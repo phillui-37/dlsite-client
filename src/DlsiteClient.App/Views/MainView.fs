@@ -29,6 +29,7 @@ let view () =
             | Some w -> Page.Detail w
             | None -> Page.Library
         let page = ctx.useState initial
+        let navigationFlush = (ctx.useState (ref (fun (next: unit -> unit) -> next ()))).Current
         let libraryState = ctx.useState (LibraryView.createState ())
         let needsRelogin = ctx.useState svc.Auth.NeedsRelogin
         let reloginBusy = ctx.useState false
@@ -67,7 +68,7 @@ let view () =
                 Button.borderThickness (3.0, 0.0, 0.0, 0.0)
                 Button.content (t key)
                 Button.fontWeight (if active then FontWeight.SemiBold else FontWeight.Normal)
-                Button.onClick (fun _ -> page.Set target)
+                Button.onClick (fun _ -> navigationFlush.Value (fun () -> page.Set target))
             ]
             :> IView
 
@@ -187,7 +188,7 @@ let view () =
                         :> obj
                     | Downloads -> DownloadsView.view () :> obj
                     | Settings -> SettingsView.view () :> obj
-                    | Detail workno -> DetailView.view workno (fun () -> page.Set Library) :> obj)
+                    | Detail workno -> DetailView.viewWithNavigation workno (fun () -> page.Set Library) navigationFlush :> obj)
             ]
             :> IView
 

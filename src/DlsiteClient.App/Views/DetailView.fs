@@ -2,6 +2,10 @@ module DlsiteClient.App.Views.DetailView
 
 open System
 open System.IO
+open System.Runtime.InteropServices
+open System.Threading.Tasks
+open DlsiteClient.Platform
+open DlsiteClient.App.Dialogs
 open Avalonia.Controls
 open Avalonia.Layout
 open Avalonia.Media
@@ -15,6 +19,10 @@ open DlsiteClient.App.Fmt
 open DlsiteClient.App.ThumbCache
 open DlsiteClient.App.UiAsync
 open DlsiteClient.App.Palette
+
+let mutable internal PlatformOverride: (bool * bool) option = None
+let mutable internal FilePickerOverride: (string -> string -> Task<string option>) option = None
+let mutable internal FolderPickerOverride: (string -> string -> Task<string option>) option = None
 
 let private colorOutline = Outline
 let private colorOnSurfaceVariant = InkMuted
@@ -82,8 +90,8 @@ let private metaRow (labelKey: string) (value: string) : IView =
     ]
     :> IView
 
-let view (workno: string) (onBack: unit -> unit) =
-    Component(fun ctx ->
+let private detail (workno: string) (onBack: unit -> unit) (navigationFlush: ((unit -> unit) -> unit) ref) =
+    Component.create(workno, fun ctx ->
         let svc = get ()
         let work = svc.Library.Works |> Seq.tryFind (fun w -> w.Workno = workno)
         let exeChoice = ctx.useState (None: string list option)
@@ -92,39 +100,173 @@ let view (workno: string) (onBack: unit -> unit) =
         let status = ctx.useState ""
         let tick = ctx.useState 0
 
-        let launch exePath always useJapan =
-            run
-                (fun () -> svc.Launcher.ConfirmAndLaunch(workno, exePath, always, useJapan))
+        let onLinux = RuntimeInformation.IsOSPlatform OSPlatform.Linux
+        let onWindows = RuntimeInformation.IsOSPlatform OSPlatform.Windows
+        let showWindows, showLinux = defaultArg PlatformOverride (onWindows, onLinux)
+        let fromWork read = work |> Option.bind (read >> Option.ofObj) |> Option.defaultValue ""
+        let launchArgs = ctx.useState (fromWork (fun w -> w.LaunchArgs))
+        let launchEnv = ctx.useState (fromWork (fun w -> w.LaunchEnv))
+        let runnerPath = ctx.useState (fromWork (fun w -> w.ProtonPath))
+        let customRunner = ctx.useState false
+        let useLe = ctx.useState (work |> Option.exists (fun w -> w.UseLocaleEmulator))
+        let tools = ctx.useState ([]: CompatibilityTool list)
+        let argsError = ctx.useState (None: LaunchProfileError option)
+        let envError = ctx.useState (None: LaunchProfileError option)
+        let debouncer = (ctx.useState (lazy (new FieldDebouncer(400)))).Current.Value
+        let active = (ctx.useState (ref true)).Current
+        let pending = (ctx.useState (ref Map.empty<string, unit -> unit>)).Current
+        let queue = (ctx.useState (ref Task.CompletedTask)).Current
+        let envComparer = if showWindows then StringComparer.OrdinalIgnoreCase else StringComparer.Ordinal
+
+        let saveError _ =
+            if active.Value then
+                status.Set (t "launchProfile.saveFailed")
+
+        let save keys =
+            let writes = keys |> List.choose (fun key -> Map.tryFind key pending.Value |> Option.map (fun write -> key, write))
+            for key in keys do debouncer.Cancel key
+            if not writes.IsEmpty then
+                let previous = queue.Value
+                queue.Value <-
+                    Task.Run(Func<Task>(fun () ->
+                        task {
+                            // Failed writes remain in pending for the next flush.
+                            try do! previous with _ -> ()
+                            for key, write in writes do
+                                write ()
+                                postUi (fun () ->
+                                    if active.Value then
+                                        match Map.tryFind key pending.Value with
+                                        | Some current when obj.ReferenceEquals(current, write) ->
+                                            pending.Value <- Map.remove key pending.Value
+                                        | _ -> ())
+                        } :> Task))
+            elif Map.isEmpty pending.Value && queue.Value.IsFaulted then
+                queue.Value <- Task.CompletedTask
+            queue.Value
+
+        let saveField key =
+            let saved = save [ key ]
+            runAsyncUnit (fun () -> saved) ignore saveError
+
+        let schedule key write =
+            pending.Value <- Map.add key write pending.Value
+            debouncer.Schedule(key, fun () -> if active.Value then saveField key)
+
+        let optionalText raw = if String.IsNullOrEmpty raw then null else raw
+        let readArgs raw =
+            match LaunchProfileParser.TryParseArgs raw with
+            | true, _, _ -> None
+            | false, _, error -> Some error
+        let readEnv raw =
+            match LaunchProfileParser.TryParseEnv(raw, envComparer) with
+            | true, _, _ -> None
+            | false, _, error -> Some error
+        let edit key (draft: IWritable<string>) (error: IWritable<LaunchProfileError option>) parse persist raw =
+            let raw = Option.ofObj raw |> Option.defaultValue ""
+            if raw <> draft.Current then
+                draft.Set raw
+                debouncer.Cancel key
+                pending.Value <- Map.remove key pending.Value
+                let problem = parse raw
+                error.Set problem
+                if problem.IsNone then schedule key (fun () -> persist (optionalText raw))
+
+        let rec flush requireValid next blocked =
+            let argsProblem = readArgs launchArgs.Current
+            let envProblem = readEnv launchEnv.Current
+            argsError.Set argsProblem
+            envError.Set envProblem
+            let saved = save (pending.Value |> Map.toList |> List.map fst)
+            runAsyncUnit (fun () -> saved)
                 (fun () ->
-                    exeChoice.Set None
-                    tick.Set(tick.Current + 1))
-                (fun ex -> status.Set (errorText ex))
+                    if active.Value then
+                        if not (Map.isEmpty pending.Value) || not (obj.ReferenceEquals(saved, queue.Value)) then
+                            flush requireValid next blocked
+                        elif not requireValid || (argsError.Current.IsNone && envError.Current.IsNone) then next ()
+                        else blocked ())
+                (fun ex ->
+                    saveError ex
+                    blocked ())
+
+        let cancelPreparation () = svc.Launcher.CancelPreparation workno
+
+        let launch exePath always useJapan =
+            flush true (fun () ->
+                run
+                    (fun () -> svc.Launcher.ConfirmAndLaunch(workno, exePath, always, useJapan))
+                    (fun () ->
+                        if active.Value then
+                            exeChoice.Set None
+                            status.Set ""
+                            tick.Set(tick.Current + 1))
+                    (fun _ -> if active.Value then status.Set "")) cancelPreparation
 
         let beginPlay (useJapan: bool) =
-            if svc.Launcher.TryBeginPreparation workno then
-                run
-                    (fun () -> svc.Launcher.PrepareLaunch workno)
-                    (fun d ->
-                        if d.NeedsUserChoice then
-                            svc.Launcher.CancelPreparation workno
-                            let list = d.Candidates |> Seq.toList
-                            exeChoice.Set(Some list)
-                            selectedExe.Set(match list with | h :: _ -> h | [] -> "")
-                            tick.Set(tick.Current + 1)
-                        else
-                            launch d.ExePath false useJapan)
-                    (fun ex -> svc.Launcher.CancelPreparation workno; status.Set (errorText ex))
+            flush true (fun () ->
+                status.Set ""
+                if svc.Launcher.TryBeginPreparation workno then
+                    run
+                        (fun () -> svc.Launcher.PrepareLaunch workno)
+                        (fun d ->
+                            if active.Value && d.NeedsUserChoice then
+                                cancelPreparation ()
+                                let list = d.Candidates |> Seq.toList
+                                exeChoice.Set(Some list)
+                                selectedExe.Set(match list with | h :: _ -> h | [] -> "")
+                                tick.Set(tick.Current + 1)
+                            elif active.Value then launch d.ExePath false useJapan)
+                        (fun ex ->
+                            if active.Value then
+                                cancelPreparation ()
+                                status.Set (errorText ex))) ignore
+
+        let setRunner raw immediate =
+            let raw = Option.ofObj raw |> Option.defaultValue ""
+            runnerPath.Set raw
+            schedule "runner" (fun () ->
+                svc.Library.SetProtonPath(workno, if String.IsNullOrWhiteSpace raw then null else raw.Trim()))
+            if immediate then saveField "runner"
+
+        let pickRunner folder source =
+            let initial = runnerPath.Current
+            let title = t "detail.runner"
+            runAsync
+                (fun () ->
+                    if folder then
+                        match FolderPickerOverride with
+                        | Some picker -> picker title initial
+                        | None -> pickFolderAsync (Some source) title initial
+                    else
+                        match FilePickerOverride with
+                        | Some picker -> picker title initial
+                        | None -> pickFileAsync source title None)
+                (fun picked ->
+                    if active.Value && customRunner.Current && runnerPath.Current = initial then
+                        picked |> Option.iter (fun path -> setRunner path true))
+                (fun ex -> if active.Value then status.Set (errorText ex))
+
+        let flushNavigation next = flush false next ignore
+        let back () = flushNavigation onBack
 
         ctx.useEffect (
             (fun () ->
+                navigationFlush.Value <- flushNavigation
+                argsError.Set(readArgs launchArgs.Current)
+                envError.Set(readEnv launchEnv.Current)
+                if showLinux then
+                    run
+                        (fun () -> svc.Launcher.DiscoverCompatibilityTools() |> Seq.toList)
+                        (fun found -> if active.Value then tools.Set found)
+                        (fun ex -> if active.Value then status.Set (errorText ex))
                 let thumbSub =
                     subscribe (Action(fun () -> tick.Set(tick.Current + 1)))
-                let changed = Action(fun () -> postUi (fun () -> tick.Set(tick.Current + 1)))
+                let changed = Action(fun () -> postUi (fun () -> if active.Value then tick.Set(tick.Current + 1)))
                 svc.Library.add_Changed changed
                 svc.Launcher.add_Changed changed
                 runPoolAsyncUnit
                     (fun () -> svc.Library.EnsureTagsAsync workno)
-                    (fun () -> tick.Set(tick.Current + 1))
+                    (fun () -> if active.Value then tick.Set(tick.Current + 1))
                     (fun _ -> ())
                 match pendingPlayWorkno with
                 | Some w when w = workno ->
@@ -137,6 +279,10 @@ let view (workno: string) (onBack: unit -> unit) =
                 | _ -> ()
                 { new IDisposable with
                     member _.Dispose() =
+                        navigationFlush.Value <- fun next -> next ()
+                        active.Value <- false
+                        debouncer.Dispose()
+                        cancelPreparation ()
                         thumbSub.Dispose()
                         svc.Library.remove_Changed changed
                         svc.Launcher.remove_Changed changed }),
@@ -150,7 +296,7 @@ let view (workno: string) (onBack: unit -> unit) =
                 StackPanel.margin 16.0
                 StackPanel.spacing 8.0
                 StackPanel.children [
-                    Button.create [ Button.content (t "common.back"); Button.onClick (fun _ -> onBack ()) ]
+                    Button.create [ Button.content (t "common.back"); Button.onClick (fun _ -> back ()) ]
                     TextBlock.create [ TextBlock.text (t "detail.notFound") ]
                 ]
             ]
@@ -354,6 +500,95 @@ let view (workno: string) (onBack: unit -> unit) =
             let launchCard =
                 card [
                     cardTitle "detail.launchSettings"
+                    TextBlock.create [ TextBlock.text (t "detail.launchArgs") ]
+                    TextBox.create [
+                        TextBox.name "detail-launch-args"
+                        TextBox.text launchArgs.Current
+                        TextBox.onTextChanged (edit "args" launchArgs argsError readArgs (fun raw -> svc.Library.SetLaunchArgs(workno, raw)))
+                    ]
+                    for problem in Option.toList argsError.Current do
+                        TextBlock.create [ TextBlock.text (launchErrorText problem.Key problem.Line); TextBlock.foreground Error ]
+                    TextBlock.create [ TextBlock.text (t "detail.launchEnv") ]
+                    TextBox.create [
+                        TextBox.name "detail-launch-env"
+                        TextBox.acceptsReturn true
+                        TextBox.minHeight 64.0
+                        TextBox.maxHeight 140.0
+                        TextBox.text launchEnv.Current
+                        TextBox.onTextChanged (edit "env" launchEnv envError readEnv (fun raw -> svc.Library.SetLaunchEnv(workno, raw)))
+                    ]
+                    for problem in Option.toList envError.Current do
+                        TextBlock.create [ TextBlock.text (launchErrorText problem.Key problem.Line); TextBlock.foreground Error ]
+                    if showLinux then
+                        let selectedRunnerIndex () =
+                            let found = tools.Current
+                            let customIndex = found.Length + 1
+                            if customRunner.Current then customIndex
+                            elif runnerPath.Current = "" then 0
+                            else
+                                found |> List.tryFindIndex (fun tool -> tool.Path = runnerPath.Current)
+                                |> Option.map ((+) 1) |> Option.defaultValue customIndex
+                        let found = tools.Current
+                        let runnerIndex = selectedRunnerIndex ()
+                        TextBlock.create [ TextBlock.text (t "detail.runner") ]
+                        ComboBox.create [
+                            ComboBox.name "detail-proton-select"
+                            ComboBox.dataItems ([ t "detail.runnerDefault" ] @ (found |> List.map (fun tool -> tool.Name + " (" + tool.Path + ")")) @ [ t "detail.runnerCustom" ])
+                            ComboBox.selectedIndex runnerIndex
+                            ComboBox.onSelectedIndexChanged (fun index ->
+                                let currentTools = tools.Current
+                                let customIndex = currentTools.Length + 1
+                                if index <> selectedRunnerIndex () && index >= 0 && index <= customIndex then
+                                    customRunner.Set (index >= customIndex)
+                                    if index = 0 then setRunner "" true
+                                    elif index < customIndex then setRunner currentTools.[index - 1].Path true)
+                        ]
+                        if runnerIndex = found.Length + 1 then
+                            TextBox.create [
+                                TextBox.name "detail-proton-custom"
+                                TextBox.text runnerPath.Current
+                                TextBox.onTextChanged (fun path ->
+                                    if path <> runnerPath.Current then
+                                        customRunner.Set true
+                                        setRunner path false)
+                            ]
+                            StackPanel.create [
+                                StackPanel.orientation Orientation.Horizontal
+                                StackPanel.spacing 8.0
+                                StackPanel.children [
+                                    Button.create [
+                                        Button.name "detail-proton-browse-file"
+                                        Button.content (t "launchProfile.browseFile")
+                                        Button.onClick (fun e -> customRunner.Set true; pickRunner false e.Source)
+                                    ]
+                                    Button.create [
+                                        Button.name "detail-proton-browse-folder"
+                                        Button.content (t "launchProfile.browseFolder")
+                                        Button.onClick (fun e -> customRunner.Set true; pickRunner true e.Source)
+                                    ]
+                                ]
+                            ]
+                    if showWindows then
+                        CheckBox.create [
+                            CheckBox.name "detail-use-le"
+                            CheckBox.content (t "detail.useLocaleEmulator")
+                            CheckBox.isChecked useLe.Current
+                            CheckBox.onIsCheckedChanged (fun e ->
+                                match e.Source with
+                                | :? CheckBox as cb ->
+                                    let enabled = cb.IsChecked = Nullable true
+                                    if enabled <> useLe.Current then
+                                        useLe.Set enabled
+                                        schedule "localeEmulator" (fun () -> svc.Library.SetUseLocaleEmulator(workno, enabled))
+                                        saveField "localeEmulator"
+                                | _ -> ())
+                        ]
+                        if useLe.Current || String.IsNullOrWhiteSpace svc.Settings.Current.LocaleEmulatorPath then
+                            TextBlock.create [
+                                TextBlock.name "detail-le-hint"
+                                TextBlock.text (t "detail.localeEmulatorHint")
+                                TextBlock.textWrapping TextWrapping.Wrap
+                            ]
                     CheckBox.create [
                         CheckBox.content (t "detail.japanLocale")
                         CheckBox.isChecked w.UseJapanLocale
@@ -380,7 +615,7 @@ let view (workno: string) (onBack: unit -> unit) =
                             ]
                         ]
                     if launchState = GameLaunchState.Failed then
-                        TextBlock.create [ TextBlock.text (t (svc.Launcher.GetLaunchError workno)); TextBlock.foreground Error ]
+                        TextBlock.create [ TextBlock.text (launchErrorText (svc.Launcher.GetLaunchError workno) (svc.Launcher.GetLaunchErrorLine workno)); TextBlock.foreground Error ]
                     match exeChoice.Current with
                     | None -> TextBlock.create [ TextBlock.text "" ]
                     | Some exes ->
@@ -438,7 +673,7 @@ let view (workno: string) (onBack: unit -> unit) =
                         Button.horizontalAlignment HorizontalAlignment.Left
                         Button.margin (12.0, 8.0)
                         Button.content (t "common.back")
-                        Button.onClick (fun _ -> onBack ())
+                        Button.onClick (fun _ -> back ())
                     ]
                     ScrollViewer.create [
                         ScrollViewer.content (
@@ -457,3 +692,9 @@ let view (workno: string) (onBack: unit -> unit) =
                     ]
                 ]
             ])
+
+let internal viewWithNavigation workno onBack navigationFlush =
+    Component(fun _ -> detail workno onBack navigationFlush)
+
+let view workno onBack =
+    Component(fun ctx -> detail workno onBack (ctx.useState (ref (fun next -> next ()))).Current)

@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Text;
 using DlsiteClient.Platform;
@@ -162,128 +163,144 @@ public sealed class LinuxProtocolHandler : IProtocolHandler
 }
 
 /// <summary>Native process, or Proton/Wine for Windows EXEs.</summary>
-[SupportedOSPlatform("linux")]
 public sealed class LinuxProcessLocale : IProcessLocale
 {
-    private readonly Func<string?> _protonPath;
+    public Process? StartWithLocale(string exePath, string workingDirectory, GameLaunchOptions options) =>
+        Process.Start(BuildStartInfo(exePath, workingDirectory, options));
 
-    public LinuxProcessLocale() : this(() => null) { }
-
-    public LinuxProcessLocale(Func<string?> protonPathOverride) => _protonPath = protonPathOverride;
-
-    public void StartWithLocale(string exePath, string workingDirectory, string? localeName, bool useJapanLocale)
+    public ProcessStartInfo BuildStartInfo(string exePath, string workingDirectory, GameLaunchOptions options,
+        IEnumerable<string>? steamRootsOverride = null, string? pathEnvOverride = null, string? dataHomeOverride = null,
+        Func<string, bool>? isExecutable = null)
     {
-        var isWinExe = exePath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase);
-        if (isWinExe)
-        {
-            StartWindowsExe(exePath, workingDirectory, useJapanLocale);
-            return;
-        }
-
-        var psi = new ProcessStartInfo
-        {
-            FileName = exePath,
-            WorkingDirectory = workingDirectory,
-            UseShellExecute = false
-        };
+        var psi = new ProcessStartInfo(exePath) { WorkingDirectory = workingDirectory, UseShellExecute = false };
         LinuxHostEnvironment.Restore(psi);
-        ApplyLocale(psi, localeName, useJapanLocale);
-        LinuxHostEnvironment.Start(psi);
+        if (exePath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            ConfigureWindowsRunner(psi, exePath, options, steamRootsOverride ?? SteamRoots(),
+                pathEnvOverride ?? HostPath(), dataHomeOverride ?? LinuxDesktopEntry.DataHome, isExecutable ?? IsExecutableFile);
+        foreach (var arg in options.Args) psi.ArgumentList.Add(arg);
+        LaunchProfileParser.ApplyEnvironment(psi, options);
+        return psi;
     }
 
-    private void StartWindowsExe(string exePath, string workingDirectory, bool useJapanLocale)
+    private static void ConfigureWindowsRunner(ProcessStartInfo psi, string exePath, GameLaunchOptions options,
+        IEnumerable<string> steamRoots, string path, string dataHome, Func<string, bool> isExecutable)
     {
-        var proton = ResolveProton();
+        var roots = steamRoots.ToArray();
+        var libraries = SteamLibraries(roots);
+        var explicitPath = !string.IsNullOrWhiteSpace(options.WorkProtonPath)
+            ? options.WorkProtonPath : options.GlobalProtonPath;
+        string? proton = null;
+        string? wine = null;
+        if (!string.IsNullOrWhiteSpace(explicitPath))
+        {
+            if (Directory.Exists(explicitPath)) explicitPath = Path.Combine(explicitPath, "proton");
+            if (!isExecutable(explicitPath))
+                throw new LaunchConfigurationException("launcher.runnerInvalid");
+            explicitPath = Path.GetFullPath(explicitPath);
+            if (Path.GetFileName(explicitPath) is "wine" or "wine64")
+                wine = explicitPath;
+            else
+                proton = explicitPath;
+        }
+        else
+        {
+            proton = ProtonCandidates(libraries, isExecutable).FirstOrDefault();
+        }
+
         var installKey = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
-            Encoding.UTF8.GetBytes(Path.GetFullPath(workingDirectory))));
-        var prefix = Path.Combine(LinuxDesktopEntry.DataHome, "dlsite-client", "compatdata", installKey);
+            Encoding.UTF8.GetBytes(Path.GetFullPath(psi.WorkingDirectory))));
+        var prefix = Path.Combine(dataHome, "dlsite-client", "compatdata", installKey);
         Directory.CreateDirectory(prefix);
-        var umu = FindOnPath("umu-run");
+        var umu = wine is null ? FindOnPath("umu-run", path, isExecutable) : null;
         if (umu is not null)
         {
+            psi.FileName = umu;
             Directory.CreateDirectory(Path.Combine(prefix, "pfx"));
-            var psi = new ProcessStartInfo(umu) { WorkingDirectory = workingDirectory, UseShellExecute = false };
-            LinuxHostEnvironment.Restore(psi);
             // umu maps WINEPREFIX to STEAM_COMPAT_DATA_PATH; Proton adds /pfx.
             psi.Environment["WINEPREFIX"] = prefix;
             psi.Environment["GAMEID"] = "umu-default";
             if (proton is not null) psi.Environment["PROTONPATH"] = Path.GetDirectoryName(proton)!;
-            psi.ArgumentList.Add(exePath);
-            ApplyLocale(psi, null, useJapanLocale);
-            LinuxHostEnvironment.Start(psi);
-            return;
         }
-        if (proton is not null)
+        else if (proton is not null)
         {
-            var runtime = ResolveSteamRuntime(proton);
-            var psi = new ProcessStartInfo
-            {
-                FileName = runtime ?? proton,
-                WorkingDirectory = workingDirectory,
-                UseShellExecute = false
-            };
-            // Keep game prefixes outside the install tree so updates do not erase saves.
-            LinuxHostEnvironment.Restore(psi);
+            var runtime = ResolveSteamRuntime(proton, libraries, isExecutable);
+            psi.FileName = runtime ?? proton;
             psi.Environment["STEAM_COMPAT_DATA_PATH"] = prefix;
-            psi.Environment["STEAM_COMPAT_INSTALL_PATH"] = workingDirectory;
+            psi.Environment["STEAM_COMPAT_INSTALL_PATH"] = psi.WorkingDirectory;
             if (runtime is not null)
+            {
                 psi.Environment["STEAM_COMPAT_MOUNTS"] = string.Join(':', new[]
                 {
                     psi.Environment.TryGetValue("STEAM_COMPAT_MOUNTS", out var mounts) ? mounts ?? "" : "",
-                    workingDirectory, prefix, Path.GetDirectoryName(proton)!, Path.GetDirectoryName(runtime)!
+                    psi.WorkingDirectory, prefix, Path.GetDirectoryName(proton)!, Path.GetDirectoryName(runtime)!
                 }.Where(p => p.Length > 0));
-            var steam = SteamRoots().FirstOrDefault(Directory.Exists);
-            if (steam is not null)
-                psi.Environment["STEAM_COMPAT_CLIENT_INSTALL_PATH"] = steam;
-            if (runtime is not null)
-            {
                 psi.ArgumentList.Add("--verb=waitforexitandrun");
                 psi.ArgumentList.Add("--");
                 psi.ArgumentList.Add(proton);
             }
+            var steam = roots.FirstOrDefault(Directory.Exists);
+            if (steam is not null) psi.Environment["STEAM_COMPAT_CLIENT_INSTALL_PATH"] = steam;
             psi.ArgumentList.Add(runtime is null ? "run" : "waitforexitandrun");
-            psi.ArgumentList.Add(exePath);
-            ApplyLocale(psi, null, useJapanLocale);
-            LinuxHostEnvironment.Start(psi);
-            return;
         }
-
-        var wine = FindOnPath("wine64") ?? FindOnPath("wine");
-        if (wine is not null)
+        else
         {
-            var psi = new ProcessStartInfo
-            {
-                FileName = wine,
-                WorkingDirectory = workingDirectory,
-                UseShellExecute = false
-            };
-            LinuxHostEnvironment.Restore(psi);
+            wine ??= FindOnPath("wine64", path, isExecutable) ?? FindOnPath("wine", path, isExecutable);
+            psi.FileName = wine ?? throw new LaunchConfigurationException("launcher.runnerMissing");
             psi.Environment["WINEPREFIX"] = Path.Combine(prefix, "wine");
-            psi.ArgumentList.Add(exePath);
-            ApplyLocale(psi, null, useJapanLocale);
-            if (useJapanLocale)
-                psi.Environment["LANG"] = "ja_JP.UTF-8";
-            LinuxHostEnvironment.Start(psi);
-            return;
         }
 
-        throw new InvalidOperationException(
-            "No Proton or Wine found. Install Steam Proton or Wine, or set Proton path in Settings.");
+        psi.ArgumentList.Add(exePath);
     }
 
-    private string? ResolveProton()
-    {
-        var overridePath = _protonPath();
-        if (!string.IsNullOrWhiteSpace(overridePath))
-        {
-            if (Directory.Exists(overridePath)) overridePath = Path.Combine(overridePath, "proton");
-            if (File.Exists(overridePath)) return overridePath;
-            throw new FileNotFoundException("Configured Proton launcher was not found.", overridePath);
-        }
+    public IReadOnlyList<CompatibilityTool> DiscoverCompatibilityTools() => DiscoverCompatibilityTools(null, null);
 
-        foreach (var c in ProtonCandidates())
-            if (File.Exists(c)) return c;
-        return null;
+    public IReadOnlyList<CompatibilityTool> DiscoverCompatibilityTools(
+        IEnumerable<string>? steamRootsOverride = null, string? pathEnvOverride = null,
+        Func<string, bool>? isExecutable = null)
+    {
+        isExecutable ??= IsExecutableFile;
+        var libraries = SteamLibraries(steamRootsOverride ?? SteamRoots());
+        var tools = new Dictionary<string, CompatibilityTool>(StringComparer.Ordinal);
+        foreach (var proton in ProtonCandidates(libraries, isExecutable))
+            AddTool(Path.GetFileName(Path.GetDirectoryName(proton))!, proton, CompatibilityToolKind.Proton);
+        var path = pathEnvOverride ?? HostPath();
+        foreach (var name in new[] { "wine64", "wine" })
+            foreach (var wine in PathCandidates(name, path, isExecutable))
+                AddTool(name, wine, CompatibilityToolKind.Wine);
+
+        return tools.Values.OrderBy(tool => tool.Name, StringComparer.Ordinal)
+            .ThenBy(tool => tool.Path, StringComparer.Ordinal).ToArray();
+
+        void AddTool(string name, string executable, CompatibilityToolKind kind)
+        {
+            try
+            {
+                var canonical = CanonicalPath(executable);
+                tools.TryAdd(canonical, new(name, Path.GetFullPath(executable), kind));
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+    }
+
+    private static string CanonicalPath(string path)
+    {
+        var file = new FileInfo(Path.GetFullPath(path));
+        if ((file.Attributes & FileAttributes.ReparsePoint) != 0 &&
+            file.ResolveLinkTarget(returnFinalTarget: true) is { } target)
+            return CanonicalPath(target.FullName);
+        var directories = new Stack<DirectoryInfo>();
+        for (var current = file.Directory; current is not null; current = current.Parent)
+            directories.Push(current);
+        var canonical = directories.Pop().FullName;
+        while (directories.TryPop(out var directory))
+        {
+            var next = new DirectoryInfo(Path.Combine(canonical, directory.Name));
+            canonical = (next.Attributes & FileAttributes.ReparsePoint) != 0
+                ? next.ResolveLinkTarget(returnFinalTarget: true)?.FullName ?? next.FullName
+                : next.FullName;
+        }
+        return Path.Combine(canonical, file.Name);
     }
 
     private static string? ReadVdfField(string file, string key)
@@ -297,57 +314,68 @@ public sealed class LinuxProcessLocale : IProcessLocale
         return null;
     }
 
-    private static string? ResolveSteamRuntime(string proton)
+    private static string? ResolveSteamRuntime(string proton, IEnumerable<string> libraries, Func<string, bool> isExecutable)
     {
         var required = ReadVdfField(Path.Combine(Path.GetDirectoryName(proton)!, "toolmanifest.vdf"), "require_tool_appid");
         if (string.IsNullOrEmpty(required)) return null; // Older stand-alone Proton builds.
         if (required.All(char.IsAsciiDigit))
-            foreach (var library in SteamLibraries())
+            foreach (var library in libraries)
             {
                 var directory = ReadVdfField(Path.Combine(library, "steamapps", "appmanifest_" + required + ".acf"), "installdir");
                 if (string.IsNullOrWhiteSpace(directory)) continue;
                 var entry = Path.Combine(library, "steamapps", "common", directory, "_v2-entry-point");
-                if (File.Exists(entry)) return entry;
+                if (isExecutable(entry)) return entry;
             }
-        throw new InvalidOperationException("steam-runtime-missing");
+        throw new LaunchConfigurationException("launcher.steamRuntimeMissing");
     }
 
-    private static IEnumerable<string> ProtonCandidates()
+    private static IEnumerable<string> ProtonCandidates(IEnumerable<string> libraries, Func<string, bool> isExecutable)
     {
-        foreach (var root in SteamLibraries())
+        foreach (var root in libraries)
         {
-            var custom = Path.Combine(root, "compatibilitytools.d");
-            if (Directory.Exists(custom))
-                foreach (var dir in Directory.EnumerateDirectories(custom).OrderDescending())
-                    if (File.Exists(Path.Combine(dir, "proton"))) yield return Path.Combine(dir, "proton");
-            var common = Path.Combine(root, "steamapps", "common");
-            if (!Directory.Exists(common)) continue;
-            foreach (var dir in Directory.EnumerateDirectories(common, "Proton*").OrderDescending())
+            foreach (var dir in ReadDirectories(Path.Combine(root, "compatibilitytools.d"), "*")
+                .Concat(ReadDirectories(Path.Combine(root, "steamapps", "common"), "Proton*")))
             {
                 var proton = Path.Combine(dir, "proton");
-                if (File.Exists(proton)) yield return proton;
+                if (isExecutable(proton)) yield return proton;
             }
         }
     }
 
-    private static IEnumerable<string> SteamLibraries()
+    private static IEnumerable<string> ReadDirectories(string path, string pattern)
     {
-        var paths = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var root in SteamRoots().Where(Directory.Exists))
+        if (!Directory.Exists(path)) return [];
+        try { return Directory.GetDirectories(path, pattern).OrderDescending(); }
+        catch (IOException) { return []; }
+        catch (UnauthorizedAccessException) { return []; }
+    }
+
+    private static IReadOnlyList<string> SteamLibraries(IEnumerable<string> roots)
+    {
+        var paths = new List<string>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        void Add(string path)
         {
-            paths.Add(root);
+            if (Directory.Exists(path) && seen.Add(Path.GetFullPath(path))) paths.Add(path);
+        }
+
+        foreach (var root in roots.Where(Directory.Exists))
+        {
+            Add(root);
             var vdf = Path.Combine(root, "steamapps", "libraryfolders.vdf");
             if (!File.Exists(vdf)) continue;
-            // Only read quoted path fields; no general VDF or command interpretation.
-            foreach (var line in File.ReadLines(vdf))
+            try
             {
-                var parts = line.Split('"');
-                if (parts.Length >= 4 && parts[1] == "path")
+                foreach (var line in File.ReadAllLines(vdf))
                 {
+                    var parts = line.Split('"');
+                    if (parts.Length < 4 || parts[1] != "path") continue;
                     var path = parts[3].Replace("\\\\", "\\");
-                    if (Path.IsPathRooted(path) && Directory.Exists(path)) paths.Add(path);
+                    if (Path.IsPathFullyQualified(path)) Add(path);
                 }
             }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
         }
         return paths;
     }
@@ -364,31 +392,33 @@ public sealed class LinuxProcessLocale : IProcessLocale
         }.Where(r => !string.IsNullOrWhiteSpace(r));
     }
 
-    private static string? FindOnPath(string name)
+    private static string HostPath() => Environment.GetEnvironmentVariable(
+        Environment.GetEnvironmentVariable("DLSITE_BUNDLED_RUNTIME") == "1" ? "DLSITE_HOST_PATH" : "PATH") ?? "";
+
+    [DllImport("libc", EntryPoint = "faccessat")]
+    private static extern int CheckAccess(int directory, [MarshalAs(UnmanagedType.LPUTF8Str)] string path, int mode, int flags);
+
+    private static bool IsExecutableFile(string path)
     {
-        var path = Environment.GetEnvironmentVariable(
-            Environment.GetEnvironmentVariable("DLSITE_BUNDLED_RUNTIME") == "1" ? "DLSITE_HOST_PATH" : "PATH") ?? "";
-        foreach (var dir in path.Split(':', StringSplitOptions.RemoveEmptyEntries))
-        {
-            var full = Path.Combine(dir, name);
-            if (File.Exists(full)) return full;
-        }
-        return null;
+        const int currentDirectory = -100; // AT_FDCWD
+        const int execute = 1; // X_OK
+        const int effectiveIds = 0x200; // AT_EACCESS
+        return OperatingSystem.IsLinux() && File.Exists(path)
+            && CheckAccess(currentDirectory, path, execute, effectiveIds) == 0;
     }
 
-    private static void ApplyLocale(ProcessStartInfo psi, string? localeName, bool useJapanLocale)
+    private static string? FindOnPath(string name, string path, Func<string, bool> isExecutable) =>
+        PathCandidates(name, path, isExecutable).FirstOrDefault();
+
+    private static IEnumerable<string> PathCandidates(string name, string path, Func<string, bool> isExecutable)
     {
-        if (useJapanLocale)
+        foreach (var dir in path.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
         {
-            psi.Environment["LANG"] = "ja_JP.UTF-8";
-            psi.Environment["LC_ALL"] = "ja_JP.UTF-8";
-            psi.Environment["LANGUAGE"] = "ja_JP:ja";
-        }
-        else if (!string.IsNullOrWhiteSpace(localeName))
-        {
-            psi.Environment["LANG"] = localeName;
+            var full = Path.Combine(dir, name);
+            if (isExecutable(full)) yield return Path.GetFullPath(full);
         }
     }
+
 }
 
 [SupportedOSPlatform("linux")]

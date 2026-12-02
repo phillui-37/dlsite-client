@@ -626,6 +626,29 @@ public sealed class LibraryService
     public void SetFavorite(string workno, bool v) { _db.SetFavorite(workno, v); Reload(); }
     public void SetHidden(string workno, bool v) { _db.SetHidden(workno, v); Reload(); }
 
+    public void SetProtonPath(string workno, string? value) =>
+        UpdateLaunchProfile(workno, () => _db.SetProtonPath(workno, value), work => work.ProtonPath = value);
+
+    public void SetLaunchArgs(string workno, string? value) =>
+        UpdateLaunchProfile(workno, () => _db.SetLaunchArgs(workno, value), work => work.LaunchArgs = value);
+
+    public void SetLaunchEnv(string workno, string? value) =>
+        UpdateLaunchProfile(workno, () => _db.SetLaunchEnv(workno, value), work => work.LaunchEnv = value);
+
+    public void SetUseLocaleEmulator(string workno, bool value) =>
+        UpdateLaunchProfile(workno, () => _db.SetUseLocaleEmulator(workno, value), work => work.UseLocaleEmulator = value);
+
+    private void UpdateLaunchProfile(string workno, Action persist, Action<WorkItem> update)
+    {
+        lock (_cacheGate)
+        {
+            persist();
+            var work = _cache.Find(w => w.Workno == workno);
+            if (work is not null) update(work);
+        }
+        Changed?.Invoke();
+    }
+
     public void SetJapanLocale(string workno, bool useJapanLocale)
     {
         var w = _db.GetWork(workno);

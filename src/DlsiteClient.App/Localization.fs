@@ -47,9 +47,16 @@ let workTypeLabel (apiName: string) (code: string) =
         let key = "workType." + code
         let loc = t key
         if loc = key then code else loc
-let errorText (ex: exn) =
-    match ex.Message with
-    | "secret-service-unavailable" -> t "auth.secretServiceUnavailable"
-    | "steam-runtime-missing" -> t "launcher.steamRuntimeMissing"
-    | message -> message
 let tf key ([<ParamArray>] args) = globalI18n.Tf(key, args)
+
+let launchErrorText key line = if line > 0 then tf key [| box line |] else t key
+
+let errorText (ex: exn) =
+    match ex with
+    | :? DlsiteClient.Platform.LaunchConfigurationException as config ->
+        launchErrorText config.ErrorKey config.Line
+    | _ ->
+        match ex.Message with
+        | "secret-service-unavailable" -> t "auth.secretServiceUnavailable"
+        | "steam-runtime-missing" -> t "launcher.steamRuntimeMissing"
+        | message -> message

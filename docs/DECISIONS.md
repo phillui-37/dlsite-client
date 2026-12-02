@@ -77,9 +77,11 @@
 
 ## ADR-015: Japan locale launch = soft env hint
 
+See ADR-029 for per-game compatibility profiles and the independent Locale Emulator toggle.
+
 - **Status:** Accepted (M4)
 - Per-work flag sets child `LANG` / `LC_ALL` to `ja_JP.UTF-8`.
-- Full Windows AppLocale / Locale Emulator is out of scope (OS-dependent, not FOSS-bundled).
+- This flag only sets environment hints. On Windows, the optional user-installed LEProc.exe integration has its own setting and per-work toggle (ADR-029).
 - Protocol `dlsite-client://play/{workno}`: launch immediately when exe is known; if multi-exe needs a pick, open the work detail picker instead of failing closed.
 
 ## ADR-016: UI never blocks on IO
@@ -169,3 +171,11 @@ Apply DoNotVerify to LocalApplicationData for LauncherService's shared lease pat
 - Library search uses the existing case-insensitive fuzzy matching across `WorkName`, `MakerName`, and `Workno` (supporting `RJ`/`BJ`/`VJ` work IDs and partial digits).
 - Title and maker sorting use a shared `LibraryService.JapaneseComparer` (`StringComparer.Create(CultureInfo.GetCultureInfo("ja-JP"), ignoreCase: true)`) regardless of UI locale, with deterministic secondary tie-breaking (`WorkName` / `Workno`); other sort columns keep their existing ordering.
 - Verified under Windows Native AOT (`PublishAot=true`, `TrimMode=partial`, `InvariantGlobalization=false`) so ICU kana collation works without falling back to ordinal ordering.
+
+## ADR-029: Per-game compatibility and launch profiles
+
+- **Status:** Accepted (R3)
+- Migrate launch-profile columns transactionally and update them individually. API upserts preserve local settings.
+- Use a shared parser for quoted argument tokens and line-based environment assignments. Pass tokens through ArgumentList and apply user environment overrides last.
+- On Linux, restore the AppImage host environment before applying runner settings. Preserve automatic runner priority and support explicit Proton and Wine paths.
+- On Windows, LEProc receives the absolute game executable and a Windows-quoted argument tail. Launch tracking and leases remain keyed to the game executable. See ADR-015 for the independent Japan locale hint.

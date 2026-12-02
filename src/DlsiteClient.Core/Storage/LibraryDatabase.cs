@@ -19,9 +19,25 @@ public sealed class LibraryDatabase : IDisposable
     public void Initialize()
     {
         Directory.CreateDirectory(Path.GetDirectoryName(_dbPath)!);
-        _conn = new SqliteConnection($"Data Source={_dbPath}");
-        _conn.Open();
-        using var cmd = _conn.CreateCommand();
+        var connection = new SqliteConnection($"Data Source={_dbPath}");
+        try
+        {
+            connection.Open();
+            InitializeSchema(connection);
+            _conn = connection;
+        }
+        catch
+        {
+            connection.Dispose();
+            throw;
+        }
+    }
+
+    private static void InitializeSchema(SqliteConnection connection)
+    {
+        using var transaction = connection.BeginTransaction();
+        using var cmd = connection.CreateCommand();
+        cmd.Transaction = transaction;
         cmd.CommandText =
             """
             CREATE TABLE IF NOT EXISTS works (
@@ -46,7 +62,11 @@ public sealed class LibraryDatabase : IDisposable
               use_japan_locale INTEGER NOT NULL DEFAULT 0,
               local_update_date TEXT,
               parent_workno TEXT,
-              is_dlc INTEGER NOT NULL DEFAULT 0
+              is_dlc INTEGER NOT NULL DEFAULT 0,
+              proton_path TEXT,
+              launch_args TEXT,
+              launch_env TEXT,
+              use_locale_emulator INTEGER NOT NULL DEFAULT 0 CHECK (use_locale_emulator IN (0, 1))
             );
             CREATE TABLE IF NOT EXISTS settings (
               key TEXT PRIMARY KEY,
@@ -68,6 +88,27 @@ public sealed class LibraryDatabase : IDisposable
             );
             """;
         cmd.ExecuteNonQuery();
+
+        var columns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        cmd.CommandText = "PRAGMA table_info(works)";
+        using (var reader = cmd.ExecuteReader())
+            while (reader.Read())
+                columns.Add(reader.GetString(1));
+
+        (string Column, string Sql)[] migrations =
+        [
+            ("proton_path", "ALTER TABLE works ADD COLUMN proton_path TEXT"),
+            ("launch_args", "ALTER TABLE works ADD COLUMN launch_args TEXT"),
+            ("launch_env", "ALTER TABLE works ADD COLUMN launch_env TEXT"),
+            ("use_locale_emulator", "ALTER TABLE works ADD COLUMN use_locale_emulator INTEGER NOT NULL DEFAULT 0 CHECK (use_locale_emulator IN (0, 1))")
+        ];
+        foreach (var (column, sql) in migrations)
+        {
+            if (columns.Contains(column)) continue;
+            cmd.CommandText = sql;
+            cmd.ExecuteNonQuery();
+        }
+        transaction.Commit();
     }
 
     private SqliteConnection Conn => _conn ?? throw new InvalidOperationException("DB not initialized");
@@ -139,6 +180,29 @@ public sealed class LibraryDatabase : IDisposable
     public void SetHidden(string workno, bool value) =>
         ExecFlag(workno, "is_hidden", value);
 
+    public void SetProtonPath(string workno, string? value) =>
+        UpdateLocalField(workno, "UPDATE works SET proton_path=$v WHERE workno=$w", value);
+
+    public void SetLaunchArgs(string workno, string? value) =>
+        UpdateLocalField(workno, "UPDATE works SET launch_args=$v WHERE workno=$w", value);
+
+    public void SetLaunchEnv(string workno, string? value) =>
+        UpdateLocalField(workno, "UPDATE works SET launch_env=$v WHERE workno=$w", value);
+
+    public void SetUseLocaleEmulator(string workno, bool value) =>
+        UpdateLocalField(workno, "UPDATE works SET use_locale_emulator=$v WHERE workno=$w", value ? 1 : 0);
+
+    private void UpdateLocalField(string workno, string sql, object? value)
+    {
+        using var connection = new SqliteConnection($"Data Source={_dbPath}");
+        connection.Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = sql;
+        command.Parameters.AddWithValue("$w", workno);
+        command.Parameters.AddWithValue("$v", value ?? DBNull.Value);
+        command.ExecuteNonQuery();
+    }
+
     public void SetTags(string workno, string tagsJson)
     {
         // Metadata fetches run in the background. Do not share the UI connection
@@ -188,12 +252,23 @@ public sealed class LibraryDatabase : IDisposable
 
     public void SetSetting(string key, string value)
     {
-        using var cmd = Conn.CreateCommand();
-        cmd.CommandText =
-            "INSERT INTO settings(key,value) VALUES($k,$v) ON CONFLICT(key) DO UPDATE SET value=excluded.value";
-        cmd.Parameters.AddWithValue("$k", key);
-        cmd.Parameters.AddWithValue("$v", value);
-        cmd.ExecuteNonQuery();
+        // Settings writes run on a background worker while the main connection remains in use.
+        try
+        {
+            using var connection = new SqliteConnection($"Data Source={_dbPath}");
+            connection.Open();
+            using var cmd = connection.CreateCommand();
+            cmd.CommandText =
+                "INSERT INTO settings(key,value) VALUES($k,$v) ON CONFLICT(key) DO UPDATE SET value=excluded.value";
+            cmd.Parameters.AddWithValue("$k", key);
+            cmd.Parameters.AddWithValue("$v", value);
+            cmd.ExecuteNonQuery();
+        }
+        catch (SqliteException ex)
+        {
+            _logger.LogError(ex, "Could not persist setting {Key}", key);
+            throw;
+        }
     }
 
     public string? GetSetting(string key)
@@ -324,8 +399,18 @@ public sealed class LibraryDatabase : IDisposable
         UseJapanLocale = r.GetInt32(18) == 1,
         LocalUpdateDate = r.IsDBNull(19) ? null : r.GetString(19),
         ParentWorkno = r.IsDBNull(20) ? null : r.GetString(20),
-        IsDlc = r.GetInt32(21) == 1
+        IsDlc = r.GetInt32(21) == 1,
+        ProtonPath = ReadOptionalText(r, "proton_path"),
+        LaunchArgs = ReadOptionalText(r, "launch_args"),
+        LaunchEnv = ReadOptionalText(r, "launch_env"),
+        UseLocaleEmulator = r.GetInt32(r.GetOrdinal("use_locale_emulator")) == 1
     };
+
+    private static string? ReadOptionalText(SqliteDataReader reader, string column)
+    {
+        var ordinal = reader.GetOrdinal(column);
+        return reader.IsDBNull(ordinal) ? null : reader.GetString(ordinal);
+    }
 
     public void Dispose() => _conn?.Dispose();
 }

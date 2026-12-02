@@ -10,7 +10,9 @@ public sealed class SettingsService
 {
     private readonly LibraryDatabase _db;
     private readonly IPathConfig _paths;
-    private AppSettings _current;
+    private readonly object _stateGate = new();
+    private readonly AppSettings _current;
+    private Task _pendingWrite = Task.CompletedTask;
 
     public SettingsService(LibraryDatabase db, IPathConfig paths)
     {
@@ -22,11 +24,33 @@ public sealed class SettingsService
     public AppSettings Current => _current;
     public event Action? Changed;
 
-    public void Update(Action<AppSettings> mutate)
+    /// <summary>Applies a change and waits for it to reach SQLite.</summary>
+    public void Update(Action<AppSettings> mutate) =>
+        QueueUpdate(mutate).GetAwaiter().GetResult();
+
+    /// <summary>Applies a change immediately and returns its pending SQLite write.</summary>
+    public Task QueueUpdate(Action<AppSettings> mutate)
     {
-        mutate(_current);
-        Save();
+        Task write;
+        lock (_stateGate)
+        {
+            mutate(_current);
+            var json = JsonSerializer.Serialize(_current, AppJsonContext.Default.AppSettings);
+            // Append under the same lock that orders snapshots. Always attempt the next
+            // full snapshot, even if its predecessor failed.
+            write = _pendingWrite = _pendingWrite.ContinueWith(
+                _ => _db.SetSetting("app", json),
+                CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
+        }
         Changed?.Invoke();
+        return write;
+    }
+
+    /// <summary>Waits for the latest snapshot queued at the time of this call.</summary>
+    public Task FlushAsync()
+    {
+        lock (_stateGate)
+            return _pendingWrite;
     }
 
     private AppSettings Load()
@@ -51,10 +75,5 @@ public sealed class SettingsService
         Directory.CreateDirectory(s.CacheDirectory);
         Directory.CreateDirectory(s.LogDirectory);
         return s;
-    }
-
-    private void Save()
-    {
-        _db.SetSetting("app", JsonSerializer.Serialize(_current, AppJsonContext.Default.AppSettings));
     }
 }

@@ -207,3 +207,10 @@ MSI tests must not upgrade or remove an installed copy on this PC. Check all rel
   - Rate limit (MB/s): finite number `>= 0`.
   - Custom proxy URL: valid `http`, `https`, `socks4`, `socks4a`, or `socks5` absolute URI with host when proxy mode is `custom`.
 - Retain invalid user input in the field so the user can edit it; persist only valid values.
+
+### R3: Per-game compatibility and launch profiles
+
+- Store each work's runner override, argument text, environment text, and Windows Locale Emulator toggle locally. Library refreshes preserve these settings.
+- On Linux, native targets run directly. Windows games use the per-work runner, global runner, or automatic selection in that order. The runner picker includes Steam, GE-Proton, Wine, and a custom path. Automatic selection skips non-executable runners, and a non-executable explicit override produces a localized error.
+- On Windows, configure the user-installed LEProc.exe in Settings. The per-game Locale Emulator toggle and Japan locale hint are independent. Leaving Settings saves the latest valid LEProc path even if validation is still pending. A reopened Settings page reflects an accepted picker result unless the user has started a newer draft.
+- Validate argument and environment drafts before launch and save valid pending edits before Play, EXE confirmation, or navigation via Back or the sidebar. Show invalid drafts and launch configuration failures in the active UI language. Protocol launches also show the localized reason a launch could not be prepared.
