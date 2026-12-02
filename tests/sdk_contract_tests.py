@@ -63,7 +63,7 @@ class SdkContracts(unittest.TestCase):
         empty_export_re = re.compile(r"(?i)MSBuildSDKsPath\s*=(?:['\"]|\s|$)")
         any_write_re = re.compile(
             r"(?i)(?:\$\{?env:MSBuildSDKsPath\}?\s*=|"
-            r"\bMSBuildSDKsPath\s*(?:=|<<)[^\r\n]*GITHUB_ENV|"
+            r"\bMSBuildSDKsPath\s*(?:=|<<)[^\r\n]*(?:>>?|\b(?:Add-Content|Set-Content|Out-File)\b)[^\r\n]*GITHUB_ENV|"
             r"(?:^|[\s,{])(['\"]?)MSBuildSDKsPath\1\s*:|"
             r"\b(?:Remove-Item|Set-Item|Clear-Item|ri|si|rm|del)\s+(?:-(?:LiteralPath|Path)\s+)?['\"]?Env:\\?MSBuildSDKsPath['\"]?(?=\s|$)|"
             r"SetEnvironmentVariable\s*\(\s*['\"]MSBuildSDKsPath['\"])"
@@ -83,6 +83,7 @@ class SdkContracts(unittest.TestCase):
         for allowed in (
             'Write-Host "MSBuildSDKsPath=$env:MSBuildSDKsPath"',
             'Set-Item Env:SDK_PATH_FOR_DIAGNOSTICS $env:MSBuildSDKsPath',
+            "Select-String -Pattern '^MSBuildSDKsPath=' -Path $env:GITHUB_ENV",
         ):
             self.assertIsNone(any_write_re.search(allowed), f"Pattern must allow read-only {allowed}")
         for line in other_windows_lines:
