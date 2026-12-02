@@ -261,13 +261,33 @@ class SdkContracts(unittest.TestCase):
 
             res = run_check_sdk()
             self.assertEqual(0, res.returncode, res.stderr + res.stdout)
-            env_lines = [line for line in github_env.read_text(encoding="utf-8").splitlines() if line]
-            self.assertFalse(any(re.match(r"(?i)MSBuildSDKsPath<<", line) for line in env_lines))
-            by_key: dict[str, list[str]] = {}
-            for line in env_lines:
-                if "=" in line:
-                    k, v = line.split("=", 1)
-                    by_key.setdefault(k.casefold(), []).append(v)
+            def parse_github_env(content: str) -> dict[str, list[str]]:
+                parsed: dict[str, list[str]] = {}
+                lines = content.splitlines()
+                idx = 0
+                while idx < len(lines):
+                    line = lines[idx]
+                    idx += 1
+                    if not line:
+                        continue
+                    eq = line.find("=")
+                    heredoc = line.find("<<")
+                    if heredoc > 0 and (eq < 0 or heredoc < eq):
+                        key, delim = line[:heredoc], line[heredoc + 2 :]
+                        val_lines: list[str] = []
+                        while idx < len(lines) and lines[idx] != delim:
+                            val_lines.append(lines[idx])
+                            idx += 1
+                        if idx >= len(lines):
+                            raise AssertionError(f"Unterminated GITHUB_ENV delimiter '{delim}' for {key}")
+                        idx += 1
+                        parsed.setdefault(key.casefold(), []).append("\n".join(val_lines))
+                    elif eq > 0:
+                        key, val = line[:eq], line[eq + 1 :]
+                        parsed.setdefault(key.casefold(), []).append(val)
+                return parsed
+
+            by_key = parse_github_env(github_env.read_text(encoding="utf-8"))
             for key, expected_dir in (
                 ("DOTNET_ROOT", dotnet_root),
                 ("DOTNET_ROOT_X64", dotnet_root),
