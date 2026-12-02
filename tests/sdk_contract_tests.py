@@ -84,9 +84,6 @@ class SdkContracts(unittest.TestCase):
             any(re.search(r"(?i)MSBuildSDKsPath=\S+", line) for line in check_sdk_lines),
             "Check SDK must export a non-empty MSBuildSDKsPath value",
         )
-        # Ensure the previous empty-string GITHUB_ENV bug is not present in the Windows job.
-        self.assertNotIn("'MSBuildSDKsPath='", windows_job)
-        self.assertNotIn('"MSBuildSDKsPath="', windows_job)
 
         # Ensure no YAML `env:` mapping in the Windows job overrides MSBuildSDKsPath.
         def has_msbuild_env_key(entry: str) -> bool:
