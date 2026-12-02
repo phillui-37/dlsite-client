@@ -181,13 +181,14 @@ class SdkContracts(unittest.TestCase):
             # Point DOTNET_ROOT to a decoy dir to prove paths derive from the resolved dotnet.exe binary.
             decoy_root = tmp_path / "decoy-dotnet"
             (decoy_root / "sdk" / rolled_version / "Sdks").mkdir(parents=True)
-            env = os.environ.copy()
+            override_keys = {"dotnet_root", "dotnet_root_x64", "msbuildsdkspath", "github_env", "path"}
+            env = {k: v for k, v in os.environ.items() if k.casefold() not in override_keys}
             env["DOTNET_ROOT"] = str(decoy_root)
             env["GITHUB_ENV"] = str(github_env)
-            env["MSBuildSDKsPath"] = str(tmp_path / "stale-10-sdks")
+            env["MSBUILDSDKSPATH"] = str(tmp_path / "stale-10-sdks")
             env["STUB_SDK_VERSION"] = rolled_version
             env["STUB_EXIT_CODE"] = "0"
-            env["PATH"] = f"{dotnet_root};{env.get('PATH', '')}"
+            env["PATH"] = f"{dotnet_root};{os.environ.get('PATH', '')}"
 
             res = subprocess.run(
                 [pwsh, "-NoLogo", "-NoProfile", "-File", str(script_file)],
