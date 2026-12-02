@@ -16,9 +16,14 @@ public sealed class LauncherService
     private readonly IGameProcesses _games;
     private readonly SettingsService? _settings;
     private readonly object _launchGate = new();
+    private readonly HashSet<Task> _ownedObservers = [];
     private readonly ConcurrentDictionary<string, GameLaunchState> _states = new();
     private readonly ConcurrentDictionary<string, LaunchProfileError> _errors = new();
+    private readonly TimeProvider _timeProvider;
+    private readonly ConcurrentDictionary<string, string> _trackingErrors = new();
     public event Action? Changed;
+    public event Action? PlaytimeUpdated;
+    public string? GetTrackingError(string workno) => _trackingErrors.GetValueOrDefault(workno);
     public TimeSpan StartTimeout { get; init; } = TimeSpan.FromMinutes(3);
     public TimeSpan PollInterval { get; init; } = TimeSpan.FromMilliseconds(500);
     public string LaunchLockDirectory { get; init; } = Path.Combine(
@@ -44,6 +49,12 @@ public sealed class LauncherService
         {
             Changed -= OnChanged;
         }
+    }
+
+    public Task WaitForActiveOwnedSessionsAsync(CancellationToken ct = default)
+    {
+        lock (_launchGate)
+            return Task.WhenAll(_ownedObservers).WaitAsync(ct);
     }
 
     public string GetLaunchError(string workno) => _errors.GetValueOrDefault(workno).Key ?? "launcher.startFailed";
@@ -74,13 +85,14 @@ public sealed class LauncherService
         "crashpad_handler.exe", "uninstall.exe", "unins000.exe"
     };
 
-    public LauncherService(LibraryDatabase db, IProcessLocale process, ILogger<LauncherService> logger, IGameProcesses? games = null, SettingsService? settings = null)
+    public LauncherService(LibraryDatabase db, IProcessLocale process, ILogger<LauncherService> logger, IGameProcesses? games = null, SettingsService? settings = null, TimeProvider? timeProvider = null)
     {
         _db = db;
         _process = process;
         _logger = logger;
         _games = games ?? new GameProcesses();
         _settings = settings;
+        _timeProvider = timeProvider ?? TimeProvider.System;
     }
 
     public IReadOnlyList<string> FindExecutables(string installPath)
@@ -167,6 +179,7 @@ public sealed class LauncherService
                 catch (IOException) { anotherLaunch = true; }
             }
             _errors.TryRemove(workno, out _);
+            _trackingErrors.TryRemove(workno, out _);
             _states[workno] = alreadyRunning ? GameLaunchState.Running : GameLaunchState.Starting;
             Process? nativeChild = null;
             try
@@ -174,7 +187,20 @@ public sealed class LauncherService
                 Changed?.Invoke();
                 if (!alreadyRunning && !anotherLaunch)
                     nativeChild = StartGame(workno, exePath, always, useJapanLocale);
-                _ = Task.Run(() => ObserveLaunchAsync(workno, exePath, lease, nativeChild));
+                var startupStamp = _timeProvider.GetTimestamp();
+                DateTimeOffset? nativeStartedUtc = nativeChild is null ? null : _timeProvider.GetUtcNow();
+                var nativeAlreadyExited = nativeChild is not null && nativeChild.HasExited;
+                var observer = Task.Run(() => ObserveLaunchAsync(
+                    workno, exePath, lease, nativeChild, startupStamp, nativeStartedUtc, nativeAlreadyExited));
+                if (lease is not null)
+                {
+                    _ownedObservers.Add(observer);
+                    _ = observer.ContinueWith(completed =>
+                    {
+                        lock (_launchGate)
+                            _ownedObservers.Remove(completed);
+                    }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                }
             }
             catch
             {
@@ -209,8 +235,9 @@ public sealed class LauncherService
         _logger.LogInformation("Launching {Exe} for {Workno}", exePath, workno);
         if (always)
             _db.SetSelectedExe(workno, exePath, useJapanLocale);
-        var wrapped = (OperatingSystem.IsWindows() && options.UseLocaleEmulator) ||
-            exePath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ||
+        var wrapped = (OperatingSystem.IsWindows()
+                ? options.UseLocaleEmulator
+                : exePath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) ||
             exePath.EndsWith(".bat", StringComparison.OrdinalIgnoreCase) ||
             exePath.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase);
         var process = _process.StartWithLocale(exePath, wd, options);
@@ -219,43 +246,71 @@ public sealed class LauncherService
         return null;
     }
 
-    private async Task ObserveLaunchAsync(string workno, string exePath, FileStream? lease, Process? nativeChild)
+    private async Task ObserveLaunchAsync(string workno, string exePath, FileStream? lease,
+        Process? nativeChild, long startupStamp, DateTimeOffset? nativeStartedUtc, bool nativeAlreadyExited)
     {
+        var ownsAccounting = lease is not null;
         bool IsRunning() => _games.IsRunning(exePath) || (nativeChild is not null && !nativeChild.HasExited);
-
+        var finalState = GameLaunchState.Failed;
         try
         {
-            var timer = Stopwatch.StartNew();
-            // A returned native child confirms startup even if it has already exited.
             while (nativeChild is null && !IsRunning())
             {
-                if (timer.Elapsed >= StartTimeout)
+                if (_timeProvider.GetElapsedTime(startupStamp) >= StartTimeout)
                 {
-                    lease?.Dispose();
                     _errors[workno] = new("launcher.startTimeout");
-                    _states[workno] = GameLaunchState.Failed;
                     return;
                 }
-                await Task.Delay(PollInterval).ConfigureAwait(false);
+                await Task.Delay(PollInterval, _timeProvider).ConfigureAwait(false);
             }
+
+            var startStamp = nativeStartedUtc.HasValue ? startupStamp : _timeProvider.GetTimestamp();
+            var startedUtc = nativeStartedUtc ?? _timeProvider.GetUtcNow();
+            // Persistence can wait on SQLite while the game is already running.
+            var startWrite = ownsAccounting
+                ? Task.Run(() => PersistPlaytime(workno, () => _db.RecordPlayStart(workno, startedUtc)))
+                : Task.CompletedTask;
             _states[workno] = GameLaunchState.Running;
             Changed?.Invoke();
-            while (IsRunning()) await Task.Delay(PollInterval).ConfigureAwait(false);
-            lease?.Dispose();
-            _states[workno] = GameLaunchState.Idle;
+
+            if (!nativeAlreadyExited)
+                while (IsRunning()) await Task.Delay(PollInterval, _timeProvider).ConfigureAwait(false);
+
+            if (ownsAccounting)
+            {
+                var endStamp = _timeProvider.GetTimestamp();
+                var delta = nativeAlreadyExited ? 0L :
+                    Math.Max(0L, (long)_timeProvider.GetElapsedTime(startStamp, endStamp).TotalSeconds);
+                await startWrite.ConfigureAwait(false);
+                PersistPlaytime(workno, () => _db.AddPlayDuration(workno, delta));
+            }
+            finalState = GameLaunchState.Idle;
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Launch monitor failed for {Workno}", workno);
-            lease?.Dispose();
             _errors[workno] = new("launcher.startFailed");
-            _states[workno] = GameLaunchState.Failed;
         }
         finally
         {
             nativeChild?.Dispose();
             lease?.Dispose();
+            _states[workno] = finalState;
             Changed?.Invoke();
+        }
+    }
+
+    private void PersistPlaytime(string workno, Action write)
+    {
+        try
+        {
+            write();
+            PlaytimeUpdated?.Invoke();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Could not update playtime for {Workno}", workno);
+            _trackingErrors[workno] = "launcher.trackingFailed";
         }
     }
 

@@ -16,7 +16,9 @@ public sealed class LibraryService
     private readonly AuthSession _auth;
     private readonly SettingsService _settings;
     private readonly ILogger<LibraryService> _logger;
-    private List<WorkItem> _cache = [];
+    private sealed record Snapshot(List<WorkItem> Works, IReadOnlyList<CollectionItem> Collections);
+    private volatile Snapshot _snapshot = new([], []);
+    private List<WorkItem> _cache => _snapshot.Works;
     private readonly Dictionary<string, string> _workTypeNames = new(StringComparer.OrdinalIgnoreCase);
     private bool _dlcFeatureEnabled;
     private bool _tagsFromProductJson;
@@ -41,6 +43,8 @@ public sealed class LibraryService
     }
 
     public IReadOnlyList<WorkItem> Works => _cache;
+    public IReadOnlyList<CollectionItem> Collections => _snapshot.Collections;
+    public WorkItem? GetWork(string workno) => _cache.Find(w => w.Workno == workno);
     public bool DlcFeatureEnabled => _dlcFeatureEnabled;
     public event Action? Changed;
 
@@ -48,7 +52,8 @@ public sealed class LibraryService
     {
         lock (_cacheGate)
         {
-            _cache = _db.GetAllWorks().ToList();
+            var (works, collections) = _db.ReadLibrarySnapshot();
+            _snapshot = new(works, collections);
             _parsedTags.Clear();
         }
         Changed?.Invoke();
@@ -551,12 +556,16 @@ public sealed class LibraryService
         IReadOnlyCollection<string>? workTypeFilter = null,
         bool updatesOnly = false,
         IReadOnlyCollection<string>? tagFilters = null,
-        bool matchAllTags = true)
+        bool matchAllTags = true,
+        PlayStatus? playStatus = null,
+        long? collectionId = null)
     {
         IEnumerable<WorkItem> q = _cache;
         if (!showHidden) q = q.Where(w => !w.IsHidden);
         if (favoritesOnly) q = q.Where(w => w.IsFavorite);
         if (downloadedOnly) q = q.Where(w => w.IsDownloaded);
+        if (playStatus is { } status) q = q.Where(w => w.PlayStatus == status);
+        if (collectionId is { } shelf) q = q.Where(w => w.CollectionIds.Contains(shelf));
         if (updatesOnly) q = q.Where(w => w.HasUpdate);
         q = q.Where(w => MatchMedia(w.WorkType, media));
         if (workTypeFilter is { Count: > 0 })
@@ -625,6 +634,32 @@ public sealed class LibraryService
 
     public void SetFavorite(string workno, bool v) { _db.SetFavorite(workno, v); Reload(); }
     public void SetHidden(string workno, bool v) { _db.SetHidden(workno, v); Reload(); }
+
+    public void SetPlayStatus(string workno, PlayStatus status) { _db.SetPlayStatus(workno, status); Reload(); }
+    public void SetNotes(string workno, string? notes) { _db.SetNotes(workno, notes); Reload(); }
+    public long CreateCollection(string name)
+    {
+        var id = _db.CreateCollection(name);
+        Reload();
+        return id;
+    }
+
+    public long CreateCollectionAndAssign(string name, string workno)
+    {
+        var id = _db.CreateCollectionAndAssign(name, workno);
+        Reload();
+        return id;
+    }
+
+    public void RenameCollection(long id, string newName) { _db.RenameCollection(id, newName); Reload(); }
+    public void DeleteCollection(long id) { _db.DeleteCollection(id); Reload(); }
+    public void SetWorkCollection(string workno, long collectionId, bool assigned)
+    {
+        _db.SetWorkCollection(workno, collectionId, assigned);
+        Reload();
+    }
+
+    public void RefreshPlaytimeSnapshot() => Reload();
 
     public void SetProtonPath(string workno, string? value) =>
         UpdateLaunchProfile(workno, () => _db.SetProtonPath(workno, value), work => work.ProtonPath = value);

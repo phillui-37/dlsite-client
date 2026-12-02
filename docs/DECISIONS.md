@@ -205,3 +205,15 @@ Implement and verify in order: codec and fixture round-trip, isolated service
 transactions, then Detail rendering and asynchronous actions under both locales.
 Tests override Steam discovery with isolated userdata roots, including an empty
 override for the no-account case.
+
+## ADR-031: Durable per-work play history and personal metadata
+
+R5 adds independently migrated work columns and normalized shelf membership in one SQLite schema transaction. Every connection enables foreign keys. Dedicated parameterized writes own personal metadata, while the library publishes works and shelves from one read transaction. Deleting a shelf cascades through membership rows.
+
+The executable lease owner queues the confirmed start UTC for persistence while monitoring for exit. Start writes only advance `last_played_at`. At exit, the monitor captures whole monotonic seconds before waiting for the start write, then increments duration and releases the lease. A returned direct child confirms startup immediately, even if it has already exited. Wrapped launches confirm when the target executable appears. The launch monitor reports persistence failures without retrying an ambiguous increment.
+
+After the main window closes and settings flush, the desktop process keeps lease-owning monitors alive until they finish and commit duration. Other instances respect the same lease. A forceful process kill preserves a confirmed start already committed to SQLite.
+
+Window close uses the same pending-write flush as navigation from Detail or Library. It waits for submitted shelf mutations, including Detail's atomic create-and-assign. A failed write leaves the originating view open with the draft and localized error visible for retry. An assignment to a concurrently deleted shelf is discarded and the shelf snapshot is refreshed before navigation continues.
+
+Round 1 Windows verification passed 12/12 lint and SDK contracts, 257/257 regression checks (49 R5), and 306/306 headless UI checks (52 R5). Both managed Release app targets, `net11.0-windows` and `net11.0`, built with zero errors using `PublishAot=false`. See [R5 milestones](MILESTONES.md#r5-playtime-tracking-last-played-status--personal-notes) for the build environment.

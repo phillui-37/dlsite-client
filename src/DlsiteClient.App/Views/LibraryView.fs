@@ -1,6 +1,7 @@
 module DlsiteClient.App.Views.LibraryView
 
 open System
+open System.Threading.Tasks
 open Avalonia
 open Avalonia.Automation
 open Avalonia.Controls
@@ -62,6 +63,13 @@ type SortCol =
     | Downloaded
     | Size
     | Update
+    | LastPlayed
+    | Playtime
+
+type private FilterChoice<'Value> =
+    { Value: 'Value option
+      Label: string }
+    override this.ToString() = this.Label
 
 type LibraryViewState() =
     member val Search = "" with get, set
@@ -70,6 +78,8 @@ type LibraryViewState() =
     member val Hidden = false with get, set
     member val Downloaded = false with get, set
     member val Updates = false with get, set
+    member val PlayStatusFilter: PlayStatus option = None with get, set
+    member val CollectionIdFilter: int64 option = None with get, set
     member val TagFilter = Set.empty<string> with get, set
     member val TagSearch = "" with get, set
     member val TagLimit = 60 with get, set
@@ -109,6 +119,8 @@ let private sortKey (c: SortCol) (w: WorkItem) : IComparable =
     | Downloaded -> w.IsDownloaded :> IComparable
     | Size -> w.ContentsFileSize :> IComparable
     | Update -> w.HasUpdate :> IComparable
+    | LastPlayed -> w.LastPlayedAt.GetValueOrDefault() :> IComparable
+    | Playtime -> w.PlaySeconds :> IComparable
 
 let private thumbUrl (w: WorkItem) =
     if String.IsNullOrWhiteSpace w.ThumbUrl then "" else w.ThumbUrl
@@ -226,7 +238,7 @@ let private skeletonRow () : IView =
     ]
     :> IView
 
-let private viewCore (sharedState: LibraryViewState option) (onOpenDetail: string -> unit) (onGoDownloads: unit -> unit) =
+let private viewCore (sharedState: LibraryViewState option) (navigationFlush: NavigationFlush ref) (onOpenDetail: string -> unit) (onGoDownloads: unit -> unit) =
     Component(fun ctx ->
         let ownedState = ctx.useState (createState ())
         let state = defaultArg sharedState ownedState.Current
@@ -237,9 +249,15 @@ let private viewCore (sharedState: LibraryViewState option) (onOpenDetail: strin
         let status = ctx.useState ""
         let statusDetail = ctx.useState ""
         let syncing = ctx.useState false
+        let shelfName = ctx.useState ""
+        let shelfError = ctx.useState ""
+        let shelfBusy = ctx.useState false
+        let shelfWrite = (ctx.useState (ref (Task.FromResult true))).Current
 
         ctx.useEffect (
             (fun () ->
+                let flushNavigation: NavigationFlush = fun _ next blocked -> waitForWrite shelfWrite.Value next blocked
+                navigationFlush.Value <- flushNavigation
                 let mutable pendingRefresh = 0
                 let refreshTimer = DispatcherTimer()
                 refreshTimer.Interval <- TimeSpan.FromMilliseconds 100.0
@@ -267,6 +285,8 @@ let private viewCore (sharedState: LibraryViewState option) (onOpenDetail: strin
                         bumpUi ())
                 { new IDisposable with
                     member _.Dispose() =
+                        if obj.ReferenceEquals(navigationFlush.Value, flushNavigation) then
+                            navigationFlush.Value <- emptyNavigationFlush
                         svc.Library.remove_Changed libHandler
                         svc.Launcher.remove_Changed libHandler
                         thumbSub.Dispose()
@@ -283,18 +303,36 @@ let private viewCore (sharedState: LibraryViewState option) (onOpenDetail: strin
         let vis = parseVisible svc.Settings.Current.VisibleColumns
         let size = clampPageSize svc.Settings.Current.LibraryPageSize
 
+        let collections = svc.Library.Collections |> Seq.toList
+        if state.CollectionIdFilter |> Option.exists (fun id -> collections |> List.exists (fun shelf -> shelf.Id = id) |> not) then
+            state.CollectionIdFilter <- None
+            state.Page <- 0
+
         let queryWorks () =
             let wt = ResizeArray(state.WorkTypes) :> System.Collections.Generic.IReadOnlyCollection<string>
             let tags = ResizeArray(state.TagFilter) :> System.Collections.Generic.IReadOnlyCollection<string>
             svc.Library.Query(
                 state.Media, state.Search, state.Favorites, state.Hidden, state.Downloaded,
-                null, wt, state.Updates, tags, state.MatchAllTags)
+                null, wt, state.Updates, tags, state.MatchAllTags,
+                Option.toNullable state.PlayStatusFilter, Option.toNullable state.CollectionIdFilter)
             |> Seq.toList
 
         let worksRaw = queryWorks ()
 
         let works =
             match state.SortCol with
+            | LastPlayed | Playtime ->
+                let comparePlayed (a: WorkItem) (b: WorkItem) =
+                    if state.SortCol = LastPlayed then compare a.LastPlayedAt.Value b.LastPlayedAt.Value
+                    else compare a.PlaySeconds b.PlaySeconds
+                worksRaw |> List.sortWith (fun a b ->
+                    let rank = compare b.LastPlayedAt.HasValue a.LastPlayedAt.HasValue
+                    let value =
+                        if rank <> 0 || not a.LastPlayedAt.HasValue then rank
+                        elif state.SortAsc then comparePlayed a b
+                        else comparePlayed b a
+                    if value <> 0 then value
+                    else StringComparer.Ordinal.Compare(a.Workno, b.Workno))
             | Title | Maker ->
                 let comparer = LibraryService.JapaneseComparer
                 let primary (w: WorkItem) = if state.SortCol = Title then w.WorkName else w.MakerName
@@ -797,6 +835,8 @@ let private viewCore (sharedState: LibraryViewState option) (onOpenDetail: strin
                 let filtered =
                     not (String.IsNullOrWhiteSpace state.Search)
                     || not state.TagFilter.IsEmpty
+                    || state.PlayStatusFilter.IsSome
+                    || state.CollectionIdFilter.IsSome
                     || not state.WorkTypes.IsEmpty
                     || state.Favorites
                     || state.Hidden
@@ -807,6 +847,8 @@ let private viewCore (sharedState: LibraryViewState option) (onOpenDetail: strin
                     updateState (fun s ->
                         s.Search <- ""
                         s.TagFilter <- Set.empty
+                        s.PlayStatusFilter <- None
+                        s.CollectionIdFilter <- None
                         s.WorkTypes <- Set.empty
                         s.Favorites <- false
                         s.Hidden <- false
@@ -952,7 +994,9 @@ let private viewCore (sharedState: LibraryViewState option) (onOpenDetail: strin
               state.Favorites
               state.Hidden
               state.Downloaded
-              state.Updates ]
+              state.Updates
+              state.PlayStatusFilter.IsSome
+              state.CollectionIdFilter.IsSome ]
             |> List.sumBy (fun active -> if active then 1 else 0)
             |> fun count -> count + state.WorkTypes.Count + state.TagFilter.Count
 
@@ -965,6 +1009,8 @@ let private viewCore (sharedState: LibraryViewState option) (onOpenDetail: strin
                 s.Updates <- false
                 s.WorkTypes <- Set.empty
                 s.TagFilter <- Set.empty
+                s.PlayStatusFilter <- None
+                s.CollectionIdFilter <- None
                 s.Page <- 0)
 
         let modePanel : IView =
@@ -1051,7 +1097,9 @@ let private viewCore (sharedState: LibraryViewState option) (onOpenDetail: strin
                     SortCol.Sales, "library.col.salesDate"
                     SortCol.Downloaded, "library.col.downloaded"
                     SortCol.Size, "library.col.extractSize"
-                    SortCol.Update, "library.col.update" ]
+                    SortCol.Update, "library.col.update"
+                    SortCol.LastPlayed, "library.col.lastPlayed"
+                    SortCol.Playtime, "library.col.playtime" ]
               WrapPanel.create [
                   WrapPanel.margin (0.0, 4.0, 0.0, 0.0)
                   WrapPanel.children [
@@ -1116,8 +1164,111 @@ let private viewCore (sharedState: LibraryViewState option) (onOpenDetail: strin
               ]
               :> IView ]
 
+        let metadataFilters : IView =
+            let statuses = (None, t "library.filter.all") :: (playStatuses |> List.map (fun (value, key) -> Some value, t key))
+            let shelves = (None, t "library.filter.all") :: (collections |> List.map (fun shelf -> Some shelf.Id, shelf.Name))
+            let selector name label (items: ('Value option * string) list) selected change =
+                let choices = items |> List.map (fun (value, title) -> { Value = value; Label = title })
+                StackPanel.create [
+                    StackPanel.margin (0.0, 0.0, 12.0, 4.0)
+                    StackPanel.spacing 4.0
+                    StackPanel.children [
+                        TextBlock.create [ TextBlock.text (t label) ]
+                        ComboBox.create [
+                            ComboBox.name name
+                            ComboBox.width 180.0
+                            ComboBox.dataItems choices
+                            ComboBox.selectedItem (choices |> List.find (fun choice -> choice.Value = selected))
+                            ComboBox.onSelectedItemChanged (fun item ->
+                                match item with
+                                | :? FilterChoice<'Value> as choice when choice.Value <> selected -> change choice.Value
+                                | _ -> ())
+                        ]
+                    ]
+                ] :> IView
+
+            let saveShelf write =
+                if not shelfBusy.Current then
+                    let name = shelfName.Current
+                    shelfBusy.Set true
+                    shelfError.Set ""
+                    shelfWrite.Value <-
+                        runTrackedWrite write
+                            (fun () ->
+                                shelfBusy.Set false
+                                if shelfName.Current = name then shelfName.Set ""
+                                bump ())
+                            (fun ex ->
+                                shelfBusy.Set false
+                                shelfError.Set (metadataError "collections.saveFailed" ex)
+                                updateState (fun s -> s.ExpandAdvanced <- true))
+
+            StackPanel.create [
+                StackPanel.spacing 4.0
+                StackPanel.children [
+                    WrapPanel.create [
+                        WrapPanel.children [
+                            selector "library-play-status-filter" "detail.playStatus" statuses state.PlayStatusFilter
+                                (fun value -> updateState (fun s -> s.PlayStatusFilter <- value; s.Page <- 0))
+                            selector "library-collection-filter" "collections.title" shelves state.CollectionIdFilter
+                                (fun value ->
+                                    updateState (fun s -> s.CollectionIdFilter <- value; s.Page <- 0)
+                                    shelfError.Set ""
+                                    shelfName.Set (shelves |> List.tryPick (fun (id, name) -> if id.IsSome && id = value then Some name else None) |> Option.defaultValue ""))
+                        ]
+                    ]
+                    WrapPanel.create [
+                        WrapPanel.children [
+                            TextBox.create [
+                                TextBox.name "library-collection-name"
+                                TextBox.width 180.0
+                                TextBox.margin (0.0, 0.0, 8.0, 4.0)
+                                TextBox.placeHolderText (t "collections.name")
+                                TextBox.text shelfName.Current
+                                TextBox.onTextChanged (fun value -> shelfName.Set (Option.ofObj value |> Option.defaultValue ""))
+                            ]
+                            Button.create [
+                                Button.name "library-create-collection"
+                                Button.content (t "collections.create")
+                                Button.margin (0.0, 0.0, 8.0, 4.0)
+                                Button.isEnabled (not shelfBusy.Current)
+                                Button.onClick (fun _ ->
+                                    let name = shelfName.Current
+                                    saveShelf (fun () -> svc.Library.CreateCollection name |> ignore))
+                            ]
+                            Button.create [
+                                Button.name "library-rename-collection"
+                                Button.content (t "collections.rename")
+                                Button.margin (0.0, 0.0, 8.0, 4.0)
+                                Button.isEnabled (not shelfBusy.Current && state.CollectionIdFilter.IsSome)
+                                Button.onClick (fun _ ->
+                                    let name = shelfName.Current
+                                    state.CollectionIdFilter |> Option.iter (fun id ->
+                                        saveShelf (fun () -> svc.Library.RenameCollection(id, name))))
+                            ]
+                            Button.create [
+                                Button.name "library-delete-collection"
+                                Button.content (t "collections.delete")
+                                Button.margin (0.0, 0.0, 0.0, 4.0)
+                                Button.isEnabled (not shelfBusy.Current && state.CollectionIdFilter.IsSome)
+                                Button.onClick (fun _ ->
+                                    state.CollectionIdFilter |> Option.iter (fun id ->
+                                        saveShelf (fun () -> svc.Library.DeleteCollection id)))
+                            ]
+                        ]
+                    ]
+                    if shelfError.Current <> "" then
+                        TextBlock.create [
+                            TextBlock.text shelfError.Current
+                            TextBlock.foreground Error
+                            TextBlock.textWrapping TextWrapping.Wrap
+                        ]
+                ]
+            ] :> IView
+
         let advancedChildren : IView list =
-            (if not state.ExpandAdvanced then [] else (
+            (if state.ExpandAdvanced then [ metadataFilters ] else [])
+            @ (if not state.ExpandAdvanced then [] else (
                               (if typesAvailable.IsEmpty then []
                                else
                                    disclosure
@@ -1341,7 +1492,10 @@ let private viewCore (sharedState: LibraryViewState option) (onOpenDetail: strin
                             ]
                         ] :> IView
                     elif launchState = GameLaunchState.Failed then
-                        TextBlock.create [ TextBlock.text (w.WorkName + " — " + launchErrorText (svc.Launcher.GetLaunchError w.Workno) (svc.Launcher.GetLaunchErrorLine w.Workno)) ] :> IView ]
+                        TextBlock.create [ TextBlock.text (w.WorkName + " — " + launchErrorText (svc.Launcher.GetLaunchError w.Workno) (svc.Launcher.GetLaunchErrorLine w.Workno)) ] :> IView
+                    match svc.Launcher.GetTrackingError w.Workno |> Option.ofObj with
+                    | Some key -> TextBlock.create [ TextBlock.text (w.WorkName + " — " + t key); TextBlock.foreground Error ] :> IView
+                    | None -> () ]
             @ selectionBar
             @ (if state.TagFilter.IsEmpty then [] else
                 [ WrapPanel.create [
@@ -1397,8 +1551,11 @@ let private viewCore (sharedState: LibraryViewState option) (onOpenDetail: strin
             ]
         ])
 
+let internal viewWithNavigation state navigationFlush onOpenDetail onGoDownloads =
+    viewCore (Some state) navigationFlush onOpenDetail onGoDownloads
+
 let viewWithState (state: LibraryViewState) (onOpenDetail: string -> unit) (onGoDownloads: unit -> unit) =
-    viewCore (Some state) onOpenDetail onGoDownloads
+    viewCore (Some state) (ref emptyNavigationFlush) onOpenDetail onGoDownloads
 
 let view (onOpenDetail: string -> unit) (onGoDownloads: unit -> unit) =
-    viewCore None onOpenDetail onGoDownloads
+    viewCore None (ref emptyNavigationFlush) onOpenDetail onGoDownloads

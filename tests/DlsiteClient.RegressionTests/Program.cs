@@ -56,7 +56,301 @@ int passed = 0;
 void Check(bool ok, string label) { if (!ok) throw new Exception(label); passed++; Console.WriteLine("PASS " + label); }
 void Write(string path, string text) { Directory.CreateDirectory(Path.GetDirectoryName(path)!); File.WriteAllText(path, text); }
 await CheckLaunchProfiles(root, Check, Write);
+await CheckPersonalMetadata(root, Check, Write);
 await CheckSteamShortcuts(root, Check);
+
+static async Task CheckPersonalMetadata(string root, Action<bool, string> check, Action<string, string> write)
+{
+    var path = Path.Combine(root, "r5.db");
+    const string id = "R5_GAME";
+    var exe = Path.Combine(root, "r5-game.exe");
+    write(exe, "");
+    var install = Path.Combine(root, "r5-install");
+    Directory.CreateDirectory(install);
+    var other = new WorkItem { Workno = "R5_OTHER" };
+    var start = new DateTimeOffset(2026, 12, 3, 4, 5, 0, TimeSpan.Zero);
+    static bool RejectsSql(Action action, int code)
+    {
+        try { action(); return false; }
+        catch (SqliteException ex) { return ex.SqliteExtendedErrorCode == code; }
+    }
+    static bool RejectsMetadata(Action action, string key)
+    {
+        try { action(); return false; }
+        catch (WorkMetadataException ex) { return ex.ErrorKey == key; }
+    }
+
+    using var database = new LibraryDatabase(path, NullLogger<LibraryDatabase>.Instance);
+    database.Initialize();
+    database.Initialize();
+    database.UpsertWorks([new() { Workno = id, InstallPath = install }, other]);
+    var fresh = database.GetWork(id)!;
+    check(fresh.PlaySeconds == 0 && fresh.LastPlayedAt is null && fresh.PlayStatus == PlayStatus.None &&
+        fresh.Notes is null && fresh.CollectionIds.Count == 0, "R5 fresh schema defaults and repeat initialize");
+    using (var raw = new SqliteConnection($"Data Source={path}"))
+    {
+        raw.Open();
+        using var cmd = raw.CreateCommand();
+        cmd.CommandText = "UPDATE works SET play_seconds=-1";
+        check(RejectsSql(() => cmd.ExecuteNonQuery(), 275), "R5 schema rejects negative playtime");
+        cmd.CommandText = "UPDATE works SET play_status='unknown'";
+        check(RejectsSql(() => cmd.ExecuteNonQuery(), 275), "R5 schema rejects invalid status");
+    }
+
+    var api = new DlsiteApiClient(new TagHttpFactory(), NullLogger<DlsiteApiClient>.Instance);
+    var auth = new AuthSession(api, new EmptyCredentials(), NullLogger<AuthSession>.Instance);
+    var settings = new SettingsService(database, new TestPaths(Path.Combine(root, "r5-settings")));
+    var library = new LibraryService(database, api, auth, settings, NullLogger<LibraryService>.Instance);
+    var shelf = library.CreateCollectionAndAssign("  Backlog  ", id);
+    var sibling = library.CreateCollection("Favorites");
+    check(library.Collections.Any(c => c.Id == shelf && c.Name == "Backlog") &&
+        library.GetWork(id)!.CollectionIds.SequenceEqual([shelf]), "R5 creation trims and assigns a shelf atomically");
+    check(RejectsSql(() => library.CreateCollectionAndAssign("Rolled back", "missing"), 787) &&
+        database.GetAllCollections().All(c => c.Name != "Rolled back"), "R5 short-lived writer enforces foreign keys and rolls back creation");
+    check(RejectsMetadata(() => library.CreateCollection(" \t "), "collections.emptyName") &&
+        RejectsMetadata(() => library.CreateCollection("a\0b"), "collections.invalidName"),
+        "R5 shelf names reject blank text and NUL");
+    check(RejectsMetadata(() => library.CreateCollection("BACKLOG"), "collections.duplicateName") &&
+        RejectsMetadata(() => library.RenameCollection(sibling, "backlog"), "collections.duplicateName"),
+        "R5 create and rename reject case-insensitive duplicates");
+    library.RenameCollection(shelf, "Playing next");
+    library.SetWorkCollection(id, sibling, true);
+    library.SetWorkCollection(id, sibling, true);
+    library.SetWorkCollection(other.Workno, shelf, true);
+    library.SetWorkCollection(other.Workno, shelf, false);
+    library.SetWorkCollection(other.Workno, shelf, false);
+    check(library.Collections.Any(c => c.Id == shelf && c.Name == "Playing next") &&
+        database.GetWorkCollectionIds(id).SequenceEqual([shelf, sibling]) &&
+        database.GetWorkCollectionIds(other.Workno).Count == 0, "R5 rename retains ID and repeated membership changes are idempotent");
+    library.SetPlayStatus(id, PlayStatus.Playing);
+    library.SetPlayStatus(other.Workno, PlayStatus.Completed);
+    library.SetWorkCollection(other.Workno, shelf, true);
+    IReadOnlyList<WorkItem> Query(PlayStatus? status = null, long? collection = null) =>
+        library.Query(MediaFilter.All, null, false, true, false, null, playStatus: status, collectionId: collection);
+    check(Query(PlayStatus.Playing).Single().Workno == id && Query(collection: shelf).Count == 2 &&
+        Query(PlayStatus.Playing, shelf).Single().Workno == id && Query(PlayStatus.Completed, sibling).Count == 0,
+        "R5 query combines status and shelf filters");
+
+    string? Notes() => database.GetWork(id)!.Notes;
+    library.SetNotes(id, "");
+    check(Notes() is null, "R5 empty notes become NULL");
+    library.SetNotes(id, " \t ");
+    check(Notes() == " \t ", "R5 whitespace-only notes survive");
+    const string multiline = " line one\r\nline two\n ";
+    library.SetNotes(id, multiline.Insert(3, "\0"));
+    check(Notes() == multiline, "R5 multiline notes preserve line endings and strip NUL");
+    var boundary = new string('a', 9_998) + "\U0001F3AE";
+    library.SetNotes(id, boundary + "\0");
+    check(Notes() == boundary && Notes()!.Length == 10_000, "R5 supplementary character counts as two units at the notes boundary");
+    check(RejectsMetadata(() => library.SetNotes(id, boundary + "a"), "detail.notesTooLong") && Notes() == boundary,
+        "R5 rejecting 10,001 units preserves the saved note");
+
+    database.RecordPlayStart(id, start);
+    database.AddPlayDuration(id, 4);
+    database.UpsertWorks([new() { Workno = id, WorkName = "Refreshed" }]);
+    database.SetTags(id, """["test"]""");
+    database.SetDownloaded(id, true, install, "2026-12-03");
+    database.SetSelectedExe(id, exe, false);
+    library.SetProtonPath(id, "runner");
+    library.SetLaunchArgs(id, "--arg");
+    library.SetLaunchEnv(id, "TEST=1");
+    library.SetUseLocaleEmulator(id, true);
+    database.SetDlc(id, true, other.Workno);
+    library.SetFavorite(id, true);
+    library.SetHidden(id, true);
+    var uninstalled = await library.MarkUninstalledAsync(id);
+    using (var reopened = new LibraryDatabase(path, NullLogger<LibraryDatabase>.Instance))
+    {
+        reopened.Initialize();
+        var preserved = reopened.GetWork(id)!;
+        check(uninstalled && !preserved.IsDownloaded && preserved.PlaySeconds == 4 && preserved.LastPlayedAt == start &&
+            preserved.PlayStatus == PlayStatus.Playing && preserved.Notes == boundary && preserved.CollectionIds.SequenceEqual([shelf, sibling]),
+            "R5 sync, local metadata writes, uninstall and reopen preserve play history and memberships");
+    }
+    library.DeleteCollection(shelf);
+    check(database.GetWork(id)!.CollectionIds.SequenceEqual([sibling]) && database.GetWork(other.Workno) is not null &&
+        !database.GetAllWorkCollectionMemberships().ContainsKey(other.Workno) && library.Collections.Single().Id == sibling,
+        "R5 deleting a shelf cascades memberships and preserves works and sibling shelf");
+
+    var clock = new LaunchClock(start.AddDays(1));
+    var gameProcesses = new FakeGames();
+    var starter = new CountingStarter();
+    LauncherService NewTracker() => new(database, starter, NullLogger<LauncherService>.Instance, gameProcesses, timeProvider: clock)
+    {
+        PollInterval = TimeSpan.FromMilliseconds(100),
+        StartTimeout = TimeSpan.FromSeconds(2),
+        LaunchLockDirectory = Path.Combine(root, "r5-locks")
+    };
+    var tracker = NewTracker();
+    int updates = 0;
+    tracker.PlaytimeUpdated += () => { library.RefreshPlaytimeSnapshot(); updates++; };
+    async Task RunSession(string workno, TimeSpan elapsed, bool observe = false, bool jumpUtc = false)
+    {
+        tracker.ConfirmAndLaunch(workno, exe, false, false);
+        var done = tracker.WaitForGameExitAsync(workno);
+        var startupPoll = await clock.TakePoll();
+        var startWritten = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        void OnStartWritten() => startWritten.TrySetResult();
+        tracker.PlaytimeUpdated += OnStartWritten;
+        int observerUpdates = 0;
+        Task<GameLaunchState>? observerDone = null;
+        Action? observerStartupPoll = null;
+        if (observe)
+        {
+            var observer = NewTracker();
+            observer.PlaytimeUpdated += () => observerUpdates++;
+            observer.ConfirmAndLaunch(workno, exe, false, false);
+            observerDone = observer.WaitForGameExitAsync(workno);
+            check(observer.WaitForActiveOwnedSessionsAsync().IsCompletedSuccessfully && !observerDone.IsCompleted,
+                "R5 shutdown wait ignores a non-owning observer");
+            observerStartupPoll = await clock.TakePoll();
+        }
+        gameProcesses.Running = true;
+        clock.Advance(TimeSpan.FromMilliseconds(100));
+        var started = clock.GetUtcNow();
+        startupPoll();
+        var exitPoll = await clock.TakePoll();
+        await startWritten.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        tracker.PlaytimeUpdated -= OnStartWritten;
+        check(database.GetWork(workno)!.LastPlayedAt == started && library.GetWork(workno)!.LastPlayedAt == started,
+            "R5 confirmed target persists start UTC while running");
+        observerStartupPoll?.Invoke();
+        var observerExitPoll = observe ? await clock.TakePoll() : null;
+        if (jumpUtc) clock.JumpUtc(TimeSpan.FromHours(-8));
+        clock.Advance(elapsed);
+        gameProcesses.Running = false;
+        exitPoll();
+        observerExitPoll?.Invoke();
+        check(await done.WaitAsync(TimeSpan.FromSeconds(5)) == GameLaunchState.Idle &&
+            (observerDone is null || await observerDone.WaitAsync(TimeSpan.FromSeconds(5)) == GameLaunchState.Idle),
+            "R5 confirmed launch returns to Idle");
+        if (observe) check(observerUpdates == 0, "R5 lease observer never writes start or exit accounting");
+    }
+
+    await RunSession(other.Workno, TimeSpan.FromSeconds(12.9), observe: true);
+    var secondStart = clock.GetUtcNow().AddMilliseconds(100);
+    await RunSession(other.Workno, TimeSpan.FromSeconds(7.2), jumpUtc: true);
+    clock.JumpUtc(TimeSpan.FromHours(8));
+    var played = library.GetWork(other.Workno)!;
+    check(played.PlaySeconds == 19 && played.LastPlayedAt == secondStart && updates == 4 && starter.Calls == 2,
+        "R5 12.9s + 7.2s credits 19s once despite lease observer and wall-clock jump");
+    var failed = NewTracker();
+    starter.Throw = true;
+    try { failed.ConfirmAndLaunch(other.Workno, exe, false, false); }
+    catch (IOException) { }
+    starter.Throw = false;
+    check(failed.GetLaunchState(other.Workno) == GameLaunchState.Failed &&
+        database.GetWork(other.Workno)!.LastPlayedAt == secondStart && database.GetWork(other.Workno)!.PlaySeconds == 19,
+        "R5 start failure preserves history");
+    failed.ConfirmAndLaunch(other.Workno, exe, false, false);
+    var timeout = failed.WaitForGameExitAsync(other.Workno);
+    var timeoutPoll = await clock.TakePoll();
+    clock.Advance(TimeSpan.FromSeconds(2));
+    timeoutPoll();
+    check(await timeout.WaitAsync(TimeSpan.FromSeconds(5)) == GameLaunchState.Failed &&
+        failed.GetLaunchError(other.Workno) == "launcher.startTimeout" &&
+        database.GetWork(other.Workno)!.LastPlayedAt == secondStart && database.GetWork(other.Workno)!.PlaySeconds == 19,
+        "R5 pre-confirmation timeout preserves history");
+    var prepared = failed.TryBeginPreparation(other.Workno);
+    failed.CancelPreparation(other.Workno);
+    check(prepared && failed.GetLaunchState(other.Workno) == GameLaunchState.Idle &&
+        database.GetWork(other.Workno)!.LastPlayedAt == secondStart && database.GetWork(other.Workno)!.PlaySeconds == 19,
+        "R5 cancelling preparation preserves history");
+    await RunSession(other.Workno, TimeSpan.FromSeconds(0.3));
+    check(library.GetWork(other.Workno)!.PlaySeconds == 19 && library.GetWork(other.Workno)!.LastPlayedAt != secondStart,
+        "R5 confirmed sub-second session refreshes last-played with a zero increment");
+    using var reject = new SqliteConnection($"Data Source={path}");
+    reject.Open();
+    using var failure = reject.CreateCommand();
+    failure.CommandText = """
+        CREATE TRIGGER reject_playtime BEFORE UPDATE OF play_seconds ON works
+        WHEN NEW.play_seconds > OLD.play_seconds BEGIN SELECT RAISE(ABORT, 'test failure'); END
+        """;
+    failure.ExecuteNonQuery();
+    await RunSession(other.Workno, TimeSpan.FromSeconds(5));
+    check(tracker.GetTrackingError(other.Workno) == "launcher.trackingFailed" &&
+        database.GetWork(other.Workno)!.PlaySeconds == 19, "R5 persistence failure reports a tracking error and still exits");
+    failure.CommandText = "DROP TRIGGER reject_playtime";
+    failure.ExecuteNonQuery();
+    await RunSession(other.Workno, TimeSpan.FromSeconds(2));
+    check(tracker.GetTrackingError(other.Workno) is null && starter.Calls == 6 && database.GetWork(other.Workno)!.PlaySeconds == 21,
+        "R5 failed accounting releases the lease and is not replayed on the next launch");
+
+    const string lockedId = "R5_LOCKED_START";
+    database.UpsertWorks([new() { Workno = lockedId }]);
+    check(NewTracker().WaitForActiveOwnedSessionsAsync().IsCompletedSuccessfully, "R5 shutdown wait completes immediately when idle");
+    tracker.ConfirmAndLaunch(lockedId, exe, false, false);
+    var confirmLocked = await clock.TakePoll();
+    using (var writeLock = reject.BeginTransaction(deferred: false))
+    {
+        gameProcesses.Running = true;
+        confirmLocked();
+        var observeExit = await clock.TakePoll();
+        check(database.GetWork(lockedId)!.LastPlayedAt is null,
+            "R5 game exit polling starts while SQLite holds the start write");
+        var endCaptured = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        clock.TimestampRead = () => endCaptured.TrySetResult();
+        clock.Advance(TimeSpan.FromSeconds(2));
+        gameProcesses.Running = false;
+        observeExit();
+        await endCaptured.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        clock.TimestampRead = null;
+        clock.Advance(TimeSpan.FromSeconds(10));
+        check(!tracker.WaitForActiveOwnedSessionsAsync().IsCompleted,
+            "R5 shutdown wait stays pending until SQLite allows the owned session to commit");
+        writeLock.Commit();
+    }
+    await tracker.WaitForActiveOwnedSessionsAsync().WaitAsync(TimeSpan.FromSeconds(5));
+    check(database.GetWork(lockedId) is { PlaySeconds: 2, LastPlayedAt: not null } &&
+        tracker.GetLaunchState(lockedId) == GameLaunchState.Idle,
+        "R5 only the two gameplay seconds count when SQLite blocks the start write");
+
+    const string sharedId = "R5_OVERLAPPING";
+    database.UpsertWorks([new() { Workno = sharedId }]);
+    var secondExe = Path.Combine(root, "r5-other.exe");
+    write(secondExe, "");
+    var firstClock = new LaunchClock(start);
+    var secondClock = new LaunchClock(start.AddSeconds(1));
+    var firstGames = new FakeGames();
+    var secondGames = new FakeGames();
+    LauncherService NewOverlapTracker(FakeGames games, LaunchClock sessionClock) =>
+        new(database, new CountingStarter(), NullLogger<LauncherService>.Instance, games, timeProvider: sessionClock)
+        { LaunchLockDirectory = Path.Combine(root, "r5-locks") };
+
+    var first = NewOverlapTracker(firstGames, firstClock);
+    var second = NewOverlapTracker(secondGames, secondClock);
+    var firstPersisted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    first.PlaytimeUpdated += () => firstPersisted.TrySetResult();
+    first.ConfirmAndLaunch(sharedId, exe, false, false);
+    var confirmFirst = await firstClock.TakePoll();
+    firstGames.Running = true;
+    confirmFirst();
+    var exitFirst = await firstClock.TakePoll();
+    await firstPersisted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+    var firstShutdown = first.WaitForActiveOwnedSessionsAsync();
+    check(!firstShutdown.IsCompleted, "R5 shutdown wait stays pending while an owned game is running");
+
+    second.ConfirmAndLaunch(sharedId, secondExe, false, false);
+    var confirmSecond = await secondClock.TakePoll();
+    secondGames.Running = true;
+    confirmSecond();
+    var exitSecond = await secondClock.TakePoll();
+    secondGames.Running = false;
+    secondClock.Advance(TimeSpan.FromSeconds(3));
+    exitSecond();
+    await second.WaitForActiveOwnedSessionsAsync().WaitAsync(TimeSpan.FromSeconds(5));
+    var latest = start.AddSeconds(1);
+    check(!firstShutdown.IsCompleted && database.GetWork(sharedId)!.LastPlayedAt == latest &&
+        database.GetWork(sharedId)!.PlaySeconds == 3, "R5 newer session commits while the older owned session is still running");
+
+    firstGames.Running = false;
+    firstClock.Advance(TimeSpan.FromSeconds(6));
+    exitFirst();
+    await firstShutdown.WaitAsync(TimeSpan.FromSeconds(5));
+    database.RecordPlayStart(sharedId, start); // Also exercise an older start write arriving late.
+    check(database.GetWork(sharedId)!.LastPlayedAt == latest && database.GetWork(sharedId)!.PlaySeconds == 9,
+        "R5 older start and exit preserve the newer timestamp and both sessions' duration");
+}
 
 static async Task CheckSteamShortcuts(string root, Action<bool, string> check)
 {
@@ -381,14 +675,23 @@ static async Task CheckLaunchProfiles(string root, Action<bool, string> check, A
             sql.ExecuteNonQuery();
             if (partial == 1)
             {
-                sql.CommandText = "ALTER TABLE works ADD COLUMN launch_env TEXT; UPDATE works SET launch_env='PRE=1'";
+                sql.CommandText = """
+                    ALTER TABLE works ADD COLUMN notes TEXT;
+                    ALTER TABLE works ADD COLUMN launch_env TEXT;
+                    ALTER TABLE works ADD COLUMN play_seconds INTEGER NOT NULL DEFAULT 0 CHECK (play_seconds >= 0);
+                    UPDATE works SET launch_env='PRE=1', notes='existing', play_seconds=17;
+                    """;
                 sql.ExecuteNonQuery();
             }
         }
         using (var migrated = new LibraryDatabase(path, NullLogger<LibraryDatabase>.Instance))
         {
             migrated.Initialize();
+            migrated.Initialize();
             var work = migrated.GetWork(id)!;
+            check(work.PlaySeconds == (partial == 0 ? 0 : 17) && work.Notes == (partial == 0 ? null : "existing") &&
+                work.PlayStatus == PlayStatus.None && work.LastPlayedAt is null,
+                partial == 0 ? "R5 legacy migration adds defaults" : "R5 partial migration preserves out-of-order column values");
             check(work.ProtonPath is null && work.LaunchArgs is null && !work.UseLocaleEmulator &&
                 work.LaunchEnv == (partial == 0 ? null : "PRE=1"),
                 partial == 0 ? "R3 legacy migration supplies defaults" : "R3 partial migration reads out-of-order column by name");
@@ -1083,13 +1386,17 @@ using (var nativeInput = nativeChild.StandardInput)
 {
     if (await nativeChild.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(5)) != "LEASE_READY")
         throw new Exception("Native child fixture did not start");
+    var nativeUtc = new DateTimeOffset(2026, 12, 3, 1, 0, 0, TimeSpan.Zero);
+    var nativeClock = new LaunchClock(nativeUtc);
     var nativeLauncher = new LauncherService(db, new CountingStarter { Child = nativeChild },
-        NullLogger<LauncherService>.Instance, new FakeGames())
+        NullLogger<LauncherService>.Instance, new FakeGames(), timeProvider: nativeClock)
     {
         PollInterval = TimeSpan.FromMilliseconds(5), StartTimeout = TimeSpan.FromMilliseconds(500),
         LaunchLockDirectory = Path.Combine(root, "launch-locks")
     };
     var running = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var nativePersisted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    nativeLauncher.PlaytimeUpdated += () => nativePersisted.TrySetResult();
     var starting = false;
     nativeLauncher.Changed += () =>
     {
@@ -1102,17 +1409,27 @@ using (var nativeInput = nativeChild.StandardInput)
     await Task.WhenAny(running.Task, nativeExit).WaitAsync(TimeSpan.FromSeconds(5));
     Check(starting && running.Task.IsCompleted && !nativeExit.IsCompleted,
         "R4 native child enters Running and keeps Steam waiting without an executable path match");
+    var nativePoll = await nativeClock.TakePoll();
+    await nativePersisted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+    var startedNative = db.GetWork("LAUNCH_NATIVE")!;
+    Check(startedNative.PlaySeconds == 0 && startedNative.LastPlayedAt == nativeUtc,
+        "R5 direct native process confirms the start without a path match");
     nativeInput.Close();
+    await nativeChild.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
+    nativeClock.Advance(TimeSpan.FromSeconds(3.7));
+    nativePoll();
     Check(await nativeExit.WaitAsync(TimeSpan.FromSeconds(5)) == GameLaunchState.Idle,
         "R4 native child exit returns Steam lifetime to Idle");
+    Check(db.GetWork("LAUNCH_NATIVE")!.PlaySeconds == 3, "R5 direct native process credits whole elapsed seconds");
 }
 
 using (var exitedChild = Process.Start(nativeStart)!)
 {
     exitedChild.StandardInput.Close();
     exitedChild.WaitForExit();
+    var exitedUtc = new DateTimeOffset(2026, 12, 3, 2, 0, 0, TimeSpan.Zero);
     var nativeLauncher = new LauncherService(db, new CountingStarter { Child = exitedChild },
-        NullLogger<LauncherService>.Instance, new FakeGames { Running = false })
+        NullLogger<LauncherService>.Instance, new FakeGames { Running = false }, timeProvider: new LaunchClock(exitedUtc))
     {
         PollInterval = TimeSpan.FromMilliseconds(5), StartTimeout = TimeSpan.FromSeconds(5),
         LaunchLockDirectory = Path.Combine(root, "launch-locks")
@@ -1120,6 +1437,46 @@ using (var exitedChild = Process.Start(nativeStart)!)
     nativeLauncher.ConfirmAndLaunch("LAUNCH_NATIVE", scriptPath, false, false);
     Check(await nativeLauncher.WaitForGameExitAsync("LAUNCH_NATIVE").WaitAsync(TimeSpan.FromSeconds(1)) ==
         GameLaunchState.Idle, "R4 already-exited native child returns promptly to Idle");
+    var exited = db.GetWork("LAUNCH_NATIVE")!;
+    Check(exited.PlaySeconds == 3 && exited.LastPlayedAt == exitedUtc, "R5 already-exited native process records a zero-second session");
+}
+
+if (OperatingSystem.IsWindows())
+{
+    const string windowsId = "R5_WINDOWS_DIRECT";
+    db.UpsertWorks([new() { Workno = windowsId }]);
+    var windowsUtc = new DateTimeOffset(2026, 12, 3, 3, 0, 0, TimeSpan.Zero);
+    var windowsClock = new LaunchClock(windowsUtc);
+    var windowsStarter = new CountingStarter();
+    var windowsLauncher = new LauncherService(db, windowsStarter, NullLogger<LauncherService>.Instance,
+        new FakeGames(), timeProvider: windowsClock)
+    {
+        StartTimeout = TimeSpan.FromSeconds(2),
+        LaunchLockDirectory = Path.Combine(root, "launch-locks")
+    };
+    using var exited = Process.Start(nativeStart)!;
+    exited.StandardInput.Close();
+    await exited.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
+    windowsStarter.Child = exited;
+    windowsLauncher.ConfirmAndLaunch(windowsId, gameFile, false, false);
+    Check(await windowsLauncher.WaitForGameExitAsync(windowsId).WaitAsync(TimeSpan.FromSeconds(1)) == GameLaunchState.Idle &&
+        db.GetWork(windowsId) is { PlaySeconds: 0 } direct && direct.LastPlayedAt == windowsUtc,
+        "R5 an already-exited direct Windows .exe confirms and records the start");
+
+    db.SetUseLocaleEmulator(windowsId, true);
+    using var wrapper = Process.Start(nativeStart)!;
+    using var wrapperInput = wrapper.StandardInput;
+    if (await wrapper.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(5)) != "LEASE_READY")
+        throw new Exception("Locale Emulator child fixture did not start");
+    windowsStarter.Child = wrapper;
+    windowsLauncher.ConfirmAndLaunch(windowsId, gameFile, false, false);
+    var timeoutPoll = await windowsClock.TakePoll();
+    windowsClock.Advance(TimeSpan.FromSeconds(2));
+    timeoutPoll();
+    Check(await windowsLauncher.WaitForGameExitAsync(windowsId).WaitAsync(TimeSpan.FromSeconds(5)) == GameLaunchState.Failed &&
+        windowsLauncher.GetLaunchError(windowsId) == "launcher.startTimeout" &&
+        db.GetWork(windowsId)!.LastPlayedAt == windowsUtc,
+        "R5 a Windows Locale Emulator wrapper alone cannot confirm the game start");
 }
 
 Check(new GameProcesses().IsRunning(Environment.ProcessPath!), "real process monitor finds the current executable by name and path");
@@ -1608,6 +1965,51 @@ sealed class TagHttpHandler(TagHttpFactory owner) : HttpMessageHandler
         return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK){Content=new StringContent(text)});
     }
 }
+sealed class LaunchClock(DateTimeOffset utc) : TimeProvider
+{
+    private readonly global::System.Threading.Channels.Channel<Action> _polls =
+        global::System.Threading.Channels.Channel.CreateUnbounded<Action>();
+    private long _ticks;
+    private long _utcTicks = utc.UtcTicks;
+    public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+    public Action? TimestampRead { get; set; }
+    public override long GetTimestamp()
+    {
+        var timestamp = Interlocked.Read(ref _ticks);
+        TimestampRead?.Invoke();
+        return timestamp;
+    }
+    public override DateTimeOffset GetUtcNow() => new(Interlocked.Read(ref _utcTicks), TimeSpan.Zero);
+    public void JumpUtc(TimeSpan amount) => Interlocked.Add(ref _utcTicks, amount.Ticks);
+    public void Advance(TimeSpan elapsed)
+    {
+        Interlocked.Add(ref _ticks, elapsed.Ticks);
+        JumpUtc(elapsed);
+    }
+
+    public Task<Action> TakePoll() => _polls.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+
+    public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+    {
+        var timer = new PollTimer(callback, state);
+        if (period != Timeout.InfiniteTimeSpan) throw new ArgumentOutOfRangeException(nameof(period));
+        _polls.Writer.TryWrite(timer.Fire);
+        return timer;
+    }
+
+    private sealed class PollTimer(TimerCallback callback, object? state) : ITimer
+    {
+        private int _completed;
+        public void Fire()
+        {
+            if (Interlocked.Exchange(ref _completed, 1) == 0) callback(state);
+        }
+        public bool Change(TimeSpan dueTime, TimeSpan period) => throw new NotSupportedException();
+        public void Dispose() => Interlocked.Exchange(ref _completed, 1);
+        public ValueTask DisposeAsync() { Dispose(); return ValueTask.CompletedTask; }
+    }
+}
+
 sealed class FakeGames : IGameProcesses
 {
     public volatile bool Running;

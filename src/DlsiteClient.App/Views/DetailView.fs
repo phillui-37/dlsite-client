@@ -9,10 +9,13 @@ open DlsiteClient.App.Dialogs
 open Avalonia.Controls
 open Avalonia.Layout
 open Avalonia.Media
+open Avalonia.Threading
 open Avalonia.FuncUI
 open Avalonia.FuncUI.DSL
 open Avalonia.FuncUI.Types
 open DlsiteClient.Core.Services
+open DlsiteClient.Core.Models
+open DlsiteClient.Core.Storage
 open DlsiteClient.App.Localization
 open DlsiteClient.App.Services
 open DlsiteClient.App.Fmt
@@ -144,10 +147,12 @@ let private steamMessage (result: SteamShortcutResult) =
     | SteamShortcutError.ClientExecutableUnavailable -> t "steamShortcut.clientUnavailable"
     | _ -> t "steamShortcut.writeFailed"
 
-let private detail (workno: string) (onBack: unit -> unit) (navigationFlush: ((unit -> unit) -> unit) ref) =
+exception private MetadataSaveError of string * exn
+
+let private detail (workno: string) (onBack: unit -> unit) (navigationFlush: NavigationFlush ref) =
     Component.create(workno, fun ctx ->
         let svc = get ()
-        let work = svc.Library.Works |> Seq.tryFind (fun w -> w.Workno = workno)
+        let work = svc.Library.GetWork workno |> Option.ofObj
         let exeChoice = ctx.useState (None: string list option)
         let selectedExe = ctx.useState ""
         let always = ctx.useState true
@@ -161,6 +166,15 @@ let private detail (workno: string) (onBack: unit -> unit) (navigationFlush: ((u
         let onWindows = RuntimeInformation.IsOSPlatform OSPlatform.Windows
         let showWindows, showLinux = defaultArg PlatformOverride (onWindows, onLinux)
         let fromWork read = work |> Option.bind (read >> Option.ofObj) |> Option.defaultValue ""
+        let notes = ctx.useState (fromWork (fun w -> w.Notes))
+        let notesError = ctx.useState ""
+        let playStatusError = ctx.useState ""
+        let playStatusDraft = ctx.useState (None: PlayStatus option)
+        let newCollection = ctx.useState ""
+        let shelfDrafts = ctx.useState (Map.empty<int64, bool>)
+        let collectionError = ctx.useState ""
+        let collectionBusy = ctx.useState false
+        let collectionWrite = (ctx.useState (ref (Task.FromResult true))).Current
         let launchArgs = ctx.useState (fromWork (fun w -> w.LaunchArgs))
         let launchEnv = ctx.useState (fromWork (fun w -> w.LaunchEnv))
         let runnerPath = ctx.useState (fromWork (fun w -> w.ProtonPath))
@@ -173,14 +187,24 @@ let private detail (workno: string) (onBack: unit -> unit) (navigationFlush: ((u
         let active = (ctx.useState (ref true)).Current
         let pending = (ctx.useState (ref Map.empty<string, unit -> unit>)).Current
         let queue = (ctx.useState (ref Task.CompletedTask)).Current
+        let submitted = (ctx.useState (ref Map.empty<string, (unit -> unit) * Task>)).Current
         let envComparer = if showWindows then StringComparer.OrdinalIgnoreCase else StringComparer.Ordinal
 
-        let saveError _ =
+        let saveError ex =
             if active.Value then
-                status.Set (t "launchProfile.saveFailed")
+                match ex with
+                | MetadataSaveError ("notes", cause) -> notesError.Set (metadataError "detail.notesSaveFailed" cause)
+                | MetadataSaveError ("playStatus", cause) -> playStatusError.Set (metadataError "detail.playStatusSaveFailed" cause)
+                | MetadataSaveError (_, cause) -> collectionError.Set (metadataError "collections.saveFailed" cause)
+                | _ -> status.Set (t "launchProfile.saveFailed")
 
         let save keys =
-            let writes = keys |> List.choose (fun key -> Map.tryFind key pending.Value |> Option.map (fun write -> key, write))
+            let writes =
+                keys |> List.choose (fun key ->
+                    match Map.tryFind key pending.Value, Map.tryFind key submitted.Value with
+                    | Some write, Some (running, completion) when obj.ReferenceEquals(write, running) && not completion.IsFaulted -> None
+                    | Some write, _ -> Some (key, write)
+                    | _ -> None)
             for key in keys do debouncer.Cancel key
             if not writes.IsEmpty then
                 let previous = queue.Value
@@ -190,14 +214,36 @@ let private detail (workno: string) (onBack: unit -> unit) (navigationFlush: ((u
                             // Failed writes remain in pending for the next flush.
                             try do! previous with _ -> ()
                             for key, write in writes do
-                                write ()
-                                postUi (fun () ->
+                                let deletedShelf =
+                                    try
+                                        write ()
+                                        None
+                                    with
+                                    | :? CollectionNotFoundException as ex ->
+                                        svc.Library.Reload()
+                                        Some ex.CollectionId
+                                    | ex when key = "notes" || key = "playStatus" || key.StartsWith("shelf:", StringComparison.Ordinal) ->
+                                        raise (MetadataSaveError (key, ex))
+                                // Complete the queue entry only after acknowledging the saved draft on the dispatcher.
+                                do! Dispatcher.UIThread.InvokeAsync(Action(fun () ->
                                     if active.Value then
                                         match Map.tryFind key pending.Value with
                                         | Some current when obj.ReferenceEquals(current, write) ->
                                             pending.Value <- Map.remove key pending.Value
-                                        | _ -> ())
+                                            submitted.Value <- Map.remove key submitted.Value
+                                            deletedShelf |> Option.iter (fun id ->
+                                                shelfDrafts.Set (Map.remove id shelfDrafts.Current)
+                                                collectionError.Set "")
+                                            match key with
+                                            | "notes" -> notesError.Set ""
+                                            | "playStatus" ->
+                                                playStatusDraft.Set None
+                                                playStatusError.Set ""
+                                            | _ -> ()
+                                        | _ -> ())).GetTask()
                         } :> Task))
+                for key, write in writes do
+                    submitted.Value <- Map.add key (write, queue.Value) submitted.Value
             elif Map.isEmpty pending.Value && queue.Value.IsFaulted then
                 queue.Value <- Task.CompletedTask
             queue.Value
@@ -241,7 +287,8 @@ let private detail (workno: string) (onBack: unit -> unit) (navigationFlush: ((u
                         if not (Map.isEmpty pending.Value) || not (obj.ReferenceEquals(saved, queue.Value)) then
                             flush requireValid next blocked
                         elif not requireValid || (argsError.Current.IsNone && envError.Current.IsNone) then next ()
-                        else blocked ())
+                        else blocked ()
+                    else blocked ())
                 (fun ex ->
                     saveError ex
                     blocked ())
@@ -303,12 +350,26 @@ let private detail (workno: string) (onBack: unit -> unit) (navigationFlush: ((u
                         picked |> Option.iter (fun path -> setRunner path true))
                 (fun ex -> if active.Value then status.Set (errorText ex))
 
-        let flushNavigation next = flush false next ignore
-        let back () = flushNavigation onBack
+        let rec flushNavigation requireValid next blocked =
+            let resume () =
+                if active.Value then
+                    if not (flushNavigation requireValid next blocked) then next ()
+                else blocked ()
+            if waitForWrite collectionWrite.Value resume blocked then true
+            elif not (Map.isEmpty pending.Value) || not queue.Value.IsCompletedSuccessfully ||
+               (requireValid && ((readArgs launchArgs.Current).IsSome || (readEnv launchEnv.Current).IsSome)) then
+                flush requireValid (fun () ->
+                    if not (waitForWrite collectionWrite.Value resume blocked) then next ()) blocked
+                true
+            else false
+
+        let back () =
+            if not (flushNavigation false onBack ignore) then onBack ()
 
         ctx.useEffect (
             (fun () ->
-                navigationFlush.Value <- flushNavigation
+                let registeredFlush: NavigationFlush = flushNavigation
+                navigationFlush.Value <- registeredFlush
                 argsError.Set(readArgs launchArgs.Current)
                 envError.Set(readEnv launchEnv.Current)
                 if showLinux then
@@ -318,7 +379,14 @@ let private detail (workno: string) (onBack: unit -> unit) (navigationFlush: ((u
                         (fun ex -> if active.Value then status.Set (errorText ex))
                 let thumbSub =
                     subscribe (Action(fun () -> tick.Set(tick.Current + 1)))
-                let changed = Action(fun () -> postUi (fun () -> if active.Value then tick.Set(tick.Current + 1)))
+                let changed = Action(fun () ->
+                    postUi (fun () ->
+                        if active.Value then
+                            if not (Map.containsKey "notes" pending.Value) then
+                                match svc.Library.GetWork workno |> Option.ofObj with
+                                | Some stored -> notes.Set (Option.ofObj stored.Notes |> Option.defaultValue "")
+                                | None -> ()
+                            tick.Set(tick.Current + 1)))
                 svc.Library.add_Changed changed
                 svc.Launcher.add_Changed changed
                 runPoolAsyncUnit
@@ -336,9 +404,12 @@ let private detail (workno: string) (onBack: unit -> unit) (navigationFlush: ((u
                 | _ -> ()
                 { new IDisposable with
                     member _.Dispose() =
-                        navigationFlush.Value <- fun next -> next ()
+                        if obj.ReferenceEquals(navigationFlush.Value, registeredFlush) then
+                            navigationFlush.Value <- emptyNavigationFlush
                         active.Value <- false
                         debouncer.Dispose()
+                        pending.Value <- Map.empty
+                        submitted.Value <- Map.empty
                         cancelPreparation ()
                         thumbSub.Dispose()
                         svc.Library.remove_Changed changed
@@ -538,6 +609,28 @@ let private detail (workno: string) (onBack: unit -> unit) (navigationFlush: ((u
                     metaRow "library.col.purchaseDate" (orDash w.RegistDate)
                     metaRow "library.col.salesDate" (orDash w.SalesDate)
                     metaRow "library.col.workType" (workTypeLabel svc w.WorkType)
+                    metaRow "detail.playtime" (playtimeText w)
+                    metaRow "detail.lastPlayed" (lastPlayedText w)
+                    cardTitle "detail.playStatus"
+                    ComboBox.create [
+                        ComboBox.name "detail-play-status"
+                        ComboBox.dataItems (playStatuses |> List.map (snd >> t))
+                        ComboBox.selectedIndex (playStatuses |> List.findIndex (fun (value, _) -> value = defaultArg playStatusDraft.Current w.PlayStatus))
+                        ComboBox.onSelectedIndexChanged (fun index ->
+                            match List.tryItem index playStatuses with
+                            | Some (value, _) when value <> defaultArg playStatusDraft.Current w.PlayStatus ->
+                                playStatusDraft.Set (Some value)
+                                playStatusError.Set ""
+                                schedule "playStatus" (fun () -> svc.Library.SetPlayStatus(workno, value))
+                                saveField "playStatus"
+                            | _ -> ())
+                    ]
+                    if playStatusError.Current <> "" then
+                        TextBlock.create [
+                            TextBlock.text playStatusError.Current
+                            TextBlock.foreground Error
+                            TextBlock.textWrapping TextWrapping.Wrap
+                        ]
                     if w.IsDlc && svc.Library.DlcFeatureEnabled then
                         TextBlock.create [
                             TextBlock.text (
@@ -573,6 +666,105 @@ let private detail (workno: string) (onBack: unit -> unit) (navigationFlush: ((u
                                             :> IView))
                                 ]
                             )
+                        ]
+                ]
+
+            let collectionsCard =
+                card [
+                    cardTitle "collections.title"
+                    WrapPanel.create [
+                        WrapPanel.name "detail-collections"
+                        WrapPanel.children [
+                            for shelf in svc.Library.Collections do
+                                let assigned = w.CollectionIds |> Seq.contains shelf.Id
+                                CheckBox.create [
+                                    CheckBox.content shelf.Name
+                                    CheckBox.margin (0.0, 0.0, 12.0, 0.0)
+                                    CheckBox.isChecked (shelfDrafts.Current |> Map.tryFind shelf.Id |> Option.defaultValue assigned)
+                                    CheckBox.onClick (fun e ->
+                                        match e.Source with
+                                        | :? CheckBox as box ->
+                                            let enabled = box.IsChecked = Nullable true
+                                            let key = "shelf:" + shelf.Id.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                                            shelfDrafts.Set (Map.add shelf.Id enabled shelfDrafts.Current)
+                                            collectionError.Set ""
+                                            schedule key (fun () ->
+                                                svc.Library.SetWorkCollection(workno, shelf.Id, enabled)
+                                                postUi (fun () ->
+                                                    if active.Value && Map.tryFind shelf.Id shelfDrafts.Current = Some enabled then
+                                                        shelfDrafts.Set (Map.remove shelf.Id shelfDrafts.Current)))
+                                            saveField key
+                                        | _ -> ())
+                                ] |> View.withKey (shelf.Id.ToString(System.Globalization.CultureInfo.InvariantCulture))
+                        ]
+                    ]
+                    WrapPanel.create [
+                        WrapPanel.children [
+                            TextBox.create [
+                                TextBox.name "detail-new-collection"
+                                TextBox.placeHolderText (t "collections.name")
+                                TextBox.width 220.0
+                                TextBox.margin (0.0, 0.0, 8.0, 0.0)
+                                TextBox.text newCollection.Current
+                                TextBox.onTextChanged (fun value -> newCollection.Set (Option.ofObj value |> Option.defaultValue ""))
+                            ]
+                            Button.create [
+                                Button.name "detail-create-collection"
+                                Button.content (t "collections.add")
+                                Button.isEnabled (not collectionBusy.Current)
+                                Button.onClick (fun _ ->
+                                    if not collectionBusy.Current then
+                                        let name = newCollection.Current
+                                        collectionBusy.Set true
+                                        collectionError.Set ""
+                                        collectionWrite.Value <-
+                                            runTrackedWrite (fun () -> svc.Library.CreateCollectionAndAssign(name, workno))
+                                                (fun _ ->
+                                                    if active.Value then
+                                                        if newCollection.Current = name then newCollection.Set ""
+                                                        collectionBusy.Set false)
+                                                (fun ex ->
+                                                    if active.Value then
+                                                        collectionBusy.Set false
+                                                        collectionError.Set (metadataError "collections.saveFailed" ex)))
+                            ]
+                        ]
+                    ]
+                    if collectionError.Current <> "" then
+                        TextBlock.create [
+                            TextBlock.text collectionError.Current
+                            TextBlock.foreground Error
+                            TextBlock.textWrapping TextWrapping.Wrap
+                        ]
+                ]
+
+            let notesCard =
+                card [
+                    cardTitle "detail.notes"
+                    TextBox.create [
+                        TextBox.name "detail-notes"
+                        TextBox.acceptsReturn true
+                        TextBox.textWrapping TextWrapping.Wrap
+                        TextBox.minHeight 96.0
+                        TextBox.maxHeight 180.0
+                        TextBox.maxLength LibraryDatabase.NotesMaxLength
+                        TextBox.text notes.Current
+                        TextBox.onTextChanged (fun value ->
+                            let draft = Option.ofObj value |> Option.defaultValue ""
+                            if draft <> notes.Current then
+                                notes.Set draft
+                                notesError.Set ""
+                                schedule "notes" (fun () -> svc.Library.SetNotes(workno, draft)))
+                    ]
+                    TextBlock.create [
+                        TextBlock.text (fmt2 (t "detail.notesCount") notes.Current.Length LibraryDatabase.NotesMaxLength)
+                        TextBlock.foreground colorOnSurfaceVariant
+                    ]
+                    if notesError.Current <> "" then
+                        TextBlock.create [
+                            TextBlock.text notesError.Current
+                            TextBlock.foreground Error
+                            TextBlock.textWrapping TextWrapping.Wrap
                         ]
                 ]
 
@@ -695,6 +887,9 @@ let private detail (workno: string) (onBack: unit -> unit) (navigationFlush: ((u
                         ]
                     if launchState = GameLaunchState.Failed then
                         TextBlock.create [ TextBlock.text (launchErrorText (svc.Launcher.GetLaunchError workno) (svc.Launcher.GetLaunchErrorLine workno)); TextBlock.foreground Error ]
+                    match svc.Launcher.GetTrackingError workno |> Option.ofObj with
+                    | Some key -> TextBlock.create [ TextBlock.text (t key); TextBlock.foreground Error ]
+                    | None -> ()
                     match exeChoice.Current with
                     | None -> TextBlock.create [ TextBlock.text "" ]
                     | Some exes ->
@@ -735,6 +930,8 @@ let private detail (workno: string) (onBack: unit -> unit) (navigationFlush: ((u
                                         TextBlock.textWrapping TextWrapping.Wrap
                                     ]
                                     infoCard
+                                    collectionsCard
+                                    notesCard
                                     launchCard
                                 ]
                             ])
@@ -746,4 +943,4 @@ let internal viewWithNavigation workno onBack navigationFlush =
     Component(fun _ -> detail workno onBack navigationFlush)
 
 let view workno onBack =
-    Component(fun ctx -> detail workno onBack (ctx.useState (ref (fun next -> next ()))).Current)
+    Component(fun ctx -> detail workno onBack (ctx.useState (ref emptyNavigationFlush)).Current)

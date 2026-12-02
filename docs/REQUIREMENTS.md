@@ -231,3 +231,13 @@ shortcut file's mode on replacement. It reports the account ID on success and
 prompts for a Steam restart. Cached cover artwork fills vacant grid slots, including
 after raw-byte eviction if the decoded cover is still cached. Shortcut registration
 succeeds when artwork is unavailable.
+
+## R5. Playtime, status, shelves, and notes
+
+Confirmed launches queue their start timestamp immediately and add whole elapsed seconds at exit. The latest confirmed start wins when sessions overlap. Duration ends at observed game exit, even if the start write is still waiting on SQLite. Only the launch that starts the game under the executable lease records playtime. A confirmed run can add zero seconds. Closing the main window keeps owned monitors alive in the background until their games exit and duration commits. A forceful process kill preserves the confirmed start if SQLite has already committed it.
+
+Library sorts by last played and playtime place never-played works at the end in both directions. Equal values use ascending ordinal work numbers. Status and shelf filters combine, survive navigation, and reset pagination when changed.
+
+Detail saves play status and shelf membership immediately. Saving a new shelf and assigning it to the current work is atomic. Shelf names use trimmed text, reject empty names and NUL, and are unique under SQLite NOCASE. Notes preserve whitespace and line endings, strip NUL, and allow up to 10,000 UTF-16 code units. Empty notes are stored as NULL. Back, sidebar navigation, and window close flush pending notes and launch profile changes. A failed write keeps Detail open with the draft and a localized error so the user can retry. A shelf assignment becomes obsolete when another instance deletes that shelf. Detail discards the assignment, refreshes the shelves, and saves any remaining edits.
+
+Round 1 Windows verification passed 12/12 lint and SDK contracts, 257/257 regression checks (49 R5), and 306/306 headless UI checks (52 R5). Both managed Release app targets, `net11.0-windows` and `net11.0`, built with zero errors using `PublishAot=false`.

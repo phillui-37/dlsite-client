@@ -32,7 +32,7 @@ let internal steamPicker (decision: DlsiteClient.Core.Services.LaunchDecision) o
             Border.child (DetailView.exePicker exes selected always onLaunch onCancel)
         ])
 
-let view () =
+let internal viewWithNavigation (navigationFlush: NavigationFlush ref) =
     Component(fun ctx ->
         let svc = get ()
         let initial =
@@ -40,7 +40,9 @@ let view () =
             | Some w -> Page.Detail w
             | None -> Page.Library
         let page = ctx.useState initial
-        let navigationFlush = (ctx.useState (ref (fun (next: unit -> unit) -> next ()))).Current
+        let navigate target =
+            let next () = page.Set target
+            if not (navigationFlush.Value false next ignore) then next ()
         let libraryState = ctx.useState (LibraryView.createState ())
         let needsRelogin = ctx.useState svc.Auth.NeedsRelogin
         let reloginBusy = ctx.useState false
@@ -79,7 +81,7 @@ let view () =
                 Button.borderThickness (3.0, 0.0, 0.0, 0.0)
                 Button.content (t key)
                 Button.fontWeight (if active then FontWeight.SemiBold else FontWeight.Normal)
-                Button.onClick (fun _ -> navigationFlush.Value (fun () -> page.Set target))
+                Button.onClick (fun _ -> navigate target)
             ]
             :> IView
 
@@ -193,9 +195,9 @@ let view () =
                 ContentControl.content (
                     match page.Current with
                     | Library ->
-                        LibraryView.viewWithState libraryState.Current
-                            (fun workno -> page.Set(Detail workno))
-                            (fun () -> page.Set Downloads)
+                        LibraryView.viewWithNavigation libraryState.Current navigationFlush
+                            (fun workno -> navigate (Detail workno))
+                            (fun () -> navigate Downloads)
                         :> obj
                     | Downloads -> DownloadsView.view () :> obj
                     | Settings -> SettingsView.view () :> obj
@@ -212,3 +214,5 @@ let view () =
             DockPanel.background Paper
             DockPanel.children children
         ])
+
+let view () = viewWithNavigation (ref emptyNavigationFlush)

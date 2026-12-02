@@ -48,7 +48,7 @@ Post-M6 enhancement backlog. Each item is scoped as an independent slice to upda
 
 ## Tier 2 — Personal Collection & Media Superpowers
 
-### R5. Playtime tracking, last played, status & personal notes — `planned`
+### R5. Playtime tracking, last played, status & personal notes — `done`
 - **Problem:** `LauncherService` already detects process start and exit (`Running` → `Idle`), but discards session duration; users have no way to track backlog status or store game-specific notes (patches, walkthroughs, unlock codes).
 - **Scope:**
   - Persist `play_seconds`, `last_played_at`, `play_status` (`none | playing | completed | on_hold`), and `notes` in SQLite.

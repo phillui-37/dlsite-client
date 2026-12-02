@@ -17,6 +17,26 @@ public enum MediaFilter
     Other
 }
 
+public enum PlayStatus
+{
+    None,
+    Playing,
+    Completed,
+    OnHold
+}
+
+public sealed record CollectionItem(long Id, string Name);
+
+public sealed class CollectionNotFoundException(long collectionId) : InvalidOperationException("The collection no longer exists.")
+{
+    public long CollectionId { get; } = collectionId;
+}
+
+public sealed class WorkMetadataException(string errorKey) : ArgumentException(errorKey)
+{
+    public string ErrorKey { get; } = errorKey;
+}
+
 public sealed class WorkItem
 {
     public required string Workno { get; init; }
@@ -45,6 +65,11 @@ public sealed class WorkItem
     public string? LocalUpdateDate { get; set; }
     public string? ParentWorkno { get; set; }
     public bool IsDlc { get; set; }
+    public long PlaySeconds { get; set; }
+    public DateTimeOffset? LastPlayedAt { get; set; }
+    public PlayStatus PlayStatus { get; set; }
+    public string? Notes { get; set; }
+    public IReadOnlyList<long> CollectionIds { get; set; } = [];
 
     /// <summary>Store rating as x/5 text; Nest `point` probed as 0–50 → /10, else clamp.</summary>
     public string RatingText

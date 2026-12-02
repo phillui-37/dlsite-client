@@ -20,6 +20,21 @@ let run (work: unit -> 'T) (onOk: 'T -> unit) (onErr: exn -> unit) : unit =
             with ex ->
                 postUi (fun () -> onErr ex)))
 
+type internal NavigationFlush = bool -> (unit -> unit) -> (unit -> unit) -> bool
+let internal emptyNavigationFlush: NavigationFlush = fun _ _ _ -> false
+
+/// Complete only after the view has acknowledged the write on the dispatcher.
+let internal runTrackedWrite work onOk onErr =
+    let completion = TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously)
+    run work
+        (fun result ->
+            onOk result
+            completion.SetResult true)
+        (fun ex ->
+            onErr ex
+            completion.SetResult false)
+    completion.Task
+
 /// Run an async Task off the caller's context; deliver result/error on the UI thread.
 /// Prefer this over `.GetResult()` / `.Wait()` from views.
 let runAsync (work: unit -> Task<'T>) (onOk: 'T -> unit) (onErr: exn -> unit) : unit =
@@ -31,6 +46,12 @@ let runAsync (work: unit -> Task<'T>) (onOk: 'T -> unit) (onErr: exn -> unit) : 
             with ex ->
                 postUi (fun () -> onErr ex)
         })
+
+let internal waitForWrite (write: Task<bool>) next blocked =
+    if write.IsCompleted then false
+    else
+        runAsync (fun () -> write) (fun saved -> if saved then next () else blocked ()) (fun _ -> blocked ())
+        true
 
 /// Fire-and-forget Task with UI-thread error handler.
 let runAsyncUnit (work: unit -> Task) (onOk: unit -> unit) (onErr: exn -> unit) : unit =

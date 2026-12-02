@@ -116,12 +116,17 @@ let build (_args: string[]) : AppServices =
     | null -> ()
     | exe -> protocol.Register(AppProtocol.Scheme, exe)
 
+    let library = sp.GetRequiredService<LibraryService>()
+    let launcher = sp.GetRequiredService<LauncherService>()
+    // The launch monitor invokes this on the thread pool before publishing Idle.
+    launcher.add_PlaytimeUpdated(Action(library.RefreshPlaytimeSnapshot))
+
     { Provider = sp
       Auth = auth
-      Library = sp.GetRequiredService<LibraryService>()
+      Library = library
       Downloads = sp.GetRequiredService<DownloadQueueService>()
       Settings = settings
-      Launcher = sp.GetRequiredService<LauncherService>()
+      Launcher = launcher
       SteamShortcuts = SteamShortcutService(steam)
       Paths = paths
 #if WINDOWS
