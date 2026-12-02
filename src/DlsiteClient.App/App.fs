@@ -11,6 +11,7 @@ open DlsiteClient.App.Localization
 open DlsiteClient.App.NestImportPrompt
 #endif
 open DlsiteClient.App.Services
+open DlsiteClient.App.UiAsync
 open DlsiteClient.App.Views
 
 type MainWindow() as this =
@@ -33,7 +34,26 @@ type MainWindow() as this =
                     this.Close())
                 (fun () -> this.Close())
         | None ->
-            this.Content <- MainView.view ()
+            let navigationFlush = ref emptyNavigationFlush
+            let mutable waitingForFlush = false
+            let mutable closeAfterFlush = false
+            this.Closing.Add(fun e ->
+                if waitingForFlush then
+                    e.Cancel <- true
+                elif not closeAfterFlush then
+                    waitingForFlush <- true
+                    let next () =
+                        Avalonia.Threading.Dispatcher.UIThread.Post(fun () ->
+                            waitingForFlush <- false
+                            closeAfterFlush <- true
+                            try this.Close()
+                            finally closeAfterFlush <- false)
+                    let blocked () = waitingForFlush <- false
+                    if navigationFlush.Value true next blocked then
+                        e.Cancel <- true
+                    else
+                        waitingForFlush <- false)
+            this.Content <- MainView.viewWithNavigation navigationFlush
 
 type App() =
     inherit Application()

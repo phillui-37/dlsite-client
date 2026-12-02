@@ -102,10 +102,12 @@ let works =
                  IsDownloaded = true, LocalUpdateDate = "2025-01-01", UpdateDate = if i % 2 = 0 then "2026-01-01" else "2024-01-01") ]
 db.UpsertWorks works
 let library = provider.GetRequiredService<LibraryService>()
+let launcher = provider.GetRequiredService<LauncherService>()
+launcher.add_PlaytimeUpdated(Action(library.RefreshPlaytimeSnapshot))
 Services.shared <- Some {
     Provider = provider; Auth = provider.GetRequiredService<AuthSession>(); Library = library
     Downloads = provider.GetRequiredService<DownloadQueueService>(); Settings = settings
-    Launcher = provider.GetRequiredService<LauncherService>(); Paths = paths
+    Launcher = launcher; Paths = paths
     SteamShortcuts = SteamShortcutService(LinuxSteamEnvironment(), steamUserdataRootsOverride = [||])
     Protocol = LinuxProtocolHandler(); Startup = LinuxStartupRegistration(); Shell = provider.GetRequiredService<IShell>(); LocalesDir = Path.GetFullPath "locales" }
 let window = Window(Width = 1600., Height = 1000.)
@@ -278,7 +280,6 @@ assertUi folder.IsEnabled "installed work enables Open game folder"
 click folder
 assertUi ((provider.GetRequiredService<IShell>() :?> RecordingShell).Opened = gameDir) "Open game folder uses the recorded install path"
 click (byLabel "detail.play")
-let launcher = provider.GetRequiredService<LauncherService>()
 let waitFor state =
     let mutable attempts = 0
     while launcher.GetLaunchState(detailWork.Workno) <> state && attempts < 25 do
@@ -1310,6 +1311,392 @@ for remember in [ false; true ] do
     click (byLabel "launcher.launch")
     assertUi (initiallyUnchecked && picked = Some(exeBeta, remember))
         (if remember then "R4 Steam picker forwards a checked choice" else "R4 Steam picker defaults to an unchecked choice")
+
+let checkPersonalMetadataUi () =
+    let stamp = DateTimeOffset(2026, 12, 3, 5, 10, 0, TimeSpan.Zero)
+    let fixture =
+        [ for suffix in [ "A"; "B"; "C"; "D"; "E"; "F" ] ->
+            WorkItem(Workno = "RJ-R5-" + suffix, WorkName = "WORK-R5-" + suffix) ]
+    let id suffix = "RJ-R5-" + suffix
+    let saved suffix = db.GetWork(id suffix)
+    let combo name = byName name :?> ComboBox
+    let note () = textBoxByName "detail-notes"
+    let press key = (byLabel key).RaiseEvent(RoutedEventArgs(Button.ClickEvent))
+    let statusFilter () = combo "library-play-status-filter"
+    let shelfFilter () = combo "library-collection-filter"
+    let notesExist () = descendants () |> List.exists (function :? TextBox as tb -> tb.Name = "detail-notes" | _ -> false)
+    let show suffix onBack = showDetail (id suffix) onBack
+    db.UpsertWorks fixture
+    db.RecordPlayStart(id "B", stamp)
+    db.RecordPlayStart(id "C", stamp.AddHours 1.0)
+    db.AddPlayDuration(id "C", 2700L)
+    db.RecordPlayStart(id "D", stamp.AddHours 1.0)
+    db.AddPlayDuration(id "D", 2700L)
+    db.RecordPlayStart(id "E", stamp.AddHours -1.0)
+    db.AddPlayDuration(id "E", 5100L)
+    library.Reload()
+
+    let detailValue key =
+        descendants () |> List.pick (function
+            | :? TextBlock as label when label.Text = Localization.t key ->
+                label.GetLogicalParent().GetLogicalChildren() |> Seq.pick (function
+                    | :? TextBlock as value when not (obj.ReferenceEquals(label, value)) -> Some value.Text
+                    | _ -> None) |> Some
+            | _ -> None)
+    let detailFormats =
+        [ "A", "-", "-"
+          "B", Localization.t "playtime.lessThanMinute", stamp.ToLocalTime().ToString("g", Localization.uiCulture ())
+          "C", Localization.tf "playtime.minutes" [| box 45 |], stamp.AddHours(1.0).ToLocalTime().ToString("g", Localization.uiCulture ())
+          "E", Localization.tf "playtime.hoursMinutes" [| box 1; box 25 |], stamp.AddHours(-1.0).ToLocalTime().ToString("g", Localization.uiCulture ()) ]
+    for suffix, playtime, lastPlayed in detailFormats do
+        show suffix ignore
+        let actualPlaytime = detailValue "detail.playtime"
+        let actualLastPlayed = detailValue "detail.lastPlayed"
+        if actualPlaytime <> playtime || actualLastPlayed <> lastPlayed then
+            failwith (String.Format("Expected [{0}; {1}], displayed [{2}; {3}]", playtime, lastPlayed, actualPlaytime, actualLastPlayed))
+        assertUi true ("R5 Detail formats playtime and local last-played for " + suffix)
+
+    show "B" ignore
+    (combo "detail-play-status").SelectedIndex <- 1
+    settleProfile (fun () -> (saved "B").PlayStatus = PlayStatus.Playing) "R5 Detail saves play status immediately"
+    show "A" ignore
+    show "B" ignore
+    assertUi ((combo "detail-play-status").SelectedIndex = 1) "R5 play status survives opening Detail again"
+    editBox "detail-new-collection" "Backlog"
+    click (buttonByName "detail-create-collection")
+    settleProfile (fun () -> (saved "B").CollectionIds.Count = 1) "R5 Detail creates and assigns a shelf"
+    let shelfId = (saved "B").CollectionIds.[0]
+    let backlog () =
+        (byName "detail-collections").GetLogicalDescendants() |> Seq.pick (function
+            | :? CheckBox as cb when string cb.Content = "Backlog" -> Some cb
+            | _ -> None)
+    show "A" ignore
+    show "B" ignore
+    assertUi ((backlog ()).IsChecked = Nullable true) "R5 new membership survives Detail reload"
+    userToggle (backlog ())
+    settleProfile (fun () -> (saved "B").CollectionIds.Count = 0) "R5 Detail unassigns the shelf"
+    show "A" ignore
+    show "B" ignore
+    assertUi ((backlog ()).IsChecked = Nullable false) "R5 unassignment survives Detail reload"
+
+    let mutable backed = false
+    show "B" (fun () -> backed <- true; window.Content <- null)
+    let backDraft = " line one\nline two "
+    (note ()).Text <- backDraft
+    Dispatcher.UIThread.RunJobs()
+    library.Reload()
+    Dispatcher.UIThread.RunJobs()
+    let count = Fmt.fmt2 (Localization.t "detail.notesCount") backDraft.Length 10000
+    assertUi ((note ()).Text = backDraft && textExists ((=) count))
+        "R5 dirty notes and the live count survive a library refresh"
+    press "common.back"
+    settleProfile (fun () -> backed && (saved "B").Notes = backDraft)
+        "R5 Back flushes notes before the debounce expires"
+
+    Services.pendingPlayWorkno <- Some(id "B")
+    window.Content <- Views.MainView.view ()
+    pump ()
+    use writer = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=" + Path.Combine(root, "library.db"))
+    writer.Open()
+    use held = writer.BeginTransaction()
+    (note ()).Text <- "older still saving"
+    for _ in 1..5 do pump ()
+    (note ()).Text <- "latest sidebar draft"
+    editBox "detail-launch-args" "--with-notes"
+    Dispatcher.UIThread.RunJobs()
+    press "nav.downloads"
+    Dispatcher.UIThread.RunJobs()
+    assertUi (notesExist ()) "R5 sidebar waits while the older note save is in flight"
+    held.Commit()
+    settleProfile (fun () ->
+        (saved "B").Notes = "latest sidebar draft" && (saved "B").LaunchArgs = "--with-notes" && not (notesExist ()))
+        "R5 sidebar flushes the latest notes and independent launch arguments before leaving"
+
+    show "B" ignore
+    (note ()).Text <- "cancel this draft"
+    Dispatcher.UIThread.RunJobs()
+    show "A" ignore
+    for _ in 1..5 do pump ()
+    assertUi ((note ()).Text = "" && isNull (saved "A").Notes && (saved "B").Notes = "latest sidebar draft")
+        "R5 switching work cancels the unscheduled write and resets the notes editor"
+
+    use command = writer.CreateCommand()
+    command.CommandText <- "CREATE TRIGGER r5_reject_note BEFORE UPDATE OF notes ON works BEGIN SELECT RAISE(ABORT, 'fixture'); END"
+    command.ExecuteNonQuery() |> ignore
+    backed <- false
+    show "B" (fun () -> backed <- true; window.Content <- null)
+    (note ()).Text <- "retry this draft"
+    Dispatcher.UIThread.RunJobs()
+    press "common.back"
+    settleProfile (fun () -> textExists ((=) (Localization.t "detail.notesSaveFailed")) && not backed && (note ()).Text = "retry this draft")
+        "R5 failed notes write keeps Detail open with the draft and localized error"
+    command.CommandText <- "DROP TRIGGER r5_reject_note"
+    command.ExecuteNonQuery() |> ignore
+    press "common.back"
+    settleProfile (fun () -> backed && (saved "B").Notes = "retry this draft") "R5 Back retries a failed note save"
+
+    let openDetailWindow () =
+        Services.pendingPlayWorkno <- Some(id "B")
+        let detailWindow = MainWindow()
+        detailWindow.Show()
+        pump ()
+        detailWindow
+    let windowBox (detailWindow: MainWindow) name =
+        detailWindow.GetLogicalDescendants() |> Seq.pick (function
+            | :? TextBox as tb when tb.Name = name -> Some tb
+            | _ -> None)
+
+    let closing = openDetailWindow ()
+    let games = provider.GetRequiredService<IGameProcesses>() :?> UiGames
+    db.UpsertWorks [ WorkItem(Workno = "RJ-R5-WINDOW") ]
+    launcher.ConfirmAndLaunch("RJ-R5-WINDOW", gameExe, false, false)
+    games.Running <- true
+    settleProfile (fun () -> launcher.GetLaunchState("RJ-R5-WINDOW") = GameLaunchState.Running)
+        "R5 the lease owner observes the game while the window is open"
+    (windowBox closing "detail-notes").Text <- "save on close"
+    (windowBox closing "detail-launch-args").Text <- "--close"
+    Dispatcher.UIThread.RunJobs()
+    closing.Close()
+    assertUi closing.IsVisible "R5 window waits for freshly edited fields on the initial close"
+    settleProfile (fun () ->
+        not closing.IsVisible && (saved "B").Notes = "save on close" && (saved "B").LaunchArgs = "--close")
+        "R5 window flushes notes and launch arguments, then closes"
+    let shutdown = launcher.WaitForActiveOwnedSessionsAsync()
+    assertUi (not shutdown.IsCompleted) "R5 the owned observer survives disposal of the main window"
+    games.Running <- false
+    settleProfile (fun () -> shutdown.IsCompletedSuccessfully && launcher.GetLaunchState("RJ-R5-WINDOW") = GameLaunchState.Idle)
+        "R5 the post-window wait completes after the owned game exits"
+
+    command.CommandText <- "CREATE TRIGGER r5_reject_note BEFORE UPDATE OF notes ON works BEGIN SELECT RAISE(ABORT, 'fixture'); END"
+    command.ExecuteNonQuery() |> ignore
+    let retry = openDetailWindow ()
+    (windowBox retry "detail-notes").Text <- "retry window close"
+    Dispatcher.UIThread.RunJobs()
+    retry.Close()
+    let closeError () =
+        retry.GetLogicalDescendants() |> Seq.exists (function
+            | :? TextBlock as label -> label.Text = Localization.t "detail.notesSaveFailed"
+            | _ -> false)
+    settleProfile (fun () ->
+        retry.IsVisible && closeError () && (windowBox retry "detail-notes").Text = "retry window close" &&
+        (saved "B").Notes = "save on close")
+        "R5 a rejected close save keeps the window open with the draft and localized error"
+    command.CommandText <- "DROP TRIGGER r5_reject_note"
+    command.ExecuteNonQuery() |> ignore
+    retry.Close()
+    settleProfile (fun () -> not retry.IsVisible && (saved "B").Notes = "retry window close")
+        "R5 closing again retries and saves the draft"
+
+    let deletedShelf = library.CreateCollection("Concurrently deleted")
+    let deletedShelfBox () =
+        (byName "detail-collections").GetLogicalDescendants() |> Seq.pick (function
+            | :? CheckBox as cb when string cb.Content = "Concurrently deleted" -> Some cb
+            | _ -> None)
+    Services.pendingPlayWorkno <- Some(id "B")
+    window.Content <- Views.MainView.view ()
+    pump ()
+    command.CommandText <- "CREATE TRIGGER r5_reject_shelf BEFORE INSERT ON work_collections BEGIN SELECT RAISE(ABORT, 'fixture'); END"
+    command.ExecuteNonQuery() |> ignore
+    userToggle (deletedShelfBox ())
+    press "nav.downloads"
+    settleProfile (fun () ->
+        notesExist () && (deletedShelfBox ()).IsChecked = Nullable true &&
+        textExists ((=) (Localization.t "collections.saveFailed")) && not ((saved "B").CollectionIds |> Seq.contains deletedShelf))
+        "R5 a SQLite shelf write failure keeps Detail open with the pending assignment"
+    command.CommandText <- "DROP TRIGGER r5_reject_shelf"
+    command.ExecuteNonQuery() |> ignore
+
+    use deleting = writer.BeginTransaction()
+    use delete = writer.CreateCommand()
+    delete.Transaction <- deleting
+    delete.CommandText <- "DELETE FROM collections WHERE id=$id"
+    delete.Parameters.AddWithValue("$id", deletedShelf) |> ignore
+    delete.ExecuteNonQuery() |> ignore
+    (note ()).Text <- "saved alongside a deleted shelf"
+    Dispatcher.UIThread.RunJobs()
+    press "nav.downloads"
+    Dispatcher.UIThread.RunJobs()
+    assertUi (notesExist ()) "R5 sidebar waits for the queued edits while another client deletes the shelf"
+    deleting.Commit()
+    settleProfile (fun () ->
+        not (notesExist ()) && (saved "B").Notes = "saved alongside a deleted shelf" &&
+        (library.Collections |> Seq.forall (fun shelf -> shelf.Id <> deletedShelf)))
+        "R5 sidebar discards the obsolete assignment, refreshes shelves and saves the note"
+
+    settings.Update(fun s -> s.LibraryPageSize <- 20; s.ViewMode <- LibraryViewMode.List)
+    window.Content <- Views.MainView.view ()
+    pump ()
+    (navSearchBox ()).Text <- "WORK-R5-"
+    pump ()
+    let ordered () = rowsIn fixture |> List.map fst
+    let expected = List.map id
+    for mode in [ "library.mode.list"; "library.mode.grid"; "library.mode.hybrid" ] do
+        click (byLabel mode)
+        for sort, ascending, descending in
+            [ "library.col.lastPlayed", [ "E"; "B"; "C"; "D"; "A"; "F" ], [ "C"; "D"; "B"; "E"; "A"; "F" ]
+              "library.col.playtime", [ "B"; "C"; "D"; "E"; "A"; "F" ], [ "E"; "C"; "D"; "B"; "A"; "F" ] ] do
+            let label = Localization.t sort
+            (comboContaining label).SelectedItem <- label
+            pump ()
+            click (byLabel "library.sort.asc")
+            assertUi (ordered () = expected ascending) ("R5 ascending " + sort + " in " + mode)
+            click (byLabel "library.sort.desc")
+            assertUi (ordered () = expected descending) ("R5 descending " + sort + " in " + mode)
+
+    click (byLabel "library.mode.list")
+    library.SetWorkCollection(id "B", shelfId, true)
+    library.SetWorkCollection(id "C", shelfId, true)
+    library.CreateCollection "Middle" |> ignore
+    ensureFiltersOpen ()
+    (statusFilter ()).SelectedIndex <- 1
+    pump ()
+    assertUi (ordered () |> List.contains (id "B") |> not) "R5 explicit unset status differs from All"
+    (statusFilter ()).SelectedIndex <- 2
+    (shelfFilter ()).SelectedIndex <- 1
+    pump ()
+    assertUi (ordered () = [ id "B" ] && string (byLabel "library.filters").Content = Fmt.fmt1 (Localization.t "library.filters.count") 2)
+        "R5 status and shelf filters intersect and count once each"
+    let filteredRow = descendants () |> List.pick (function :? Border as b when b.Classes.Contains("work") -> Some b | _ -> None)
+    filteredRow.Focus(NavigationMethod.Tab) |> ignore
+    window.KeyPress(Key.Enter, RawInputModifiers.None, PhysicalKey.Enter, "\r")
+    window.KeyRelease(Key.Enter, RawInputModifiers.None, PhysicalKey.Enter, "\r")
+    pump ()
+    click (byLabel "common.back")
+    assertUi (ordered () = [ id "B" ] && (statusFilter ()).SelectedIndex = 2 && string (shelfFilter ()).SelectedItem = "Backlog")
+        "R5 both filters survive Details navigation"
+    editBox "library-collection-name" "Middle"
+    click (buttonByName "library-rename-collection")
+    settleProfile (fun () -> textExists ((=) (Localization.t "collections.duplicateName"))) "R5 shelf editor shows duplicate-name validation"
+    editBox "library-collection-name" "Z backlog"
+    click (buttonByName "library-rename-collection")
+    settleProfile (fun () ->
+        string (shelfFilter ()).SelectedItem = "Z backlog" && ordered () = [ id "B" ] &&
+        (library.Collections |> Seq.exists (fun shelf -> shelf.Id = shelfId && shelf.Name = "Z backlog")))
+        "R5 rename reorders the choices and retains the selected shelf ID"
+    click (buttonByName "library-delete-collection")
+    settleProfile (fun () -> (shelfFilter ()).SelectedIndex = 0 && string (byLabel "library.filters").Content = Fmt.fmt1 (Localization.t "library.filters.count") 1)
+        "R5 deleting the selected shelf clears its filter"
+    click (byLabel "library.filters.reset")
+    assertUi ((statusFilter ()).SelectedIndex = 0 && (shelfFilter ()).SelectedIndex = 0) "R5 Reset clears both filters"
+    (navSearchBox ()).Text <- ""
+    pump ()
+    let pageCount matches =
+        let count = library.Works |> Seq.filter (fun work -> not work.IsHidden && matches work) |> Seq.length
+        (count + 19) / 20
+    let allPages = pageCount (fun _ -> true)
+    let unsetPages = pageCount (fun work -> work.PlayStatus = PlayStatus.None)
+    click (byLabel "library.next")
+    assertUi (hasPageLabel 2 allPages) "R5 pagination fixture starts on page two"
+    (statusFilter ()).SelectedIndex <- 1
+    pump ()
+    assertUi (unsetPages >= 2 && hasPageLabel 1 unsetPages) "R5 changing status resets the page even when page two still exists"
+    (statusFilter ()).SelectedIndex <- 0
+    pump ()
+    editBox "library-collection-name" " "
+    click (buttonByName "library-create-collection")
+    settleProfile (fun () -> textExists ((=) (Localization.t "collections.emptyName"))) "R5 shelf editor shows empty-name validation"
+    editBox "library-collection-name" "New shelf"
+    click (buttonByName "library-create-collection")
+    settleProfile (fun () -> library.Collections |> Seq.exists (fun shelf -> shelf.Name = "New shelf")) "R5 Library creates a shelf"
+    window.Width <- 960.0
+    for locale in [ "ja"; "zh-TW" ] do
+        Localization.globalI18n.Load(locale, Path.GetFullPath "locales")
+        window.Content <- Views.MainView.view ()
+        pump ()
+        ensureFiltersOpen ()
+        let controls =
+            [ "library-play-status-filter"; "library-collection-filter"; "library-collection-name"
+              "library-create-collection"; "library-rename-collection"; "library-delete-collection" ]
+        assertUi (controls |> List.forall (fun name ->
+            let control = byName name
+            let position = control.TranslatePoint(Point(0.0, 0.0), window)
+            position.HasValue && position.Value.X >= 176.0 && position.Value.X + control.Bounds.Width <= 960.0 &&
+            position.Value.Y >= 0.0 && position.Value.Y + control.Bounds.Height <= window.Bounds.Height &&
+            control.Bounds.Width > 0.0 && control.Bounds.Height > 0.0))
+            ("R5 advanced controls fit at 960px in " + locale)
+    Localization.globalI18n.Load("ja", Path.GetFullPath "locales")
+
+    let sql statement =
+        command.CommandText <- statement
+        command.ExecuteNonQuery() |> ignore
+    let withShelfLock check =
+        sql "BEGIN IMMEDIATE"
+        try check ()
+        finally sql "ROLLBACK"
+    let submit (button: Button) = button.RaiseEvent(RoutedEventArgs(Button.ClickEvent))
+    let addShelf (target: MainWindow) name =
+        (windowBox target "detail-new-collection").Text <- name
+        Dispatcher.UIThread.RunJobs()
+        target.GetLogicalDescendants() |> Seq.pick (function
+            | :? Button as b when b.Name = "detail-create-collection" -> Some b
+            | _ -> None) |> submit
+    let assigned name =
+        db.GetAllCollections() |> Seq.exists (fun shelf ->
+            shelf.Name = name && ((saved "B").CollectionIds |> Seq.contains shelf.Id))
+    let shelfClose = openDetailWindow ()
+    withShelfLock (fun () ->
+        addShelf shelfClose "Close shelf"
+        shelfClose.Close()
+        pump ()
+        assertUi (shelfClose.IsVisible && not (assigned "Close shelf"))
+            "R5 Detail close waits for a submitted shelf behind a SQLite write lock")
+    settleProfile (fun () -> not shelfClose.IsVisible && assigned "Close shelf")
+        "R5 Detail close resumes after the shelf and membership commit"
+
+    sql "CREATE TRIGGER r5_reject_create BEFORE INSERT ON work_collections BEGIN SELECT RAISE(ABORT, 'fixture'); END"
+    let shelfRetry = openDetailWindow ()
+    withShelfLock (fun () ->
+        addShelf shelfRetry "Retry shelf"
+        shelfRetry.Close()
+        pump ()
+        assertUi shelfRetry.IsVisible "R5 Detail stays open while the pending shelf write is blocked")
+    settleProfile (fun () ->
+        shelfRetry.IsVisible && (windowBox shelfRetry "detail-new-collection").Text = "Retry shelf" &&
+        (shelfRetry.GetLogicalDescendants() |> Seq.exists (function
+            | :? TextBlock as label -> label.Text = Localization.t "collections.saveFailed"
+            | _ -> false)) &&
+        (db.GetAllCollections() |> Seq.forall (fun shelf -> shelf.Name <> "Retry shelf")))
+        "R5 rejected Detail Add cancels close and shows a localized error without creating the shelf"
+    sql "DROP TRIGGER r5_reject_create"
+    addShelf shelfRetry "Retry shelf"
+    shelfRetry.Close()
+    settleProfile (fun () -> not shelfRetry.IsVisible && assigned "Retry shelf")
+        "R5 retrying Detail Add commits the shelf and membership before close"
+
+    window.Content <- Views.MainView.view ()
+    pump ()
+    ensureFiltersOpen ()
+    let retryShelf = library.Collections |> Seq.find (fun shelf -> shelf.Name = "Retry shelf")
+    let shelfHasName name =
+        db.GetAllCollections() |> Seq.exists (fun shelf -> shelf.Id = retryShelf.Id && shelf.Name = name)
+    let filter = shelfFilter ()
+    filter.SelectedItem <- filter.Items |> Seq.find (fun item -> string item = retryShelf.Name)
+    pump ()
+    sql "CREATE TRIGGER r5_reject_rename BEFORE UPDATE OF name ON collections BEGIN SELECT RAISE(ABORT, 'fixture'); END"
+    editBox "library-collection-name" "Renamed shelf"
+    withShelfLock (fun () ->
+        submit (buttonByName "library-rename-collection")
+        press "library.filters"
+        press "nav.downloads"
+        pump ()
+        assertUi (not (filtersOpen ()) && (byLabel "library.filters").IsVisible && shelfHasName "Retry shelf")
+            "R5 sidebar navigation waits for a submitted Library rename behind a SQLite write lock")
+    settleProfile (fun () ->
+        filtersOpen () &&
+        (descendants () |> List.exists (function
+            | :? TextBlock as error -> error.IsEffectivelyVisible && error.Text = Localization.t "collections.saveFailed"
+            | _ -> false)) &&
+        (let draft = textBoxByName "library-collection-name"
+         draft.IsEffectivelyVisible && draft.Text = "Renamed shelf") &&
+        shelfHasName "Retry shelf")
+        "R5 rejected Library rename cancels navigation and reopens advanced filters with the localized error and draft"
+    sql "DROP TRIGGER r5_reject_rename"
+    submit (buttonByName "library-rename-collection")
+    press "nav.downloads"
+    settleProfile (fun () -> not (filtersOpen ()) && shelfHasName "Renamed shelf")
+        "R5 retrying Library rename commits before sidebar navigation"
+
+checkPersonalMetadataUi ()
 
 Dialogs.setDefaultOwner None
 Dialogs.pickFolderOverride <- None

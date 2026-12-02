@@ -3,6 +3,8 @@ module DlsiteClient.App.Localization
 open System
 open System.Collections.Generic
 open System.IO
+open System.Globalization
+open DlsiteClient.Core.Models
 open System.Text.Json
 
 type I18n() =
@@ -53,6 +55,7 @@ let launchErrorText key line = if line > 0 then tf key [| box line |] else t key
 
 let errorText (ex: exn) =
     match ex with
+    | :? WorkMetadataException as validation -> t validation.ErrorKey
     | :? DlsiteClient.Platform.LaunchConfigurationException as config ->
         launchErrorText config.ErrorKey config.Line
     | _ ->
@@ -60,3 +63,30 @@ let errorText (ex: exn) =
         | "secret-service-unavailable" -> t "auth.secretServiceUnavailable"
         | "steam-runtime-missing" -> t "launcher.steamRuntimeMissing"
         | message -> message
+
+
+let uiCulture () =
+    match globalI18n.Locale with
+    | "zh-TW" | "zh_TW" | "zh-Hant" -> CultureInfo.GetCultureInfo "zh-TW"
+    | _ -> CultureInfo.GetCultureInfo "ja-JP"
+
+let playStatuses =
+    [ PlayStatus.None, "playStatus.none"
+      PlayStatus.Playing, "playStatus.playing"
+      PlayStatus.Completed, "playStatus.completed"
+      PlayStatus.OnHold, "playStatus.onHold" ]
+
+let playtimeText (work: WorkItem) =
+    if not work.LastPlayedAt.HasValue then "-"
+    elif work.PlaySeconds < 60L then t "playtime.lessThanMinute"
+    elif work.PlaySeconds < 3600L then tf "playtime.minutes" [| box (work.PlaySeconds / 60L) |]
+    else tf "playtime.hoursMinutes" [| box (work.PlaySeconds / 3600L); box (work.PlaySeconds / 60L % 60L) |]
+
+let lastPlayedText (work: WorkItem) =
+    if work.LastPlayedAt.HasValue then work.LastPlayedAt.Value.ToLocalTime().ToString("g", uiCulture ())
+    else "-"
+
+let metadataError fallback (ex: exn) =
+    match ex with
+    | :? WorkMetadataException as validation -> t validation.ErrorKey
+    | _ -> t fallback

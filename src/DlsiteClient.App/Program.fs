@@ -59,6 +59,7 @@ module Program =
             svc.Settings.FlushAsync().GetAwaiter().GetResult()
         with ex ->
             Debug.WriteLine("Settings save failed: " + ex.Message)
+        svc.Launcher.WaitForActiveOwnedSessionsAsync().GetAwaiter().GetResult()
         exitCode
 
     // WebView2 needs STA on Windows. Harmless on Linux.
