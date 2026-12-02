@@ -29,8 +29,8 @@ jobs:
           global-json-file: global.json
       - name: Check SDK
         run: |
-          $dotnet = (Get-Command dotnet -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
-          if (-not $dotnet) { throw 'Could not locate dotnet on PATH' }
+          $dotnet = (Get-Command dotnet.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+          if (-not $dotnet) { throw 'Could not locate dotnet.exe on PATH' }
           $sdkVersion = ([string](& $dotnet --version | Select-Object -Last 1)).Trim()
           if ($LASTEXITCODE -ne 0 -or -not $sdkVersion) { throw 'Could not select the SDK from global.json' }
           Write-Host $sdkVersion

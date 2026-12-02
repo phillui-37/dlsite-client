@@ -129,6 +129,8 @@ class SdkContracts(unittest.TestCase):
     def test_windows_ci_check_sdk_script_behavior(self):
         pwsh = shutil.which("pwsh")
         self.assertIsNotNone(pwsh, "pwsh is required on Windows to run the Check SDK contract")
+        winps = shutil.which("powershell.exe")
+        self.assertIsNotNone(winps, "powershell.exe is required on Windows to compile the dotnet.exe test stub")
         workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         windows_job = workflow.split("\n  windows:\n", 1)[1].split("\n  linux:\n", 1)[0]
         check_sdk_script = self._extract_windows_check_sdk(windows_job).split("        run: |\n", 1)[1]
@@ -140,25 +142,49 @@ class SdkContracts(unittest.TestCase):
             dotnet_root = tmp_path / "dotnet"
             expected_sdks = dotnet_root / "sdk" / rolled_version / "Sdks"
             expected_sdks.mkdir(parents=True)
-            stub = dotnet_root / "dotnet.cmd"
-            ok_stub = (
-                f"@echo off\r\n"
-                f'if "%~1"=="--version" if "%~2"=="" (echo {rolled_version}& exit /b 0)\r\n'
-                f"exit /b 1\r\n"
+            stub_cs = tmp_path / "dotnet_stub.cs"
+            stub_cs.write_text(
+                "using System;\n"
+                "class Program {\n"
+                "  static int Main(string[] args) {\n"
+                '    if (args.Length == 1 && args[0] == "--version") {\n'
+                '      Console.WriteLine(Environment.GetEnvironmentVariable("STUB_SDK_VERSION"));\n'
+                '      return int.Parse(Environment.GetEnvironmentVariable("STUB_EXIT_CODE") ?? "0");\n'
+                "    }\n"
+                "    return 1;\n"
+                "  }\n"
+                "}\n",
+                encoding="utf-8",
             )
-            stub.write_text(ok_stub, encoding="ascii")
+            stub_exe = dotnet_root / "dotnet.exe"
+            stub_cs_ps = str(stub_cs).replace("'", "''")
+            stub_exe_ps = str(stub_exe).replace("'", "''")
+            compile_res = subprocess.run(
+                [
+                    winps,
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-Command",
+                    f"Add-Type -Path '{stub_cs_ps}' -OutputType ConsoleApplication -OutputAssembly '{stub_exe_ps}'",
+                ],
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(0, compile_res.returncode, compile_res.stderr + compile_res.stdout)
             github_env = tmp_path / "github.env"
             github_env.write_text("", encoding="utf-8")
             script_file = tmp_path / "check_sdk.ps1"
             script_file.write_text(check_sdk_script, encoding="utf-8")
 
-            # Point DOTNET_ROOT to a decoy dir to prove paths derive from the resolved dotnet binary.
+            # Point DOTNET_ROOT to a decoy dir to prove paths derive from the resolved dotnet.exe binary.
             decoy_root = tmp_path / "decoy-dotnet"
             (decoy_root / "sdk" / rolled_version / "Sdks").mkdir(parents=True)
             env = os.environ.copy()
             env["DOTNET_ROOT"] = str(decoy_root)
             env["GITHUB_ENV"] = str(github_env)
             env["MSBuildSDKsPath"] = str(tmp_path / "stale-10-sdks")
+            env["STUB_SDK_VERSION"] = rolled_version
+            env["STUB_EXIT_CODE"] = "0"
             env["PATH"] = f"{dotnet_root};{env.get('PATH', '')}"
 
             res = subprocess.run(
@@ -185,7 +211,7 @@ class SdkContracts(unittest.TestCase):
                 self.assertTrue(Path(values[0]).samefile(expected_dir))
 
             # Non-zero exit code from dotnet --version must fail even when Sdks exists.
-            stub.write_text(f"@echo off\r\necho {rolled_version}\r\nexit /b 1\r\n", encoding="ascii")
+            env["STUB_EXIT_CODE"] = "1"
             github_env.write_text("", encoding="utf-8")
             failed_cmd = subprocess.run(
                 [pwsh, "-NoLogo", "-NoProfile", "-File", str(script_file)],
@@ -197,7 +223,7 @@ class SdkContracts(unittest.TestCase):
             self.assertEqual("", github_env.read_text(encoding="utf-8").strip())
 
             # Missing Sdks directory must fail before exporting.
-            stub.write_text(ok_stub, encoding="ascii")
+            env["STUB_EXIT_CODE"] = "0"
             shutil.rmtree(expected_sdks)
             github_env.write_text("", encoding="utf-8")
             bad = subprocess.run(
