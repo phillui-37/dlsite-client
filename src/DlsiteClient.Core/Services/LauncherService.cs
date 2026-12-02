@@ -14,16 +14,19 @@ public sealed class LauncherService
     private readonly IProcessLocale _process;
     private readonly ILogger<LauncherService> _logger;
     private readonly IGameProcesses _games;
+    private readonly SettingsService? _settings;
     private readonly object _launchGate = new();
     private readonly ConcurrentDictionary<string, GameLaunchState> _states = new();
-    private readonly ConcurrentDictionary<string, string> _errors = new();
+    private readonly ConcurrentDictionary<string, LaunchProfileError> _errors = new();
     public event Action? Changed;
     public TimeSpan StartTimeout { get; init; } = TimeSpan.FromMinutes(3);
     public TimeSpan PollInterval { get; init; } = TimeSpan.FromMilliseconds(500);
     public string LaunchLockDirectory { get; init; } = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData, Environment.SpecialFolderOption.DoNotVerify), "dlsite-client", "launch-locks");
     public GameLaunchState GetLaunchState(string workno) => _states.GetValueOrDefault(workno);
-    public string GetLaunchError(string workno) => _errors.GetValueOrDefault(workno) ?? "launcher.startFailed";
+    public string GetLaunchError(string workno) => _errors.GetValueOrDefault(workno).Key ?? "launcher.startFailed";
+    public int GetLaunchErrorLine(string workno) => _errors.GetValueOrDefault(workno).Line;
+    public IReadOnlyList<CompatibilityTool> DiscoverCompatibilityTools() => _process.DiscoverCompatibilityTools();
     public bool TryBeginPreparation(string workno)
     {
         lock (_launchGate)
@@ -49,12 +52,13 @@ public sealed class LauncherService
         "crashpad_handler.exe", "uninstall.exe", "unins000.exe"
     };
 
-    public LauncherService(LibraryDatabase db, IProcessLocale process, ILogger<LauncherService> logger, IGameProcesses? games = null)
+    public LauncherService(LibraryDatabase db, IProcessLocale process, ILogger<LauncherService> logger, IGameProcesses? games = null, SettingsService? settings = null)
     {
         _db = db;
         _process = process;
         _logger = logger;
         _games = games ?? new GameProcesses();
+        _settings = settings;
     }
 
     public IReadOnlyList<string> FindExecutables(string installPath)
@@ -93,16 +97,16 @@ public sealed class LauncherService
 
     public LaunchDecision PrepareLaunch(string workno)
     {
-        var work = _db.GetWork(workno) ?? throw new InvalidOperationException("Work not found");
+        var work = _db.GetWork(workno) ?? throw new LaunchConfigurationException("launcher.workNotFound");
         if (string.IsNullOrEmpty(work.InstallPath) || !Directory.Exists(work.InstallPath))
-            throw new InvalidOperationException("Not installed");
+            throw new LaunchConfigurationException("launcher.installMissing");
 
         if (!string.IsNullOrEmpty(work.SelectedExe) && File.Exists(work.SelectedExe))
             return LaunchDecision.Ready(work.SelectedExe, work.InstallPath, work.UseJapanLocale);
 
         var exes = FindExecutables(work.InstallPath);
         if (exes.Count == 0)
-            throw new InvalidOperationException("No executable found");
+            throw new LaunchConfigurationException("launcher.noExecutable");
 
         if (exes.Count == 1)
             return LaunchDecision.Ready(exes[0], work.InstallPath, work.UseJapanLocale);
@@ -113,10 +117,11 @@ public sealed class LauncherService
     public void ConfirmAndLaunch(string workno, string exePath, bool always, bool useJapanLocale)
     {
         try { ConfirmAndLaunchCore(workno, exePath, always, useJapanLocale); }
-        catch
+        catch (Exception ex)
         {
+            _errors[workno] = ex is LaunchConfigurationException config
+                ? new(config.ErrorKey, config.Line) : new("launcher.startFailed");
             _states[workno] = GameLaunchState.Failed;
-            _errors[workno] = "launcher.startFailed";
             Changed?.Invoke();
             throw;
         }
@@ -141,9 +146,9 @@ public sealed class LauncherService
             }
             _errors.TryRemove(workno, out _);
             _states[workno] = alreadyRunning ? GameLaunchState.Running : GameLaunchState.Starting;
-            Changed?.Invoke();
             try
             {
+                Changed?.Invoke();
                 if (!alreadyRunning && !anotherLaunch)
                     StartGame(workno, exePath, always, useJapanLocale);
                 _ = Task.Run(() => ObserveLaunchAsync(workno, exePath, lease));
@@ -151,9 +156,6 @@ public sealed class LauncherService
             catch
             {
                 lease?.Dispose();
-                _states[workno] = GameLaunchState.Failed;
-                _errors[workno] = "launcher.startFailed";
-                Changed?.Invoke();
                 throw;
             }
         }
@@ -161,16 +163,28 @@ public sealed class LauncherService
 
     private void StartGame(string workno, string exePath, bool always, bool useJapanLocale)
     {
-        var work = _db.GetWork(workno) ?? throw new InvalidOperationException("Work not found");
-        // Persist when asked, or remember first successful choice so protocol launches work next time.
-        if (always || string.IsNullOrEmpty(work.SelectedExe))
-            _db.SetSelectedExe(workno, exePath, useJapanLocale);
-        else
-            _db.SetSelectedExe(workno, work.SelectedExe, useJapanLocale);
+        var work = _db.GetWork(workno) ?? throw new LaunchConfigurationException("launcher.workNotFound");
+        if (!LaunchProfileParser.TryParseArgs(work.LaunchArgs, out var args, out var argsError))
+            throw new LaunchConfigurationException(argsError.Key);
+        var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        if (!LaunchProfileParser.TryParseEnv(work.LaunchEnv, comparer, out var env, out var envError))
+            throw new LaunchConfigurationException(envError.Key, envError.Line);
 
+        var settings = _settings?.Current;
+        var options = new GameLaunchOptions
+        {
+            WorkProtonPath = work.ProtonPath,
+            GlobalProtonPath = settings?.ProtonPath,
+            Args = args,
+            EnvOverrides = env,
+            JapanLocale = useJapanLocale,
+            UseLocaleEmulator = work.UseLocaleEmulator,
+            LocaleEmulatorPath = settings?.LocaleEmulatorPath
+        };
         var wd = Path.GetDirectoryName(exePath) ?? work.InstallPath!;
         _logger.LogInformation("Launching {Exe} for {Workno}", exePath, workno);
-        _process.StartWithLocale(exePath, wd, null, useJapanLocale);
+        _db.SetSelectedExe(workno, always || string.IsNullOrEmpty(work.SelectedExe) ? exePath : work.SelectedExe, useJapanLocale);
+        using var process = _process.StartWithLocale(exePath, wd, options);
     }
 
     private async Task ObserveLaunchAsync(string workno, string exePath, FileStream? lease)
@@ -182,9 +196,9 @@ public sealed class LauncherService
             {
                 if (timer.Elapsed >= StartTimeout)
                 {
+                    lease?.Dispose();
+                    _errors[workno] = new("launcher.startTimeout");
                     _states[workno] = GameLaunchState.Failed;
-                    _errors[workno] = "launcher.startTimeout";
-                    Changed?.Invoke();
                     return;
                 }
                 await Task.Delay(PollInterval).ConfigureAwait(false);
@@ -198,8 +212,9 @@ public sealed class LauncherService
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Launch monitor failed for {Workno}", workno);
+            lease?.Dispose();
+            _errors[workno] = new("launcher.startFailed");
             _states[workno] = GameLaunchState.Failed;
-            _errors[workno] = "launcher.startFailed";
         }
         finally
         {
@@ -225,7 +240,9 @@ public sealed class LauncherService
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Protocol launch failed for {Workno}", workno);
-            return ProtocolLaunchResult.Failed(ex.Message);
+            return ex is LaunchConfigurationException config
+                ? ProtocolLaunchResult.Failed(config.ErrorKey, config.Line)
+                : ProtocolLaunchResult.Failed("launcher.startFailed");
         }
     }
 }
@@ -240,12 +257,13 @@ public enum ProtocolLaunchKind
 public readonly struct ProtocolLaunchResult
 {
     public ProtocolLaunchKind Kind { get; init; }
-    public string? Error { get; init; }
+    public string? ErrorKey { get; init; }
+    public int ErrorLine { get; init; }
 
     public static ProtocolLaunchResult Launched => new() { Kind = ProtocolLaunchKind.Launched };
     public static ProtocolLaunchResult NeedsChoice => new() { Kind = ProtocolLaunchKind.NeedsChoice };
-    public static ProtocolLaunchResult Failed(string error) =>
-        new() { Kind = ProtocolLaunchKind.Failed, Error = error };
+    public static ProtocolLaunchResult Failed(string key, int line = 0) =>
+        new() { Kind = ProtocolLaunchKind.Failed, ErrorKey = key, ErrorLine = line };
 }
 
 public sealed class LaunchDecision

@@ -3,6 +3,9 @@ module DlsiteClient.App.Views.SettingsView
 open System
 open System.Globalization
 open System.Runtime.InteropServices
+open System.Threading
+open System.Threading.Tasks
+open Avalonia.Platform.Storage
 open Avalonia.Controls
 open Avalonia.Layout
 open Avalonia.Media
@@ -19,6 +22,15 @@ open DlsiteClient.App.Services
 open DlsiteClient.App.Palette
 open DlsiteClient.App.UiAsync
 open DlsiteClient.Platform
+
+let mutable internal PlatformOverride: (bool * bool) option = None
+let mutable internal FilePickerOverride: (string -> string -> Task<string option>) option = None
+let mutable internal FolderPickerOverride: (string -> string -> Task<string option>) option = None
+
+let private pickSettingsFolder source title initial =
+    match FolderPickerOverride with
+    | Some picker -> picker title initial
+    | None -> pickFolderAsync source title initial
 
 let private colorOutline = Outline
 let private colorOnSurfaceVariant = InkMuted
@@ -124,6 +136,14 @@ let private validateProxyUrl (raw: string) : Result<string, string> =
     else
         Result.Error (t "settings.validation.proxyUrl")
 
+// The settings service is shared across page instances. Keep submissions ordered
+// across navigation, including a picker callback that completes after disposal.
+let private leRevision = ref 0
+let private lePickerGeneration = ref 0
+let private leSaveQueue = ref Task.CompletedTask
+
+let flushPendingLocaleEmulator () = leSaveQueue.Value
+
 let view () =
     Component(fun ctx ->
         let svc = get ()
@@ -139,6 +159,12 @@ let view () =
         let proxyMode = ctx.useState s0.ProxyMode
         let proxyUrl = ctx.useState (if isNull s0.ProxyUrl then "" else s0.ProxyUrl)
         let protonPath = ctx.useState (if isNull s0.ProtonPath then "" else s0.ProtonPath)
+        let lePath = ctx.useState (Option.ofObj s0.LocaleEmulatorPath |> Option.defaultValue "")
+        let leError = ctx.useState ""
+        let leEdited = (ctx.useState (ref false)).Current
+        let observedLe = (ctx.useState (ref lePath.Current)).Current
+        let isDisposed = (ctx.useState (ref false)).Current
+        let pendingLe = (ctx.useState (ref (None: (unit -> unit) option))).Current
         let startLogin = ctx.useState s0.StartOnLogin
         let status = ctx.useState ""
         let sidInput = ctx.useState ""
@@ -157,19 +183,74 @@ let view () =
         let debouncer = debouncerState.Current.Value
         ctx.useEffect (
             (fun () ->
+                let refreshLe () =
+                    postUi (fun () ->
+                        if not isDisposed.Value then
+                            let path = Option.ofObj svc.Settings.Current.LocaleEmulatorPath |> Option.defaultValue ""
+                            if path <> observedLe.Value then
+                                observedLe.Value <- path
+                                if not leEdited.Value then
+                                    lePath.Set path
+                                    leError.Set "")
+                svc.Settings.add_Changed refreshLe
+                refreshLe ()
                 { new IDisposable with
                     member _.Dispose() =
-                        if debouncerState.Current.IsValueCreated then
-                            debouncerState.Current.Value.Dispose() }),
+                        isDisposed.Value <- true
+                        svc.Settings.remove_Changed refreshLe
+                        debouncer.Dispose()
+                        pendingLe.Value |> Option.iter (fun submit -> submit ()) }),
             [ EffectTrigger.AfterInit ])
 
         let onLinux = RuntimeInformation.IsOSPlatform OSPlatform.Linux
+        let onWindows = RuntimeInformation.IsOSPlatform OSPlatform.Windows
+        let showWindows, showLinux = defaultArg PlatformOverride (onWindows, onLinux)
 
         let persist (mutate: DlsiteClient.Core.Models.AppSettings -> unit) =
-            svc.Settings.Update mutate
+            runAsyncUnit
+                (fun () -> svc.Settings.QueueUpdate mutate)
+                (fun () -> if not isDisposed.Value then status.Set (t "settings.applied"))
+                (fun ex -> if not isDisposed.Value then status.Set (errorText ex))
 
         let errMsg (ex: exn) =
             if svc.Auth.NeedsRelogin then t "auth.sessionExpired" else errorText ex
+
+        let editLocaleEmulator (raw: string) immediate =
+            let raw = Option.ofObj raw |> Option.defaultValue ""
+            if not isDisposed.Value then
+                leEdited.Value <- true
+                lePath.Set raw
+                leError.Set ""
+            let version = Interlocked.Increment(&leRevision.contents)
+            let isLatest () = Volatile.Read(&leRevision.contents) = version
+            let showError key =
+                if not isDisposed.Value && isLatest () then leError.Set key
+            let submit () =
+                pendingLe.Value <- None
+                let path = raw.Trim()
+                let previous = leSaveQueue.Value
+                let saved =
+                    Task.Run<string>(Func<Task<string>>(fun () ->
+                        task {
+                            // A failed write must not prevent the next submission.
+                            try do! previous with _ -> ()
+                            if not (isLatest ()) then return ""
+                            elif not (LaunchProfileParser.ValidateLocaleEmulatorPath path) then
+                                return "launcher.localeEmulatorInvalid"
+                            else
+                                if isLatest () then
+                                    do! svc.Settings.QueueUpdate(fun s ->
+                                        if isLatest () then
+                                            s.LocaleEmulatorPath <- if path = "" then null else path)
+                                return ""
+                        }))
+                leSaveQueue.Value <- saved
+                runAsync (fun () -> saved) showError (fun _ -> showError "launchProfile.saveFailed")
+            debouncer.Cancel "localeEmulatorPath"
+            if immediate then submit ()
+            else
+                pendingLe.Value <- Some submit
+                debouncer.Schedule("localeEmulatorPath", submit)
 
         let applyLib (path: string) =
             persist (fun s -> s.LibraryDirectory <- path)
@@ -215,8 +296,6 @@ let view () =
                 match validateRate rate.Current with Result.Error e -> rateErr.Set e | Result.Ok _ -> rateErr.Set ""
             if proxyMode.Current = "custom" && not (String.IsNullOrEmpty proxyErr.Current) then
                 match validateProxyUrl proxyUrl.Current with Result.Error e -> proxyErr.Set e | Result.Ok _ -> proxyErr.Set ""
-            status.Set (t "settings.applied")
-
         let syncAfterLogin () =
             busy.Set true
             status.Set (t "auth.syncing")
@@ -357,7 +436,7 @@ let view () =
                                     Button.content (t "settings.change")
                                     Button.onClick (fun e ->
                                         runAsync
-                                            (fun () -> pickFolderAsync (Some (box e.Source)) (t "settings.libraryFolder") lib.Current)
+                                            (fun () -> pickSettingsFolder (Some (box e.Source)) (t "settings.libraryFolder") lib.Current)
                                             (fun picked ->
                                                 match picked with
                                                 | Some p ->
@@ -395,7 +474,7 @@ let view () =
                                     Button.content (t "settings.change")
                                     Button.onClick (fun e ->
                                         runAsync
-                                            (fun () -> pickFolderAsync (Some (box e.Source)) (t "settings.cacheFolder") cache.Current)
+                                            (fun () -> pickSettingsFolder (Some (box e.Source)) (t "settings.cacheFolder") cache.Current)
                                             (fun picked ->
                                                 match picked with
                                                 | Some p ->
@@ -451,7 +530,7 @@ let view () =
                     Button.horizontalAlignment HorizontalAlignment.Left
                     Button.content (t "settings.nestImportTitle")
                     Button.onClick (fun e ->
-                        svc.Settings.Update(fun s -> s.NestImportAsked <- false)
+                        persist (fun s -> s.NestImportAsked <- false)
                         maybeAskAsync svc (resolveOwner (Some (box e.Source))) (fun () ->
                             let s = svc.Settings.Current
                             debouncer.Cancel "lib"
@@ -590,6 +669,7 @@ let view () =
             sectionCard "settings.logging" [
                 settingRow "settings.logLevel" (
                     ComboBox.create [
+                        ComboBox.name "settings-log-level"
                         ComboBox.width 160.0
                         ComboBox.horizontalAlignment HorizontalAlignment.Left
                         ComboBox.dataItems (logLevels |> List.map (fun (_, key) -> t key))
@@ -623,7 +703,7 @@ let view () =
                                             Button.content (t "settings.change")
                                             Button.onClick (fun e ->
                                                 runAsync
-                                                    (fun () -> pickFolderAsync (Some (box e.Source)) (t "settings.logPath") logPath.Current)
+                                                    (fun () -> pickSettingsFolder (Some (box e.Source)) (t "settings.logPath") logPath.Current)
                                                     (fun picked ->
                                                         match picked with
                                                         | Some p ->
@@ -659,8 +739,51 @@ let view () =
                         ] :> IView))
             ]
 
+        let windowsCard =
+            if showWindows then
+                [ sectionCard "settings.windowsCompatibility" [
+                      settingRow "settings.localeEmulatorPath" (
+                          withValidation (if leError.Current = "" then "" else t leError.Current) (
+                              DockPanel.create [
+                                  DockPanel.children [
+                                      Button.create [
+                                          DockPanel.dock Dock.Right
+                                          Button.name "browse-le"
+                                          Button.content (t "launchProfile.browseFile")
+                                          Button.onClick (fun e ->
+                                              let version = Volatile.Read(&leRevision.contents)
+                                              let generation = Interlocked.Increment(&lePickerGeneration.contents)
+                                              let isCurrentPicker () =
+                                                  Volatile.Read(&lePickerGeneration.contents) = generation &&
+                                                  Volatile.Read(&leRevision.contents) = version
+                                              runAsync
+                                                  (fun () ->
+                                                      let title = t "settings.localeEmulatorPath"
+                                                      match FilePickerOverride with
+                                                      | Some picker -> picker title lePath.Current
+                                                      | None ->
+                                                          let filter = FilePickerFileType("LEProc.exe", Patterns = [ "*.exe" ])
+                                                          pickFileAsync e.Source title (Some filter))
+                                                  (fun picked ->
+                                                      if isCurrentPicker () then
+                                                          picked |> Option.iter (fun path -> editLocaleEmulator path true))
+                                                  (fun _ ->
+                                                      if not isDisposed.Value && isCurrentPicker () then
+                                                          leError.Set "launcher.localeEmulatorInvalid"))
+                                      ]
+                                      TextBox.create [
+                                          TextBox.name "settings-le-path"
+                                          TextBox.text lePath.Current
+                                          TextBox.onTextChanged (fun raw ->
+                                              if not isDisposed.Value && raw <> lePath.Current then editLocaleEmulator raw false)
+                                      ]
+                                  ]
+                              ] :> IView))
+                  ] ]
+            else []
+
         let linuxCard =
-            if onLinux then
+            if showLinux then
                 [ sectionCard "settings.linux" [
                       settingRow "settings.protonPath" (
                           TextBox.create [
@@ -679,7 +802,7 @@ let view () =
             else []
 
         let pageCards : IView list =
-            [ accountCard; environmentCard; downloadCard; loggingCard ] @ linuxCard
+            [ accountCard; environmentCard; downloadCard; loggingCard ] @ linuxCard @ windowsCard
 
         ScrollViewer.create [
             ScrollViewer.background Paper

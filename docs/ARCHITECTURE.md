@@ -23,6 +23,8 @@ Queue → Range download → cache → 7z extract → library folder
 
 SQLite under app data: purchases cache, fav/hide, install paths, exe choice, queue order, update_date.
 
+Settings changes publish in memory immediately. A single background writer saves snapshots in order through a separate SQLite connection. Shutdown drains pending settings writes.
+
 ## Secrets
 
 `__DLsite_SID` / tokens in OS credential store only.

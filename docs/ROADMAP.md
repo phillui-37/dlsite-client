@@ -27,12 +27,12 @@ Post-M6 enhancement backlog. Each item is scoped as an independent slice to upda
   - Collate title/maker sorting with `CultureInfo("ja-JP")` comparer; verify ICU data under Windows Native AOT (`TrimMode=partial`) before shipping.
 - **Verify:** Core regression tests for RJ/BJ/VJ search and kana sort order; Windows Native AOT smoke check for ICU collation.
 
-### R3. Per-game compatibility & launch profiles — `planned`
+### R3. Per-game compatibility & launch profiles — `done`
 - **Problem:** Only global `ProtonPath` and per-work soft `LANG=ja_JP.UTF-8` exist today. Different games require specific Proton builds, env overrides, or real Shift-JIS locale emulation on Windows.
 - **Scope:**
   - Extend `works` table + `DetailView` launch card with per-work:
     - Linux Proton/Wine runner override (auto-discovered Steam Proton / GE-Proton list + custom path).
-    - Custom launch arguments and environment variables (`PROTON_USE_WINED3D`, `WINEDLLOVERRIDES`, `gamescope`, etc.).
+    - Custom launch arguments and environment variables (`PROTON_USE_WINED3D`, `WINEDLLOVERRIDES`, etc.). Gamescope command-prefix wrappers are outside R3.
     - Optional Windows **Locale Emulator (`LEProc.exe`)** path setting and per-work toggle (user-installed external tool; not bundled).
 - **Verify:** Core launch-command tests for per-work runner/env/args and LEProc invocation; DetailView headless UI persistence tests.
 

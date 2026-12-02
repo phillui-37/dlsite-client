@@ -146,3 +146,21 @@ let pickFolderAsync (source: obj option) (title: string) (initialPath: string) :
                     return None
             | _ -> return None
     }
+
+
+/// Native single-file picker. Headless callers can override the picker in their view.
+let pickFileAsync (source: obj) (title: string) (fileType: FilePickerFileType option) : Task<string option> =
+    task {
+        let topLevel =
+            match source with
+            | :? Visual as v -> Option.ofObj (TopLevel.GetTopLevel v)
+            | _ -> resolveOwner (Some source) |> Option.map (fun w -> w :> TopLevel)
+        match topLevel with
+        | Some tl when tl.StorageProvider.CanOpen ->
+            let opts = FilePickerOpenOptions(Title = title, AllowMultiple = false)
+            fileType |> Option.iter (fun filter -> opts.FileTypeFilter <- [ filter ])
+            let! picked = tl.StorageProvider.OpenFilePickerAsync opts
+            if picked.Count = 0 then return None
+            else return picked.[0].TryGetLocalPath() |> Option.ofObj
+        | _ -> return None
+    }

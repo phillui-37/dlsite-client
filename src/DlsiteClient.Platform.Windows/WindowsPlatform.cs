@@ -186,29 +186,36 @@ public sealed class WindowsProtocolHandler : IProtocolHandler
     }
 }
 
-[SupportedOSPlatform("windows")]
 public sealed class WindowsProcessLocale : IProcessLocale
 {
-    public void StartWithLocale(string exePath, string workingDirectory, string? localeName, bool useJapanLocale)
+    public Process? StartWithLocale(string exePath, string workingDirectory, GameLaunchOptions options) =>
+        Process.Start(BuildStartInfo(exePath, workingDirectory, options));
+
+    public IReadOnlyList<CompatibilityTool> DiscoverCompatibilityTools() => [];
+
+    public static ProcessStartInfo BuildStartInfo(string exePath, string workingDirectory, GameLaunchOptions options)
     {
-        var psi = new ProcessStartInfo
+        var psi = new ProcessStartInfo(exePath) { WorkingDirectory = workingDirectory, UseShellExecute = false };
+        if (options.UseLocaleEmulator)
         {
-            FileName = exePath,
-            WorkingDirectory = workingDirectory,
-            UseShellExecute = false
-        };
-        if (useJapanLocale)
-        {
-            // Soft locale hint (ADR-015); full AppLocale emulation is out of scope.
-            psi.Environment["LANG"] = "ja_JP.UTF-8";
-            psi.Environment["LC_ALL"] = "ja_JP.UTF-8";
-            psi.Environment["LANGUAGE"] = "ja_JP:ja";
+            var path = options.LocaleEmulatorPath;
+            if (string.IsNullOrWhiteSpace(path))
+                throw new LaunchConfigurationException("launcher.localeEmulatorMissing");
+            if (!LaunchProfileParser.ValidateLocaleEmulatorPath(path))
+                throw new LaunchConfigurationException("launcher.localeEmulatorInvalid");
+
+            psi.FileName = path;
+            psi.ArgumentList.Add(Path.GetFullPath(exePath));
+            if (options.Args.Count > 0)
+                psi.ArgumentList.Add(LaunchProfileParser.FormatWindowsCommandLineTail(options.Args));
         }
-        else if (!string.IsNullOrWhiteSpace(localeName))
+        else
         {
-            psi.Environment["LANG"] = localeName;
+            foreach (var arg in options.Args) psi.ArgumentList.Add(arg);
         }
-        Process.Start(psi);
+
+        LaunchProfileParser.ApplyEnvironment(psi, options);
+        return psi;
     }
 }
 

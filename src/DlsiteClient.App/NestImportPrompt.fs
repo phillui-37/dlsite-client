@@ -9,7 +9,7 @@ open DlsiteClient.Platform
 
 let private tryUpdate (svc: AppServices) (mutate: DlsiteClient.Core.Models.AppSettings -> unit) =
     try
-        svc.Settings.Update(mutate)
+        svc.Settings.QueueUpdate(mutate) |> ignore
     with ex ->
         // Never kill startup on settings I/O (AOT JSON bugs, disk, etc.)
         System.Diagnostics.Debug.WriteLine("NestImport settings update failed: " + ex.Message)

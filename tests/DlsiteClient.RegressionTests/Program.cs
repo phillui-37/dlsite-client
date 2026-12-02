@@ -12,6 +12,8 @@ using DlsiteClient.Core.Services;
 using DlsiteClient.Core.Storage;
 using DlsiteClient.Platform;
 using DlsiteClient.Platform.Linux;
+using DlsiteClient.Platform.Windows;
+using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 
@@ -33,8 +35,8 @@ if (args.Length == 1 && args[0] == "--credential-lookup-probe" && OperatingSyste
 
 if (args.Length == 3 && args[0] == "--launch-probe" && OperatingSystem.IsLinux())
 {
-    new LinuxProcessLocale(() => Environment.GetEnvironmentVariable("DLSITE_TEST_PROTON"))
-        .StartWithLocale(args[1], args[2], null, true);
+    new LinuxProcessLocale()
+        .StartWithLocale(args[1], args[2], new() { GlobalProtonPath = Environment.GetEnvironmentVariable("DLSITE_TEST_PROTON"), JapanLocale = true });
     return;
 }
 
@@ -43,6 +45,300 @@ Directory.CreateDirectory(root);
 int passed = 0;
 void Check(bool ok, string label) { if (!ok) throw new Exception(label); passed++; Console.WriteLine("PASS " + label); }
 void Write(string path, string text) { Directory.CreateDirectory(Path.GetDirectoryName(path)!); File.WriteAllText(path, text); }
+await CheckLaunchProfiles(root, Check, Write);
+
+
+static async Task CheckLaunchProfiles(string root, Action<bool, string> check, Action<string, string> write)
+{
+    const string id = "RJ_PROFILE";
+    const string arguments = """--flag "two words" "" """;
+    const string environment = "EMPTY=\r\nMOD= A=B;# ";
+    var profileRoot = Path.Combine(root, "launch profiles");
+    var game = Path.Combine(profileRoot, "sample game.exe");
+    var le = Path.Combine(profileRoot, "LE tools", "leproc.EXE");
+    var wrong = Path.Combine(profileRoot, "wrong.exe");
+    write(game, "");
+    write(le, "");
+    write(wrong, "");
+    var dbPath = Path.Combine(profileRoot, "profiles.db");
+    for (var partial = 0; partial < 2; partial++)
+    {
+        var path = partial == 0 ? dbPath : Path.Combine(profileRoot, "partial.db");
+        using (var old = new SqliteConnection($"Data Source={path}"))
+        {
+            old.Open();
+            using var sql = old.CreateCommand();
+            sql.CommandText = """
+                CREATE TABLE works (
+                  workno TEXT PRIMARY KEY, work_name TEXT NOT NULL, maker_name TEXT NOT NULL,
+                  work_type TEXT NOT NULL, site_id TEXT NOT NULL, contents_file_size INTEGER NOT NULL,
+                  point INTEGER NOT NULL, regist_date TEXT, sales_date TEXT, update_date TEXT,
+                  thumb_url TEXT, main_image_url TEXT, tags_json TEXT NOT NULL DEFAULT '[]',
+                  is_favorite INTEGER NOT NULL DEFAULT 0, is_hidden INTEGER NOT NULL DEFAULT 0,
+                  is_downloaded INTEGER NOT NULL DEFAULT 0, install_path TEXT, selected_exe TEXT,
+                  use_japan_locale INTEGER NOT NULL DEFAULT 0, local_update_date TEXT,
+                  parent_workno TEXT, is_dlc INTEGER NOT NULL DEFAULT 0
+                );
+                INSERT INTO works(workno, work_name, maker_name, work_type, site_id, contents_file_size, point)
+                VALUES ('RJ_PROFILE', 'Legacy', '', '', '', 0, 0);
+                """;
+            sql.ExecuteNonQuery();
+            if (partial == 1)
+            {
+                sql.CommandText = "ALTER TABLE works ADD COLUMN launch_env TEXT; UPDATE works SET launch_env='PRE=1'";
+                sql.ExecuteNonQuery();
+            }
+        }
+        using (var migrated = new LibraryDatabase(path, NullLogger<LibraryDatabase>.Instance))
+        {
+            migrated.Initialize();
+            var work = migrated.GetWork(id)!;
+            check(work.ProtonPath is null && work.LaunchArgs is null && !work.UseLocaleEmulator &&
+                work.LaunchEnv == (partial == 0 ? null : "PRE=1"),
+                partial == 0 ? "R3 legacy migration supplies defaults" : "R3 partial migration reads out-of-order column by name");
+            migrated.SetProtonPath(id, "/tool path/proton");
+            migrated.SetLaunchArgs(id, arguments);
+            migrated.SetLaunchEnv(id, environment);
+            migrated.SetUseLocaleEmulator(id, true);
+        }
+
+        for (var reopen = 0; reopen < 2; reopen++)
+        {
+            using var migrated = new LibraryDatabase(path, NullLogger<LibraryDatabase>.Instance);
+            migrated.Initialize();
+            migrated.UpsertWorks([new WorkItem { Workno = id, WorkName = "Refreshed" }]);
+            migrated.SetTags(id, """["Tag"]""");
+            migrated.SetDownloaded(id, true, profileRoot, "2026-12-02");
+            migrated.SetSelectedExe(id, game, false);
+            migrated.SetDlc(id, true, "RJ_PARENT");
+            migrated.SetFavorite(id, true);
+            migrated.SetHidden(id, true);
+            bool Matches(WorkItem w) => w.ProtonPath == "/tool path/proton" && w.LaunchArgs == arguments
+                && w.LaunchEnv == environment && w.UseLocaleEmulator;
+            check(Matches(migrated.GetWork(id)!) && Matches(migrated.GetAllWorks().Single()),
+                $"R3 profile survives unrelated writes and reopen {reopen + 1} (partial={partial == 1})");
+        }
+    }
+
+    var legacySettings = JsonSerializer.Deserialize("""{"UiLocale":"ja"}""", AppJsonContext.Default.AppSettings)!;
+    check(legacySettings.LocaleEmulatorPath is null, "R3 legacy settings leave LEProc unset");
+    legacySettings.LocaleEmulatorPath = le;
+    check(JsonSerializer.Deserialize(JsonSerializer.Serialize(legacySettings, AppJsonContext.Default.AppSettings),
+        AppJsonContext.Default.AppSettings)!.LocaleEmulatorPath == le, "R3 LEProc setting round-trips");
+
+    check(LaunchProfileParser.TryParseArgs("a\" b\"c\t\"\" $ % & ; '", out var args, out _) &&
+        args.SequenceEqual(["a bc", "", "$", "%", "&", ";", "'"]), "R3 argv groups fragments and preserves literal metacharacters");
+    foreach (var (raw, expected) in new[] { ("""x\"y""", "x\"y"), ("""x\\" y"z""", "x\\ yz"), ("""x\\\"y""", "x\\\"y") })
+        check(LaunchProfileParser.TryParseArgs(raw, out args, out _) && args.SequenceEqual([expected]), "R3 argv backslash rule " + raw);
+    foreach (var (raw, key) in new[] { ("\"x", "launcher.argsUnmatchedQuote"), ("x\ny", "launcher.argsInvalidCharacter"),
+        ("x\ry", "launcher.argsInvalidCharacter"), ("x\0y", "launcher.argsInvalidCharacter") })
+        check(!LaunchProfileParser.TryParseArgs(raw, out _, out var error) && error.Key == key, "R3 argv rejects " + JsonSerializer.Serialize(raw));
+    const string env = "\t #comment\r\n\n A =old\r\na=new\nEMPTY=\nMOD= A=B;# ";
+    check(LaunchProfileParser.TryParseEnv(env, StringComparer.OrdinalIgnoreCase, out var pairs, out _) &&
+        pairs.Count == 3 && pairs.ToDictionary()["a"] == "new" && pairs.ToDictionary()["MOD"] == " A=B;# " &&
+        pairs.ToDictionary()["EMPTY"] == "", "R3 Windows env preserves values and applies last assignment case-insensitively");
+    check(LaunchProfileParser.TryParseEnv(env, StringComparer.Ordinal, out pairs, out _) &&
+        pairs.ToDictionary()["A"] == "old" && pairs.ToDictionary()["a"] == "new", "R3 Linux env keeps case-distinct assignments");
+    foreach (var raw in new[] { "missing", "9VAR=x", "A-B=x", "# ignored?\0" })
+        check(!LaunchProfileParser.TryParseEnv("# comment\r\nA=x\n" + raw, StringComparer.Ordinal, out _, out var error) &&
+            error.Line == 3 && error.Key == "launcher.envInvalidLine", "R3 env identifies malformed line 3");
+
+    bool Fails(Action action, string key)
+    {
+        try { action(); return false; }
+        catch (LaunchConfigurationException ex) { return ex.ErrorKey == key; }
+    }
+
+    var tokens = new[] { "", "two words", "embedded\"quote", @"C:\a path\", @"one\\", "\\\"" };
+    var options = new GameLaunchOptions { JapanLocale = true, Args = tokens, EnvOverrides = [new("LANG", "override")] };
+    var direct = WindowsProcessLocale.BuildStartInfo(game, profileRoot, options with { LocaleEmulatorPath = wrong });
+    check(direct.FileName == game && direct.WorkingDirectory == profileRoot && !direct.UseShellExecute &&
+        direct.ArgumentList.SequenceEqual(tokens) && direct.Environment["LANG"] == "override" &&
+        direct.Environment["LC_ALL"] == "ja_JP.UTF-8", "R3 Windows direct launch uses argv and env precedence");
+    var leOptions = options with { UseLocaleEmulator = true, LocaleEmulatorPath = le };
+    var wrapped = WindowsProcessLocale.BuildStartInfo(game, profileRoot, leOptions);
+    check(wrapped.FileName == le && wrapped.ArgumentList.Count == 2 && wrapped.ArgumentList[0] == game &&
+        wrapped.WorkingDirectory == profileRoot && wrapped.Environment["LANG"] == "override", "R3 Windows LE uses absolute game path and one argument tail");
+    var joinedTail = string.Join(" ", wrapped.ArgumentList.Skip(1));
+    check(LaunchProfileParser.TryParseArgs(joinedTail, out var decoded, out _) && decoded.SequenceEqual(tokens),
+        "R3 LEProc join preserves empty, quoted and trailing-backslash Windows arguments");
+    if (OperatingSystem.IsWindows())
+        check(NativeLock.DecodeWindowsArgs("\"dummy.exe\" " + joinedTail).Skip(1).SequenceEqual(tokens),
+            "R3 CommandLineToArgvW independently decodes the LEProc tail");
+    check(WindowsProcessLocale.BuildStartInfo(game, profileRoot, leOptions with { Args = [] }).ArgumentList.SequenceEqual([game]),
+        "R3 Windows LE avoids empty tail entry when no game args are configured");
+    var deletedLe = Path.Combine(profileRoot, "deleted", "LEProc.exe");
+    write(deletedLe, "");
+    File.Delete(deletedLe);
+    foreach (var invalid in new[] { wrong, "LEProc.exe", deletedLe })
+        check(Fails(() => WindowsProcessLocale.BuildStartInfo(game, profileRoot, leOptions with { LocaleEmulatorPath = invalid }),
+            "launcher.localeEmulatorInvalid"), "R3 Windows LE rejects invalid path");
+
+    using (var profileDb = new LibraryDatabase(dbPath, NullLogger<LibraryDatabase>.Instance))
+    {
+        profileDb.Initialize();
+        var settings = new SettingsService(profileDb, new TestPaths(Path.Combine(profileRoot, "settings")));
+        var games = new ProfileGames();
+        var starter = new ProfileStarter();
+        var launcher = new LauncherService(profileDb, starter, NullLogger<LauncherService>.Instance, games, settings) {
+            LaunchLockDirectory = Path.Combine(profileRoot, "leases"), StartTimeout = TimeSpan.FromMilliseconds(500),
+            PollInterval = TimeSpan.FromMilliseconds(5)
+        };
+        check(Fails(() => launcher.ConfirmAndLaunch(id, game, false, false), "launcher.localeEmulatorMissing") &&
+            launcher.GetLaunchState(id) == GameLaunchState.Failed && launcher.GetLaunchError(id) == "launcher.localeEmulatorMissing",
+            "R3 missing LE reports localized error");
+        void CheckProtocolError(string workno, string key, int line = 0)
+        {
+            var result = launcher.TryProtocolLaunch(workno);
+            check(result.Kind == ProtocolLaunchKind.Failed && result.ErrorKey == key && result.ErrorLine == line,
+                "R3 protocol launch returns " + key);
+        }
+
+        var emptyInstall = Directory.CreateDirectory(Path.Combine(profileRoot, "empty")).FullName;
+        profileDb.UpsertWorks([
+            new WorkItem { Workno = "RJ_MISSING_INSTALL" },
+            new WorkItem { Workno = "RJ_EMPTY_INSTALL" }
+        ]);
+        profileDb.SetDownloaded("RJ_MISSING_INSTALL", true, Path.Combine(profileRoot, "missing"), null);
+        profileDb.SetDownloaded("RJ_EMPTY_INSTALL", true, emptyInstall, null);
+        CheckProtocolError("RJ_UNKNOWN", "launcher.workNotFound");
+        CheckProtocolError("RJ_MISSING_INSTALL", "launcher.installMissing");
+        CheckProtocolError("RJ_EMPTY_INSTALL", "launcher.noExecutable");
+        CheckProtocolError(id, "launcher.localeEmulatorMissing");
+
+        settings.Update(s => s.LocaleEmulatorPath = le);
+        games.RunningPath = le;
+        launcher.ConfirmAndLaunch(id, game, false, false);
+        check(launcher.GetLaunchState(id) == GameLaunchState.Starting && starter.StartInfo?.FileName == le &&
+            starter.StartInfo.Environment["EMPTY"] == "", "R3 LE retry releases lease and launches with fresh settings");
+        games.RunningPath = game;
+        await WaitFor(GameLaunchState.Running);
+        check(launcher.GetLaunchState(id) == GameLaunchState.Running, "R3 only game executable marks LE launch running");
+        games.RunningPath = null;
+        await WaitFor(GameLaunchState.Idle);
+        check(launcher.GetLaunchState(id) == GameLaunchState.Idle, "R3 game exit clears LE launch state");
+        games.RunningPath = le;
+        launcher.ConfirmAndLaunch(id, game, false, false);
+        await WaitFor(GameLaunchState.Failed);
+        check(launcher.GetLaunchError(id) == "launcher.startTimeout", "R3 LE process alone cannot satisfy launch monitor");
+        profileDb.SetLaunchEnv(id, "A=x\nINVALID");
+        check(Fails(() => launcher.ConfirmAndLaunch(id, game, false, false), "launcher.envInvalidLine") &&
+            launcher.GetLaunchErrorLine(id) == 2, "R3 launcher reports invalid saved environment with its line number");
+        CheckProtocolError(id, "launcher.envInvalidLine", 2);
+
+        async Task WaitFor(GameLaunchState state)
+        {
+            for (var i = 0; i < 200 && launcher.GetLaunchState(id) != state; i++)
+                await Task.Delay(10);
+        }
+    }
+
+    var steam = Path.Combine(profileRoot, "Steam");
+    var external = Path.Combine(profileRoot, "external library");
+    var ge = Path.Combine(steam, "compatibilitytools.d", "GE-Proton-test", "proton");
+    var stable = Path.Combine(steam, "steamapps", "common", "Proton Stable", "proton");
+    var ext = Path.Combine(external, "steamapps", "common", "Proton External", "proton");
+    var binPath = Path.Combine(profileRoot, "bin");
+    var umu = Path.Combine(binPath, "umu-run");
+    var wine = Path.Combine(binPath, "wine");
+    var runtime = Path.Combine(external, "steamapps", "common", "SteamLinuxRuntime", "_v2-entry-point");
+    foreach (var file in new[] { ge, stable, ext, umu, wine, runtime })
+    {
+        write(file, "");
+        if (OperatingSystem.IsLinux())
+            File.SetUnixFileMode(file, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+    }
+    Func<string, bool>? fixtureExecutable = OperatingSystem.IsLinux() ? null : File.Exists;
+    write(Path.Combine(steam, "steamapps", "libraryfolders.vdf"), "\"path\" \"" + external.Replace("\\", "\\\\") + "\"\n");
+    var linux = new LinuxProcessLocale();
+    var roots = new[] { steam, Path.Combine(steam, "."), Path.Combine(profileRoot, "missing") };
+    var tools = linux.DiscoverCompatibilityTools(roots, binPath, fixtureExecutable);
+    check(tools.Select(t => t.Path).SequenceEqual([ge, ext, stable, wine]) &&
+        tools.Last().Kind == CompatibilityToolKind.Wine, "R3 discovery sorts and deduplicates GE, Steam, external Proton and Wine: " + string.Join(", ", tools.Select(t => t.Name)));
+    var linuxOptions = options with { GlobalProtonPath = stable };
+    System.Diagnostics.ProcessStartInfo Plan(GameLaunchOptions launch, string bin = "") =>
+        linux.BuildStartInfo(game, profileRoot, launch, roots, bin, profileRoot, fixtureExecutable);
+    var native = linux.BuildStartInfo("native game.sh", profileRoot, linuxOptions with { WorkProtonPath = wrong + ".missing" });
+    check(native.FileName == "native game.sh" && native.ArgumentList.SequenceEqual(tokens) &&
+        native.Environment["LANG"] == "override", "R3 native Linux ignores stale runner override");
+    var workPlan = Plan(linuxOptions with { WorkProtonPath = Path.GetDirectoryName(ext) });
+    check(workPlan.FileName == ext && workPlan.ArgumentList.SequenceEqual(new[] { "run", game }.Concat(tokens)) &&
+        Directory.Exists(workPlan.Environment["STEAM_COMPAT_DATA_PATH"]), "R3 work Proton directory takes precedence and keeps direct argv and prefix");
+    check(Plan(linuxOptions).FileName == stable && Plan(options).FileName == ge, "R3 global Proton takes precedence over unchanged auto priority");
+    check(Fails(() => Plan(linuxOptions with { WorkProtonPath = ext + ".missing" }), "launcher.runnerInvalid"),
+        "R3 invalid work Proton never falls back to global");
+    var winePlan = Plan(linuxOptions with { WorkProtonPath = wine }, binPath);
+    check(winePlan.FileName == wine && winePlan.ArgumentList.SequenceEqual(new[] { game }.Concat(tokens)) &&
+        winePlan.Environment["WINEPREFIX"]!.EndsWith("wine"), "R3 explicit Wine bypasses umu");
+    var umuPlan = Plan(linuxOptions, binPath);
+    check(umuPlan.FileName == umu && umuPlan.Environment["PROTONPATH"] == Path.GetDirectoryName(stable) &&
+        umuPlan.Environment["GAMEID"] == "umu-default" && umuPlan.ArgumentList.SequenceEqual(new[] { game }.Concat(tokens)) &&
+        Directory.Exists(Path.Combine(umuPlan.Environment["WINEPREFIX"]!, "pfx")), "R3 umu uses selected build, prefix and argument boundaries");
+    var fallback = linux.BuildStartInfo(game, profileRoot, options, [], binPath, profileRoot, fixtureExecutable);
+    check(fallback.FileName == umu &&
+        fallback.ArgumentList.SequenceEqual(new[] { game }.Concat(tokens)), "R3 auto umu works without local Proton");
+    File.Delete(umu);
+    fallback = linux.BuildStartInfo(game, profileRoot, options, [], binPath, profileRoot, fixtureExecutable);
+    check(fallback.FileName == wine && fallback.ArgumentList.SequenceEqual(new[] { game }.Concat(tokens)), "R3 Wine fallback preserves argv");
+    var blockedBin = Path.Combine(profileRoot, "blocked-bin");
+    var blockedWine = Path.Combine(blockedBin, "wine64");
+    var blockedProton = Path.Combine(steam, "compatibilitytools.d", "Blocked-Proton", "proton");
+    write(blockedWine, "");
+    write(blockedProton, "");
+    Func<string, bool>? selectiveExecutable = OperatingSystem.IsLinux()
+        ? null
+        : path => File.Exists(path) && path != blockedWine && path != blockedProton;
+    var mixedPath = string.Join(Path.PathSeparator, blockedBin, binPath);
+    var executableTools = linux.DiscoverCompatibilityTools(roots, mixedPath, selectiveExecutable);
+    check(executableTools.Any(t => t.Path == ge) && executableTools.All(t => t.Path != blockedProton && t.Path != blockedWine),
+        "R3 Linux excludes non-executable Proton and Wine from discovery");
+    check(linux.BuildStartInfo(game, profileRoot, options, [], mixedPath, profileRoot, selectiveExecutable).FileName == wine,
+        "R3 Linux skips non-executable wine64 in favor of executable wine");
+    check(Fails(() => linux.BuildStartInfo(game, profileRoot, options with { WorkProtonPath = blockedProton },
+        roots, mixedPath, profileRoot, selectiveExecutable), "launcher.runnerInvalid"),
+        "R3 Linux rejects non-executable explicit runner");
+    write(Path.Combine(Path.GetDirectoryName(stable)!, "toolmanifest.vdf"), "\"require_tool_appid\" \"12345\"");
+    check(Fails(() => Plan(linuxOptions), "launcher.steamRuntimeMissing"), "R3 preserves missing Steam Runtime error");
+    write(Path.Combine(external, "steamapps", "appmanifest_12345.acf"), "\"installdir\" \"SteamLinuxRuntime\"");
+    var envNames = new[] { "DLSITE_BUNDLED_RUNTIME", "LD_LIBRARY_PATH", "DLSITE_HOST_LD_LIBRARY_PATH", "STEAM_COMPAT_MOUNTS" };
+    var saved = envNames.ToDictionary(key => key, Environment.GetEnvironmentVariable);
+    try
+    {
+        Environment.SetEnvironmentVariable("DLSITE_BUNDLED_RUNTIME", "1");
+        Environment.SetEnvironmentVariable("LD_LIBRARY_PATH", "private");
+        Environment.SetEnvironmentVariable("DLSITE_HOST_LD_LIBRARY_PATH", "host");
+        Environment.SetEnvironmentVariable("STEAM_COMPAT_MOUNTS", "existing");
+        var runtimePlan = Plan(linuxOptions);
+        check(runtimePlan.FileName == runtime &&
+            runtimePlan.ArgumentList.SequenceEqual(new[] { "--verb=waitforexitandrun", "--", stable, "waitforexitandrun", game }.Concat(tokens)) &&
+            runtimePlan.Environment["LD_LIBRARY_PATH"] == "host" && runtimePlan.Environment["STEAM_COMPAT_MOUNTS"]!.StartsWith("existing:"),
+            "R3 Steam Runtime retains mounts and restores host environment before defaults");
+        var overrides = Plan(linuxOptions with { EnvOverrides = [new("LD_LIBRARY_PATH", "user"), new("STEAM_COMPAT_MOUNTS", "custom")] });
+        check(overrides.Environment["LD_LIBRARY_PATH"] == "user" && overrides.Environment["STEAM_COMPAT_MOUNTS"] == "custom",
+            "R3 explicit env overrides win over restored host environment and mounts");
+        if (OperatingSystem.IsLinux())
+        {
+            var result = Path.Combine(profileRoot, "host-restore-result");
+            var script = Path.Combine(profileRoot, "native-probe.sh");
+            write(script, "#!/bin/sh\nprintf '%s' \"$LD_LIBRARY_PATH\" > \"$1\"\n");
+            File.SetUnixFileMode(script, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+            using var child = linux.StartWithLocale(script, profileRoot, linuxOptions with
+            {
+                Args = [result],
+                EnvOverrides = [new("LD_LIBRARY_PATH", "user")]
+            })!;
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            await child.WaitForExitAsync(timeout.Token);
+            check(child.ExitCode == 0 && File.ReadAllText(result) == "user",
+                "R3 started child receives user environment after AppImage host restoration");
+        }
+    }
+    finally
+    {
+        foreach (var (name, value) in saved) Environment.SetEnvironmentVariable(name, value);
+    }
+}
+
 var authorizeUri = NestOidc.BuildAuthorizeUri("ja", out var expectedOidcState);
 var callbackWithExpectedState = new Uri(NestOidc.RedirectUri + "#id_token=test-token&state=" + Uri.EscapeDataString(expectedOidcState) + "&session_state=session");
 var callbackWithWrongState = new Uri(NestOidc.RedirectUri + "#id_token=test-token&state=attacker-state&session_state=session");
@@ -219,7 +515,7 @@ if (OperatingSystem.IsLinux())
         var steamRoot = Path.Combine(probeDir, "Steam"); Directory.CreateDirectory(steamRoot);
         Environment.SetEnvironmentVariable("STEAM_COMPAT_CLIENT_INSTALL_PATH", steamRoot);
         var processLocale = new LinuxProcessLocale();
-        processLocale.StartWithLocale("GAME.EXE", probeDir, null, true);
+        processLocale.StartWithLocale("GAME.EXE", probeDir, new() { JapanLocale = true });
         for (var i=0; i<100 && !File.Exists(probeResult); i++) await Task.Delay(20);
         var result = File.ReadAllLines(probeResult);
         Check(result[0].EndsWith("/wine") && !result[0].StartsWith(probeDir) && result[1] == "GAME.EXE" && result[2] == "ja_JP.UTF-8", "Wine uses persistent isolated prefix and Japanese locale");
@@ -227,7 +523,7 @@ if (OperatingSystem.IsLinux())
         var custom = Path.Combine(steamRoot, "compatibilitytools.d", "GE-Proton-test", "proton");
         Write(custom, "#!/bin/sh\nprintf '%s\\n' \"$STEAM_COMPAT_DATA_PATH\" \"$1\" \"$2\" > '" + probeResult + "'\n");
         File.SetUnixFileMode(custom, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-        processLocale.StartWithLocale("GAME.EXE", probeDir, null, false);
+        processLocale.StartWithLocale("GAME.EXE", probeDir, new());
         for (var i=0; i<100 && !File.Exists(probeResult); i++) await Task.Delay(20);
         result = File.ReadAllLines(probeResult);
         Check(result[1] == "run" && result[2] == "GAME.EXE", "custom Proton discovery launches selected game");
@@ -238,26 +534,26 @@ if (OperatingSystem.IsLinux())
         Directory.CreateDirectory(Path.GetDirectoryName(externalProton)!);
         File.Move(custom, externalProton);
         Write(Path.Combine(steamRoot, "steamapps", "libraryfolders.vdf"), "\"libraryfolders\"\n{\n\"1\" {\n\"path\" \"" + external + "\"\n}\n}\n");
-        processLocale.StartWithLocale("GAME.EXE", probeDir, null, false);
+        processLocale.StartWithLocale("GAME.EXE", probeDir, new());
         for (var i=0; i<100 && !File.Exists(probeResult); i++) await Task.Delay(20);
         Check(File.ReadAllLines(probeResult)[1] == "run", "Proton discovery reads external Steam library paths with spaces");
         File.Delete(probeResult);
         File.Copy(probe, Path.Combine(probeDir, "umu-run"));
-        processLocale.StartWithLocale("GAME.EXE", probeDir, null, false);
+        processLocale.StartWithLocale("GAME.EXE", probeDir, new());
         for (var i=0; i<100 && !File.Exists(probeResult); i++) await Task.Delay(20);
         result = File.ReadAllLines(probeResult);
         Check(result[0] == protonPrefix && result[1] == "GAME.EXE", "umu and direct Proton share compatibility data without nested prefixes");
         File.Delete(Path.Combine(probeDir, "umu-run"));
         File.Delete(probeResult);
         Write(Path.Combine(Path.GetDirectoryName(externalProton)!, "toolmanifest.vdf"), "\"require_tool_appid\" \"1234\"\n");
-        try { processLocale.StartWithLocale("GAME.EXE", probeDir, null, false); throw new Exception("Expected missing runtime"); }
-        catch (InvalidOperationException ex) when (ex.Message == "steam-runtime-missing") { }
+        try { processLocale.StartWithLocale("GAME.EXE", probeDir, new()); throw new Exception("Expected missing runtime"); }
+        catch (LaunchConfigurationException ex) when (ex.ErrorKey == "launcher.steamRuntimeMissing") { }
         Check(!File.Exists(probeResult), "missing required Steam runtime prevents an invalid direct Proton launch");
         Write(Path.Combine(external, "steamapps", "appmanifest_1234.acf"), "\"installdir\" \"SteamLinuxRuntime_test\"\n");
         var runtime = Path.Combine(external, "steamapps", "common", "SteamLinuxRuntime_test", "_v2-entry-point");
         Write(runtime, "#!/bin/sh\nprintf '%s\\n' \"$1\" \"$2\" \"$3\" \"$4\" \"$5\" \"$STEAM_COMPAT_INSTALL_PATH\" \"$STEAM_COMPAT_MOUNTS\" > '" + probeResult + "'\n");
         File.SetUnixFileMode(runtime, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-        processLocale.StartWithLocale("GAME.EXE", probeDir, null, false);
+        processLocale.StartWithLocale("GAME.EXE", probeDir, new());
         for (var i=0; i<100 && !File.Exists(probeResult); i++) await Task.Delay(20);
         result = File.ReadAllLines(probeResult);
         Check(result[0] == "--verb=waitforexitandrun" && result[2] == externalProton && result[4] == "GAME.EXE", "direct Proton uses the runtime specified by its manifest");
@@ -852,11 +1148,48 @@ sealed class LoginHttpHandler : HttpMessageHandler
 }
 sealed class NoProcess : IProcessLocale
 {
-    public void StartWithLocale(string p, string w, string? l, bool j) => throw new Exception("Tests must not launch games");
+    public IReadOnlyList<CompatibilityTool> DiscoverCompatibilityTools() => [];
+    public System.Diagnostics.Process? StartWithLocale(string p, string w, GameLaunchOptions options) => throw new Exception("Tests must not launch games");
+}
+
+sealed class ProfileGames : IGameProcesses
+{
+    public volatile string? RunningPath;
+    public bool IsRunning(string path) => path == RunningPath;
+}
+
+sealed class ProfileStarter : IProcessLocale
+{
+    public System.Diagnostics.ProcessStartInfo? StartInfo { get; private set; }
+    public IReadOnlyList<CompatibilityTool> DiscoverCompatibilityTools() => [];
+    public System.Diagnostics.Process? StartWithLocale(string exe, string directory, GameLaunchOptions options)
+    {
+        StartInfo = WindowsProcessLocale.BuildStartInfo(exe, directory, options);
+        return null;
+    }
 }
 
 static class NativeLock
 {
+    [System.Runtime.InteropServices.DllImport("shell32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CommandLineToArgvW(string commandLine, out int count);
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+    private static extern IntPtr LocalFree(IntPtr memory);
+
+    public static string[] DecodeWindowsArgs(string commandLine)
+    {
+        var argv = CommandLineToArgvW(commandLine, out var count);
+        if (argv == IntPtr.Zero) throw new System.ComponentModel.Win32Exception();
+        try
+        {
+            return Enumerable.Range(0, count).Select(i =>
+                System.Runtime.InteropServices.Marshal.PtrToStringUni(
+                    System.Runtime.InteropServices.Marshal.ReadIntPtr(argv, i * IntPtr.Size))!).ToArray();
+        }
+        finally { LocalFree(argv); }
+    }
+
     [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
     public static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(string name, uint access, uint share,
         IntPtr security, uint creation, uint flags, IntPtr template);
@@ -888,9 +1221,10 @@ sealed class FakeGames : IGameProcesses
 }
 sealed class CountingStarter : IProcessLocale
 {
+    public IReadOnlyList<CompatibilityTool> DiscoverCompatibilityTools() => [];
     public int Calls;
     public bool Throw;
-    public void StartWithLocale(string p,string w,string? l,bool j) { if(Throw) throw new IOException("test start failure"); Interlocked.Increment(ref Calls); }
+    public System.Diagnostics.Process? StartWithLocale(string p,string w,GameLaunchOptions options) { if(Throw) throw new IOException("test start failure"); Interlocked.Increment(ref Calls); return null; }
 }
 
 sealed class ParallelTagHttpFactory : IHttpClientFactory

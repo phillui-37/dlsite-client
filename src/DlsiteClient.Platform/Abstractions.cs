@@ -28,9 +28,25 @@ public interface IProtocolHandler
     bool TryParsePlayWorkno(string[] args, out string? workno);
 }
 
+public enum CompatibilityToolKind { Proton, Wine }
+
+public sealed record CompatibilityTool(string Name, string Path, CompatibilityToolKind Kind);
+
+public sealed record GameLaunchOptions
+{
+    public string? WorkProtonPath { get; init; }
+    public string? GlobalProtonPath { get; init; }
+    public IReadOnlyList<string> Args { get; init; } = [];
+    public IReadOnlyList<KeyValuePair<string, string>> EnvOverrides { get; init; } = [];
+    public bool JapanLocale { get; init; }
+    public bool UseLocaleEmulator { get; init; }
+    public string? LocaleEmulatorPath { get; init; }
+}
+
 public interface IProcessLocale
 {
-    void StartWithLocale(string exePath, string workingDirectory, string? localeName, bool useJapanLocale);
+    System.Diagnostics.Process? StartWithLocale(string exePath, string workingDirectory, GameLaunchOptions options);
+    IReadOnlyList<CompatibilityTool> DiscoverCompatibilityTools();
 }
 
 public interface IStartupRegistration

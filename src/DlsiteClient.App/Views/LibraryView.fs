@@ -333,14 +333,22 @@ let private viewCore (sharedState: LibraryViewState option) (onOpenDetail: strin
         let selectedCount = state.Selected.Count
         let hasSelection = selectedCount >= 1
 
+        let persist (mutate: AppSettings -> unit) =
+            runAsyncUnit
+                (fun () -> svc.Settings.QueueUpdate mutate)
+                ignore
+                (fun ex ->
+                    statusDetail.Set ""
+                    status.Set (errorText ex))
+
         let setMode (m: LibraryViewMode) =
-            svc.Settings.Update(fun s -> s.ViewMode <- m)
+            persist (fun s -> s.ViewMode <- m)
             bump ()
 
         let setPageSize (n: int) =
             let v = clampPageSize n
             if v <> clampPageSize svc.Settings.Current.LibraryPageSize then
-                svc.Settings.Update(fun s -> s.LibraryPageSize <- v)
+                persist (fun s -> s.LibraryPageSize <- v)
                 updateState (fun s -> s.Page <- 0)
 
         let toggleCol (key: string) =
@@ -351,7 +359,7 @@ let private viewCore (sharedState: LibraryViewState option) (onOpenDetail: strin
                 else
                     currentVis @ [ key ]
             let csv = String.Join(",", next)
-            svc.Settings.Update(fun s -> s.VisibleColumns <- csv)
+            persist (fun s -> s.VisibleColumns <- csv)
             bump ()
 
         let toggleSort (c: SortCol) =
@@ -1333,7 +1341,7 @@ let private viewCore (sharedState: LibraryViewState option) (onOpenDetail: strin
                             ]
                         ] :> IView
                     elif launchState = GameLaunchState.Failed then
-                        TextBlock.create [ TextBlock.text (w.WorkName + " — " + t (svc.Launcher.GetLaunchError w.Workno)) ] :> IView ]
+                        TextBlock.create [ TextBlock.text (w.WorkName + " — " + launchErrorText (svc.Launcher.GetLaunchError w.Workno) (svc.Launcher.GetLaunchErrorLine w.Workno)) ] :> IView ]
             @ selectionBar
             @ (if state.TagFilter.IsEmpty then [] else
                 [ WrapPanel.create [

@@ -55,9 +55,8 @@ module Program =
                 | ProtocolLaunchKind.Failed
                 | _ ->
                     let err =
-                        if String.IsNullOrEmpty r.Error then "Launch failed" else r.Error
+                        Localization.launchErrorText (defaultArg (Option.ofObj r.ErrorKey) "launcher.startFailed") r.ErrorLine
                     showFatal "DLsite Client" err
-                    Services.pendingPlayWorkno <- Some workno
 
             AppDomain.CurrentDomain.UnhandledException.Add(fun args ->
                 let ex = args.ExceptionObject :?> Exception
@@ -69,11 +68,21 @@ module Program =
                 Directory.GetFiles("/dev/dri", "renderD*").Length = 0) then
                 builder.With(X11PlatformOptions(RenderingMode = [| X11RenderingMode.Software |])) |> ignore
 
-            builder
-                .UsePlatformDetect()
-                .WithInterFont()
-                .LogToTrace()
-                .StartWithClassicDesktopLifetime(argv)
+            let exitCode =
+                builder
+                    .UsePlatformDetect()
+                    .WithInterFont()
+                    .LogToTrace()
+                    .StartWithClassicDesktopLifetime(argv)
+            try
+                Views.SettingsView.flushPendingLocaleEmulator().GetAwaiter().GetResult()
+            with ex ->
+                Debug.WriteLine("LEProc save failed: " + ex.Message)
+            try
+                svc.Settings.FlushAsync().GetAwaiter().GetResult()
+            with ex ->
+                Debug.WriteLine("Settings save failed: " + ex.Message)
+            exitCode
         with ex ->
             showFatal "DLsite Client" ("Startup failed: " + ex.ToString())
             1

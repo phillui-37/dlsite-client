@@ -2,6 +2,7 @@
   <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net11.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable></PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/DlsiteClient.Core/DlsiteClient.Core.csproj" />
+    <ProjectReference Include="../../src/DlsiteClient.Platform.Windows/DlsiteClient.Platform.Windows.csproj" />
     <ProjectReference Include="../../src/DlsiteClient.Platform.Linux/DlsiteClient.Platform.Linux.csproj" />
   </ItemGroup>
 </Project>

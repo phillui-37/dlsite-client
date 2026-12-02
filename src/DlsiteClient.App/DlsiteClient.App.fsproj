@@ -17,6 +17,9 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="DlsiteClient.LibraryUiTests" />
+  </ItemGroup>
+  <ItemGroup>
     <Compile Include="Fmt.fs" />
     <Compile Include="Localization.fs" />
     <Compile Include="Palette.fs" />
