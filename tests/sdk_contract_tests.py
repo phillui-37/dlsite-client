@@ -80,8 +80,11 @@ class SdkContracts(unittest.TestCase):
         # Verify step ordering and Check SDK's non-empty MSBuildSDKsPath export.
         self.assertLess(windows_job.index("actions/setup-dotnet@"), windows_job.index("      - name: Check SDK\n"))
         self.assertLess(windows_job.index("      - name: Check SDK\n"), windows_job.index("dotnet run"))
+        non_empty_export_re = re.compile(r"(?i)(['\"])MSBuildSDKsPath=[^'\"\s]+\1")
+        self.assertIsNone(non_empty_export_re.search("'MSBuildSDKsPath=' >> $env:GITHUB_ENV"))
+        self.assertIsNone(non_empty_export_re.search('"MSBuildSDKsPath=" >> $env:GITHUB_ENV'))
         self.assertTrue(
-            any(re.search(r"(?i)MSBuildSDKsPath=\S+", line) for line in check_sdk_lines),
+            any(non_empty_export_re.search(line) for line in check_sdk_lines),
             "Check SDK must export a non-empty MSBuildSDKsPath value",
         )
 
