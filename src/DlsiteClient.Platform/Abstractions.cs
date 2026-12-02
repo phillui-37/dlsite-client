@@ -55,10 +55,17 @@ public interface IStartupRegistration
     void SetEnabled(bool enabled);
 }
 
+public sealed record ShellOpenResult(bool ConfirmedExited, Task<int> ExitCodeTask)
+{
+    public static ShellOpenResult Confirmed { get; } = new(true, Task.FromResult(0));
+}
+
 public interface IShell
 {
     void OpenFolder(string path);
     void OpenUrl(string url);
+    ShellOpenResult OpenPath(string path);
+    void OpenWithApp(string appPath, string targetPath);
 }
 
 /// <summary>Shared custom URL scheme.</summary>

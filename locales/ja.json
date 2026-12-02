@@ -260,5 +260,19 @@
   "collections.invalidName": "使用できない文字が含まれています。",
   "collections.duplicateName": "同じ名前のコレクションが存在します。",
   "collections.saveFailed": "コレクションを保存できませんでした。",
-  "launcher.trackingFailed": "プレイ時間の記録に失敗しました。"
+  "launcher.trackingFailed": "プレイ時間の記録に失敗しました。",
+  "detail.openAudio": "音声を開く",
+  "detail.openImages": "画像を開く",
+  "detail.openVideo": "動画を開く",
+  "detail.externalApp": "使用するアプリ",
+  "detail.externalAppDefault": "OS の既定のアプリ",
+  "mediaOpen.installMissing": "インストールフォルダーが見つかりません。",
+  "mediaOpen.appInvalid": "設定された外部アプリを起動できません。設定で有効な実行ファイルを指定してください。",
+  "mediaOpen.openFailed": "外部アプリで開けませんでした。設定とファイルを確認してください。",
+  "settings.externalOpen": "外部アプリで開く",
+  "settings.externalOpenHint": "実行ファイルの絶対パスを指定してください。空欄の場合は OS の既定のアプリを使用します。",
+  "settings.audioPlayerPath": "音声プレーヤー",
+  "settings.imageViewerPath": "画像ビューアー",
+  "settings.videoPlayerPath": "動画プレーヤー",
+  "settings.validation.externalAppInvalid": "有効な外部アプリの実行ファイルの絶対パスを指定してください。"
 }

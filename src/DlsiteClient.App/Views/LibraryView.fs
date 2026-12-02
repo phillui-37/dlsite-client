@@ -153,6 +153,7 @@ let private contextMenu
     (onGoDownloads: unit -> unit)
     (onOpenDetail: unit -> unit)
     (onUninstallFailed: unit -> unit)
+    (onOpenFailed: exn -> unit)
     (clearStatus: unit -> unit)
     (bump: unit -> unit)
     : IView<ContextMenu> =
@@ -162,7 +163,34 @@ let private contextMenu
                 MenuItem.header (t "library.action.openDetail")
                 MenuItem.onClick (fun _ -> onOpenDetail ())
             ]
-            if w.IsDownloaded then
+            if w.IsDownloaded && LibraryService.IsExternalMedia w.WorkType then
+                let category = LibraryService.ClassifyMedia w.WorkType
+                let label =
+                    match category with
+                    | MediaFilter.Audio -> "detail.openAudio"
+                    | MediaFilter.Images -> "detail.openImages"
+                    | _ -> "detail.openVideo"
+                MenuItem.create [
+                    MenuItem.header (t label)
+                    MenuItem.onClick (fun args ->
+                        let action = args.Source :?> MenuItem
+                        action.IsEnabled <- false
+                        clearStatus ()
+                        let delayedFailure () = onOpenFailed (MediaOpenException "mediaOpen.openFailed")
+                        run
+                            (fun () -> svc.MediaOpener.Open w.Workno)
+                            (fun result ->
+                                action.IsEnabled <- true
+                                if result.HelperStillRunning then
+                                    runAsync
+                                        (fun () -> nonNull result.HelperExitCode)
+                                        (fun code -> if code <> 0 then delayedFailure ())
+                                        (fun _ -> delayedFailure ()))
+                            (fun ex ->
+                                action.IsEnabled <- true
+                                onOpenFailed ex))
+                ]
+            elif w.IsDownloaded then
                 MenuItem.create [
                     MenuItem.header (t "detail.play")
                     MenuItem.onClick (fun _ ->
@@ -248,6 +276,9 @@ let private viewCore (sharedState: LibraryViewState option) (navigationFlush: Na
         let bootstrapping = ctx.useState (svc.Library.Works.Count = 0)
         let status = ctx.useState ""
         let statusDetail = ctx.useState ""
+        let active = (ctx.useState (ref true)).Current
+        let onOpenFailed ex =
+            if active.Value then status.Set (errorText ex)
         let syncing = ctx.useState false
         let shelfName = ctx.useState ""
         let shelfError = ctx.useState ""
@@ -285,6 +316,7 @@ let private viewCore (sharedState: LibraryViewState option) (navigationFlush: Na
                         bumpUi ())
                 { new IDisposable with
                     member _.Dispose() =
+                        active.Value <- false
                         if obj.ReferenceEquals(navigationFlush.Value, flushNavigation) then
                             navigationFlush.Value <- emptyNavigationFlush
                         svc.Library.remove_Changed libHandler
@@ -575,7 +607,7 @@ let private viewCore (sharedState: LibraryViewState option) (navigationFlush: Na
                 Border.focusable true
                 Border.classes [ "work" ]
                 Border.cursor (Cursor(StandardCursorType.Hand))
-                Border.contextMenu (contextMenu svc w onGoDownloads (fun () -> onOpenDetail w.Workno) (fun () -> status.Set (t "library.uninstallFailed")) (fun () -> status.Set ""; statusDetail.Set "") bump)
+                Border.contextMenu (contextMenu svc w onGoDownloads (fun () -> onOpenDetail w.Workno) (fun () -> status.Set (t "library.uninstallFailed")) onOpenFailed (fun () -> status.Set ""; statusDetail.Set "") bump)
                 Border.onKeyDown (fun e ->
                     if e.Source :? Border && (e.Key = Key.Enter || e.Key = Key.Space) then
                         onOpenDetail w.Workno
@@ -617,7 +649,7 @@ let private viewCore (sharedState: LibraryViewState option) (navigationFlush: Na
                 Border.focusable true
                 Border.classes [ "work" ]
                 Border.cursor (Cursor(StandardCursorType.Hand))
-                Border.contextMenu (contextMenu svc w onGoDownloads (fun () -> onOpenDetail w.Workno) (fun () -> status.Set (t "library.uninstallFailed")) (fun () -> status.Set ""; statusDetail.Set "") bump)
+                Border.contextMenu (contextMenu svc w onGoDownloads (fun () -> onOpenDetail w.Workno) (fun () -> status.Set (t "library.uninstallFailed")) onOpenFailed (fun () -> status.Set ""; statusDetail.Set "") bump)
                 Border.onKeyDown (fun e ->
                     if e.Source :? Border && (e.Key = Key.Enter || e.Key = Key.Space) then
                         onOpenDetail w.Workno
@@ -669,7 +701,7 @@ let private viewCore (sharedState: LibraryViewState option) (navigationFlush: Na
                 Border.focusable true
                 Border.classes [ "work" ]
                 Border.cursor (Cursor(StandardCursorType.Hand))
-                Border.contextMenu (contextMenu svc w onGoDownloads (fun () -> onOpenDetail w.Workno) (fun () -> status.Set (t "library.uninstallFailed")) (fun () -> status.Set ""; statusDetail.Set "") bump)
+                Border.contextMenu (contextMenu svc w onGoDownloads (fun () -> onOpenDetail w.Workno) (fun () -> status.Set (t "library.uninstallFailed")) onOpenFailed (fun () -> status.Set ""; statusDetail.Set "") bump)
                 Border.onKeyDown (fun e ->
                     if e.Source :? Border && (e.Key = Key.Enter || e.Key = Key.Space) then
                         onOpenDetail w.Workno

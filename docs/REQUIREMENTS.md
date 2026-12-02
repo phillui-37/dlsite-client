@@ -50,6 +50,17 @@ Clean-room Nest replacement for library management only. Windows and Linux suppo
 - Protocol `dlsite-client://play/{workno}`
 - Per-work Japan locale launch flag
 
+## Smart external open (R6)
+
+- Classify audio, image, and video works centrally, including `ICG` as Images. Games and Other works, including unknown or empty work types, retain the game launcher.
+- Installed non-game media uses a category-specific external-open action instead of game executable controls. Never embed a media viewer or player (ADR-006).
+- Optional absolute audio-player, image-viewer, and video-player paths apply immediately from Settings on both platforms. Empty values use the OS default application. Invalid drafts remain visible with a localized error and are never persisted. An invalid saved path reports an open error.
+- Sidebar navigation and window close await pending external-app and Locale Emulator saves. Invalid drafts block navigation and close until corrected or cleared. A failed write keeps Settings open with the draft and a localized error for retry on the next navigation or close attempt. Later successful saves exclude rejected edits. Windows accepts directly launchable `.exe` and `.com` binaries only. Linux requires effective execute access.
+- Both bare play protocol requests and Steam shortcuts use the media opener for external media. Linux default opens return after at most five seconds of waiting for the helper. Steam awaits any remaining helper lifetime and returns 0 on success or 1 with a localized error on failure. Bare protocol requests start the desktop without waiting for a pending helper and log delayed failures. Detail and Library stay interactive while the helper runs and show a localized error if it later fails while the view is active.
+- Configured applications receive the full target as one literal `ArgumentList` entry and start in their own executable directory on both platforms. Linux restores the host AppImage environment before opening media.
+- Resolve media deterministically, ignoring reparse points and `.dlsite-client` subdirectories. Prefer playlists for audio and book files for images. A custom audio application opens the install folder when there are multiple tracks and no playlist. Missing matching files fall back to the install folder. An unavailable install folder or a failed launch shows a localized error.
+- Detail exposes localized external-open errors and identifies the active opener. Detail, Library context menus, and protocol dispatch use the same media opener. External opens bypass game launch argument and environment validation.
+
 ## Settings
 
 - Logout, cache/game folders, start on login (Windows Run key / Linux XDG autostart)

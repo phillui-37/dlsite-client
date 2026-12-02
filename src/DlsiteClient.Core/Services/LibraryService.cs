@@ -617,20 +617,26 @@ public sealed class LibraryService
     public static bool MatchMedia(string workType, MediaFilter filter)
     {
         if (filter == MediaFilter.All) return true;
-        var t = workType.ToUpperInvariant();
-        return filter switch
+        return ClassifyMedia(workType) == filter;
+    }
+
+    public static MediaFilter ClassifyMedia(string? workType)
+    {
+        var type = workType?.ToUpperInvariant();
+        return type switch
         {
-            MediaFilter.Games => t is "GAME" or "ACN" or "ADV" or "RPG" or "SLN" or "STG" or "TBL" or "TYP" or "PZL" or "ETC",
-            MediaFilter.Images => t is "CG" or "ILL" or "MNG" or "IME" or "NR2",
-            MediaFilter.Videos => t is "MOV" or "VDO",
-            MediaFilter.Audio => t is "SOU" or "MUS" or "VOICE",
-            MediaFilter.Other => !MatchMedia(workType, MediaFilter.Games)
-                                 && !MatchMedia(workType, MediaFilter.Images)
-                                 && !MatchMedia(workType, MediaFilter.Videos)
-                                 && !MatchMedia(workType, MediaFilter.Audio),
-            _ => true
+            "GAME" or "ACN" or "ADV" or "RPG" or "SLN" or "STG" or "TBL" or "TYP" or "PZL" or "ETC" => MediaFilter.Games,
+            "CG" or "ICG" or "ILL" or "MNG" or "IME" or "NR2" => MediaFilter.Images,
+            "MOV" or "VDO" => MediaFilter.Videos,
+            "SOU" or "MUS" or "VOICE" => MediaFilter.Audio,
+            _ => MediaFilter.Other
         };
     }
+
+    public static bool IsExternalMedia(MediaFilter category) =>
+        category is MediaFilter.Audio or MediaFilter.Images or MediaFilter.Videos;
+
+    public static bool IsExternalMedia(string? workType) => IsExternalMedia(ClassifyMedia(workType));
 
     public void SetFavorite(string workno, bool v) { _db.SetFavorite(workno, v); Reload(); }
     public void SetHidden(string workno, bool v) { _db.SetHidden(workno, v); Reload(); }

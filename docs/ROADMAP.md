@@ -55,12 +55,12 @@ Post-M6 enhancement backlog. Each item is scoped as an independent slice to upda
   - Add "Last Played" / "Playtime" sort options, custom collections/shelves, and a bounded notes editor on `DetailView`.
 - **Verify:** Core session-duration accumulation tests via `IGameProcesses` fake; UI persistence and sort checks.
 
-### R6. Smart external open for non-game works (keep ADR-006 no built-in Viewer) — `planned`
+### R6. Smart external open for non-game works (keep ADR-006 no built-in Viewer) — `done`
 - **Problem:** Audio/ASMR (`SOU`/`MUS`), Manga/CG (`MNG`/`ICG`), and Video (`MOV`) works currently show "Launch Game" / "No executable found" on `DetailView`.
 - **Scope:**
   - Keep ADR-006 (no bundled media viewer), but adapt `DetailView` primary action by `MediaFilter` category.
   - Allow optional per-media external app paths in Settings (e.g., `mpv`, `foobar2000`, `NeeView`, `CDisplayEx`, `Okular`) with OS default open fallback.
-- **Verify:** DetailView UI tests confirming non-game works show localized media-open action instead of game-exe errors.
+- **Verify:** [R6 milestone](MILESTONES.md#r6-smart-external-open-for-non-game-works) records both managed builds, media resolution and launch regression checks, and Japanese and Traditional Chinese headless checks at 960 px.
 
 ### R7. Update backup manager & save-data sync export — `planned`
 - **Problem:** `.dlsite-client/backups` intentionally retains old versions forever, consuming disk space with no UI to inspect, restore, or prune; players moving between Windows PC and Steam Deck need portable save sync.

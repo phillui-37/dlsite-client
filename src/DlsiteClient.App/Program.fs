@@ -51,16 +51,53 @@ module Program =
                 .WithInterFont()
                 .LogToTrace()
                 .StartWithClassicDesktopLifetime(argv)
-        try
-            Views.SettingsView.flushPendingLocaleEmulator().GetAwaiter().GetResult()
-        with ex ->
-            Debug.WriteLine("LEProc save failed: " + ex.Message)
-        try
-            svc.Settings.FlushAsync().GetAwaiter().GetResult()
-        with ex ->
-            Debug.WriteLine("Settings save failed: " + ex.Message)
+        let result =
+            try
+                Views.SettingsView.flushPendingSettings().GetAwaiter().GetResult()
+                svc.Settings.FlushAsync().GetAwaiter().GetResult()
+                exitCode
+            with ex ->
+                Console.Error.WriteLine("Settings shutdown flush failed: " + ex.ToString())
+                if exitCode = 0 then 1 else exitCode
         svc.Launcher.WaitForActiveOwnedSessionsAsync().GetAwaiter().GetResult()
-        exitCode
+        result
+
+    let internal dispatchLaunch protocol argv isExternalMedia (openMedia: string -> MediaOpenResult) showMediaError showMissing startDesktop launchGame =
+        let struct (isSteamLaunch, workno) =
+            DlsiteClient.Platform.AppProtocol.ParseLaunchArguments(protocol, argv)
+        match Option.ofObj workno with
+        | None when isSteamLaunch ->
+            showMissing ()
+            1
+        | None -> startDesktop ()
+        | Some workno when isExternalMedia workno ->
+            let exitCode =
+                try
+                    let result = openMedia workno
+                    if result.HelperStillRunning then
+                        let exitCode = nonNull result.HelperExitCode
+                        if isSteamLaunch then
+                            let code =
+                                try exitCode.GetAwaiter().GetResult()
+                                with ex ->
+                                    Console.Error.WriteLine("Media open helper wait failed: " + ex.Message)
+                                    raise (MediaOpenException "mediaOpen.openFailed")
+                            if code <> 0 then raise (MediaOpenException "mediaOpen.openFailed")
+                        else
+                            task {
+                                try
+                                    let! code = exitCode
+                                    if code <> 0 then
+                                        Console.Error.WriteLine(String.Format("Warning: media open helper exited with code {0}", code))
+                                with ex ->
+                                    Console.Error.WriteLine("Warning: media open helper wait failed: " + ex.Message)
+                            } |> ignore
+                    0
+                with ex ->
+                    showMediaError ex
+                    1
+            if isSteamLaunch then exitCode else startDesktop ()
+        | Some workno -> launchGame isSteamLaunch workno
 
     // WebView2 needs STA on Windows. Harmless on Linux.
     [<STAThread>]
@@ -71,9 +108,6 @@ module Program =
         try
             let svc = build argv
             Services.shared <- Some svc
-            let struct (isSteamLaunch, workno) =
-                DlsiteClient.Platform.AppProtocol.ParseLaunchArguments(svc.Protocol, argv)
-
             let showLaunchFailure key line =
                 Localization.launchErrorText key line |> showFatal "DLsite Client"
 
@@ -84,37 +118,40 @@ module Program =
                     1
                 | _ -> 0
 
-            match Option.ofObj workno with
-            | None when isSteamLaunch ->
-                showLaunchFailure "launcher.workNotFound" 0
-                1
-            | None -> startDesktop svc argv
-            | Some workno ->
-                let result = svc.Launcher.TryProtocolLaunch workno
-                match result.Kind with
-                | ProtocolLaunchKind.Launched when isSteamLaunch -> waitForGame workno
-                | ProtocolLaunchKind.NeedsChoice when isSteamLaunch ->
-                    let decision = nonNull result.Decision
-                    let mutable selection = None
-                    steamLaunchPicker <- Some (decision, fun exe remember -> selection <- Some (exe, remember))
-                    let exitCode =
-                        try startDesktop svc argv
-                        finally steamLaunchPicker <- None
-                    match selection with
-                    | None -> exitCode
-                    | Some (exe, remember) ->
-                        try
-                            svc.Launcher.ConfirmAndLaunch(workno, exe, remember, decision.UseJapanLocale)
-                        with ex ->
-                            Debug.WriteLine(ex.Message)
-                        waitForGame workno
-                | ProtocolLaunchKind.Launched -> startDesktop svc argv
-                | ProtocolLaunchKind.NeedsChoice ->
-                    pendingPlayWorkno <- Some workno
-                    startDesktop svc argv
-                | _ ->
-                    showLaunchFailure (defaultArg (Option.ofObj result.ErrorKey) "launcher.startFailed") result.ErrorLine
-                    if isSteamLaunch then 1 else startDesktop svc argv
+            dispatchLaunch svc.Protocol argv
+                (fun workno ->
+                    svc.Library.GetWork workno |> Option.ofObj
+                    |> Option.exists (fun work -> LibraryService.IsExternalMedia work.WorkType))
+                svc.MediaOpener.Open
+                (fun ex -> showFatal "DLsite Client" (Localization.errorText ex))
+                (fun () -> showLaunchFailure "launcher.workNotFound" 0)
+                (fun () -> startDesktop svc argv)
+                (fun isSteamLaunch workno ->
+                    let result = svc.Launcher.TryProtocolLaunch workno
+                    match result.Kind with
+                    | ProtocolLaunchKind.Launched when isSteamLaunch -> waitForGame workno
+                    | ProtocolLaunchKind.NeedsChoice when isSteamLaunch ->
+                        let decision = nonNull result.Decision
+                        let mutable selection = None
+                        steamLaunchPicker <- Some (decision, fun exe remember -> selection <- Some (exe, remember))
+                        let exitCode =
+                            try startDesktop svc argv
+                            finally steamLaunchPicker <- None
+                        match selection with
+                        | None -> exitCode
+                        | Some (exe, remember) ->
+                            try
+                                svc.Launcher.ConfirmAndLaunch(workno, exe, remember, decision.UseJapanLocale)
+                            with ex ->
+                                Debug.WriteLine(ex.Message)
+                            waitForGame workno
+                    | ProtocolLaunchKind.Launched -> startDesktop svc argv
+                    | ProtocolLaunchKind.NeedsChoice ->
+                        pendingPlayWorkno <- Some workno
+                        startDesktop svc argv
+                    | _ ->
+                        showLaunchFailure (defaultArg (Option.ofObj result.ErrorKey) "launcher.startFailed") result.ErrorLine
+                        if isSteamLaunch then 1 else startDesktop svc argv)
         with ex ->
             showFatal "DLsite Client" ("Startup failed: " + ex.ToString())
             1
