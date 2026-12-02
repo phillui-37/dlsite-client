@@ -175,8 +175,6 @@ class SdkContracts(unittest.TestCase):
             self.assertEqual(0, compile_res.returncode, compile_res.stderr + compile_res.stdout)
             github_env = tmp_path / "github.env"
             github_env.write_text("", encoding="utf-8")
-            script_file = tmp_path / "check_sdk.ps1"
-            script_file.write_text(check_sdk_script, encoding="utf-8")
 
             # Point DOTNET_ROOT to a decoy dir to prove paths derive from the resolved dotnet.exe binary.
             decoy_root = tmp_path / "decoy-dotnet"
@@ -190,12 +188,16 @@ class SdkContracts(unittest.TestCase):
             env["STUB_EXIT_CODE"] = "0"
             env["PATH"] = f"{dotnet_root};{os.environ.get('PATH', '')}"
 
-            res = subprocess.run(
-                [pwsh, "-NoLogo", "-NoProfile", "-File", str(script_file)],
-                env=env,
-                text=True,
-                capture_output=True,
-            )
+            def run_check_sdk():
+                wrapped = "& {\n$ErrorActionPreference = 'Stop'\n" + check_sdk_script + "\n}"
+                return subprocess.run(
+                    [pwsh, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", wrapped],
+                    env=env,
+                    text=True,
+                    capture_output=True,
+                )
+
+            res = run_check_sdk()
             self.assertEqual(0, res.returncode, res.stderr + res.stdout)
             env_lines = [line for line in github_env.read_text(encoding="utf-8").splitlines() if line]
             self.assertFalse(any(re.match(r"(?i)MSBuildSDKsPath<<", line) for line in env_lines))
@@ -216,12 +218,7 @@ class SdkContracts(unittest.TestCase):
             # Non-zero exit code from dotnet --version must fail even when Sdks exists.
             env["STUB_EXIT_CODE"] = "1"
             github_env.write_text("", encoding="utf-8")
-            failed_cmd = subprocess.run(
-                [pwsh, "-NoLogo", "-NoProfile", "-File", str(script_file)],
-                env=env,
-                text=True,
-                capture_output=True,
-            )
+            failed_cmd = run_check_sdk()
             self.assertNotEqual(0, failed_cmd.returncode)
             self.assertEqual("", github_env.read_text(encoding="utf-8").strip())
 
@@ -229,12 +226,7 @@ class SdkContracts(unittest.TestCase):
             env["STUB_EXIT_CODE"] = "0"
             shutil.rmtree(expected_sdks)
             github_env.write_text("", encoding="utf-8")
-            bad = subprocess.run(
-                [pwsh, "-NoLogo", "-NoProfile", "-File", str(script_file)],
-                env=env,
-                text=True,
-                capture_output=True,
-            )
+            bad = run_check_sdk()
             self.assertNotEqual(0, bad.returncode)
             self.assertEqual("", github_env.read_text(encoding="utf-8").strip())
 
