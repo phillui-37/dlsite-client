@@ -40,7 +40,7 @@ class SdkContracts(unittest.TestCase):
     @classmethod
     def _extract_windows_check_sdk_script(cls, windows_job: str) -> str:
         check_sdk = cls._extract_windows_check_sdk(windows_job)
-        parts = re.split(r"(?m)^\s*run:\s*\|[-+]?\s*\r?$", check_sdk, maxsplit=1)
+        parts = re.split(r"(?m)^\s*run:\s*\|[-+]?(?:\s+#[^\r\n]*)?\s*\r?$", check_sdk, maxsplit=1)
         if len(parts) != 2:
             raise AssertionError("Check SDK step must define a literal block `run: |` script")
         return parts[1].lstrip("\r\n")
@@ -49,8 +49,8 @@ class SdkContracts(unittest.TestCase):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         windows_job = workflow.split("\n  windows:\n", 1)[1].split("\n  linux:\n", 1)[0]
 
-        # Ensure extraction terminates at any subsequent step (including unnamed `- run:`) and accepts `run: |-`.
-        sample_unnamed = "      - name: Check SDK\n        run: |-\n          echo ok\n      - run: echo next\n"
+        # Ensure extraction terminates at any subsequent step (including unnamed `- run:`) and accepts `run: |- # comment`.
+        sample_unnamed = "      - name: Check SDK\n        run: |- # PowerShell\n          echo ok\n      - run: echo next\n"
         self.assertEqual("echo ok", self._extract_windows_check_sdk_script(sample_unnamed).strip())
 
         check_sdk = self._extract_windows_check_sdk(windows_job)
@@ -113,12 +113,12 @@ class SdkContracts(unittest.TestCase):
                 continue
 
             if re.match(r"^(?:-\s+)?env\s*:", stripped):
-                if re.match(r"^(?:-\s+)?env\s*:\s*$", stripped):
+                if re.match(r"^(?:-\s+)?env\s*:\s*(?:#.*)?$", stripped):
                     in_env_indent = indent
                 else:
                     self.assertIsNone(yaml_override_re.search(stripped), f"YAML MSBuildSDKsPath override forbidden: {stripped}")
             elif re.match(r"^(?:-\s+)?run\s*:", stripped):
-                if re.match(r"^(?:-\s+)?run\s*:\s*[|>][-+]?\s*$", stripped):
+                if re.match(r"^(?:-\s+)?run\s*:\s*[|>][-+]?(?:\s+#.*)?\s*$", stripped):
                     in_run_indent = indent
                 else:
                     self.assertIsNone(ps_write_re.search(stripped), f"Only Check SDK may write MSBuildSDKsPath: {stripped}")
