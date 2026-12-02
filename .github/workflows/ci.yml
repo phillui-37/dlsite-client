@@ -29,10 +29,17 @@ jobs:
           global-json-file: global.json
       - name: Check SDK
         run: |
-          dotnet --version
-          if ($LASTEXITCODE -ne 0) { throw 'Could not select the SDK from global.json' }
-          "DOTNET_ROOT_X64=$env:DOTNET_ROOT" >> $env:GITHUB_ENV
-          'MSBuildSDKsPath=' >> $env:GITHUB_ENV
+          $dotnet = (Get-Command dotnet -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+          if (-not $dotnet) { throw 'Could not locate dotnet on PATH' }
+          $sdkVersion = ([string](& $dotnet --version | Select-Object -Last 1)).Trim()
+          if ($LASTEXITCODE -ne 0 -or -not $sdkVersion) { throw 'Could not select the SDK from global.json' }
+          Write-Host $sdkVersion
+          $sdkRoot = Split-Path -Parent $dotnet
+          $sdksPath = [System.IO.Path]::GetFullPath((Join-Path $sdkRoot "sdk\$sdkVersion\Sdks"))
+          if (-not (Test-Path -LiteralPath $sdksPath -PathType Container)) { throw "Selected SDK Sdks directory does not exist: $sdksPath" }
+          "DOTNET_ROOT=$sdkRoot" >> $env:GITHUB_ENV
+          "DOTNET_ROOT_X64=$sdkRoot" >> $env:GITHUB_ENV
+          "MSBuildSDKsPath=$sdksPath" >> $env:GITHUB_ENV
       - name: Static lint and contract checks
         run: |
           python -m unittest tests/lint_contract_tests.py tests/sdk_contract_tests.py -v

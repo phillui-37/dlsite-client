@@ -1,5 +1,10 @@
 import json
+import os
 from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
 import unittest
 
 
@@ -26,6 +31,148 @@ class SdkContracts(unittest.TestCase):
             with self.subTest(job=job_name):
                 job = workflow.split(f"\n  {job_name}:\n", 1)[1].split(f"\n  {next_job}:\n", 1)[0]
                 self.assertLess(job.index("global-json-file: global.json"), job.index("dotnet run"))
+
+    @staticmethod
+    def _extract_windows_check_sdk(windows_job: str) -> str:
+        after = windows_job.split("      - name: Check SDK\n", 1)[1]
+        return after.split("\n      - ", 1)[0]
+
+    def test_windows_ci_exports_selected_sdk_sdks_path(self):
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        windows_job = workflow.split("\n  windows:\n", 1)[1].split("\n  linux:\n", 1)[0]
+
+        # Ensure extraction terminates at any subsequent step, including unnamed `- run:` steps.
+        sample_unnamed = "      - name: Check SDK\n        run: |\n          echo ok\n      - run: echo next\n"
+        self.assertNotIn("echo next", self._extract_windows_check_sdk(sample_unnamed))
+
+        check_sdk = self._extract_windows_check_sdk(windows_job)
+        check_sdk_script = check_sdk.split("        run: |\n", 1)[1]
+        check_sdk_lines = [
+            line.strip()
+            for line in check_sdk_script.splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        other_windows_text = windows_job.replace(check_sdk, "", 1)
+        other_windows_lines = [
+            line.strip()
+            for line in other_windows_text.splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        # Reject any MSBuildSDKsPath write (GITHUB_ENV, PowerShell assignment/cmdlet, or YAML env override) outside Check SDK,
+        # and reject empty literal exports inside Check SDK (behavioral test below verifies Check SDK output).
+        empty_export_re = re.compile(r"(?i)MSBuildSDKsPath\s*=(?:['\"]|\s|$)")
+        any_write_re = re.compile(
+            r"(?i)(?:\$\{?env:MSBuildSDKsPath\}?\s*=|"
+            r"\bMSBuildSDKsPath\s*(?:=|<<)[^\r\n]*GITHUB_ENV|"
+            r"(?:^|[\s,{])(['\"]?)MSBuildSDKsPath\1\s*:|"
+            r"\b(?:Remove-Item|Set-Item|Clear-Item|ri|si|rm|del)\b[^\r\n]*\bMSBuildSDKsPath\b|"
+            r"SetEnvironmentVariable\s*\([^\r\n]*MSBuildSDKsPath)"
+        )
+        for sample in (
+            "env: { 'MSBuildSDKsPath': '' }",
+            'env: { "MSBuildSDKsPath": "" }',
+            "MSBuildSDKsPath: ''",
+            '"MSBuildSDKsPath=$null" >> $env:GITHUB_ENV',
+            "@('MSBuildSDKsPath<<EOF', 'EOF') >> $env:GITHUB_ENV",
+            "$env:MSBuildSDKsPath = ''",
+            "${env:MSBuildSDKsPath} = ''",
+            "Remove-Item Env:MSBuildSDKsPath",
+            "Set-Item Env:MSBuildSDKsPath ''",
+        ):
+            self.assertIsNotNone(any_write_re.search(sample), f"Pattern must match {sample}")
+        self.assertIsNone(any_write_re.search('Write-Host "MSBuildSDKsPath=$env:MSBuildSDKsPath"'))
+        for line in other_windows_lines:
+            self.assertIsNone(
+                any_write_re.search(line),
+                f"Only Check SDK may write MSBuildSDKsPath: {line}",
+            )
+        for line in check_sdk_lines:
+            self.assertIsNone(
+                empty_export_re.search(line),
+                f"Empty MSBuildSDKsPath export forbidden: {line}",
+            )
+        self.assertTrue(
+            any(re.search(r"(?i)MSBuildSDKsPath=\S+", line) for line in check_sdk_lines),
+            "Check SDK must export a non-empty MSBuildSDKsPath value",
+        )
+        self.assertLess(windows_job.index("actions/setup-dotnet@"), windows_job.index("      - name: Check SDK\n"))
+        self.assertLess(windows_job.index("      - name: Check SDK\n"), windows_job.index("dotnet run"))
+
+    @unittest.skipUnless(os.name == "nt", "Windows Check SDK step runs in pwsh on Windows")
+    def test_windows_ci_check_sdk_script_behavior(self):
+        pwsh = shutil.which("pwsh")
+        self.assertIsNotNone(pwsh, "pwsh is required on Windows to run the Check SDK contract")
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        windows_job = workflow.split("\n  windows:\n", 1)[1].split("\n  linux:\n", 1)[0]
+        check_sdk_script = self._extract_windows_check_sdk(windows_job).split("        run: |\n", 1)[1]
+
+        major, minor, _ = SDK["version"].split(".", 2)
+        rolled_version = f"{major}.{minor}.200"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            dotnet_root = tmp_path / "dotnet"
+            expected_sdks = dotnet_root / "sdk" / rolled_version / "Sdks"
+            expected_sdks.mkdir(parents=True)
+            stub = dotnet_root / "dotnet.cmd"
+            ok_stub = (
+                f"@echo off\r\n"
+                f'if "%~1"=="--version" if "%~2"=="" (echo {rolled_version}& exit /b 0)\r\n'
+                f"exit /b 1\r\n"
+            )
+            stub.write_text(ok_stub, encoding="ascii")
+            github_env = tmp_path / "github.env"
+            github_env.write_text("", encoding="utf-8")
+            script_file = tmp_path / "check_sdk.ps1"
+            script_file.write_text(check_sdk_script, encoding="utf-8")
+
+            # Point DOTNET_ROOT to a decoy dir to prove paths derive from the resolved dotnet binary.
+            decoy_root = tmp_path / "decoy-dotnet"
+            (decoy_root / "sdk" / rolled_version / "Sdks").mkdir(parents=True)
+            env = os.environ.copy()
+            env["DOTNET_ROOT"] = str(decoy_root)
+            env["GITHUB_ENV"] = str(github_env)
+            env["MSBuildSDKsPath"] = str(tmp_path / "stale-10-sdks")
+            env["PATH"] = f"{dotnet_root};{env.get('PATH', '')}"
+
+            res = subprocess.run(
+                [pwsh, "-NoLogo", "-NoProfile", "-File", str(script_file)],
+                env=env,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(0, res.returncode, res.stderr + res.stdout)
+            env_lines = [line for line in github_env.read_text(encoding="utf-8").splitlines() if line]
+            self.assertEqual(3, len(env_lines))
+            exported = dict(line.split("=", 1) for line in env_lines)
+            self.assertEqual({"DOTNET_ROOT", "DOTNET_ROOT_X64", "MSBuildSDKsPath"}, set(exported))
+            self.assertTrue(Path(exported["DOTNET_ROOT"]).samefile(dotnet_root))
+            self.assertTrue(Path(exported["DOTNET_ROOT_X64"]).samefile(dotnet_root))
+            self.assertTrue(Path(exported["MSBuildSDKsPath"]).samefile(expected_sdks))
+
+            # Non-zero exit code from dotnet --version must fail even when Sdks exists.
+            stub.write_text(f"@echo off\r\necho {rolled_version}\r\nexit /b 1\r\n", encoding="ascii")
+            github_env.write_text("", encoding="utf-8")
+            failed_cmd = subprocess.run(
+                [pwsh, "-NoLogo", "-NoProfile", "-File", str(script_file)],
+                env=env,
+                text=True,
+                capture_output=True,
+            )
+            self.assertNotEqual(0, failed_cmd.returncode)
+            self.assertEqual("", github_env.read_text(encoding="utf-8").strip())
+
+            # Missing Sdks directory must fail before exporting.
+            stub.write_text(ok_stub, encoding="ascii")
+            shutil.rmtree(expected_sdks)
+            github_env.write_text("", encoding="utf-8")
+            bad = subprocess.run(
+                [pwsh, "-NoLogo", "-NoProfile", "-File", str(script_file)],
+                env=env,
+                text=True,
+                capture_output=True,
+            )
+            self.assertNotEqual(0, bad.returncode)
+            self.assertEqual("", github_env.read_text(encoding="utf-8").strip())
 
 
 if __name__ == "__main__":
