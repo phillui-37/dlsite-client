@@ -152,6 +152,8 @@ Linux CI exposed an early-exit credential-helper race: writing to closed stdin r
 
 The local CI uses the current stable Node 24 actions: checkout 7.0.1, upload-artifact 7.0.2 and download-artifact 8.0.2. Runner 2.338.0 meets their runtime requirements. Upload MSI/AppImage without ZIP compression because these files already contain compressed payloads.
 
+Windows CI explicitly exports `MSBuildSDKsPath` for the SDK selected by `global.json` after verifying that its `Sdks` directory exists. Writing an empty `MSBuildSDKsPath=` to `GITHUB_ENV` cannot unset a host-inherited value; it causes MSBuild SDK resolution to fail with MSB4236, while the inherited Scoop LTS path directs MSBuild to the .NET 10 `Sdks` directory.
+
 ## ADR-026: Linux first-run app-data paths
 
 AppImage first-run testing exposed Environment.GetFolderPath(ApplicationData) returning an empty string when XDG_CONFIG_HOME does not exist. Request SpecialFolderOption.DoNotVerify so path resolution precedes directory creation. Test an absent XDG config directory; do not change process working-directory rules for WebKit.
