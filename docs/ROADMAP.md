@@ -62,12 +62,12 @@ Post-M6 enhancement backlog. Each item is scoped as an independent slice to upda
   - Allow optional per-media external app paths in Settings (e.g., `mpv`, `foobar2000`, `NeeView`, `CDisplayEx`, `Okular`) with OS default open fallback.
 - **Verify:** [R6 milestone](MILESTONES.md#r6-smart-external-open-for-non-game-works) records both managed builds, media resolution and launch regression checks, and Japanese and Traditional Chinese headless checks at 960 px.
 
-### R7. Update backup manager & save-data sync export — `planned`
+### R7. Update backup manager & save-data sync export — `done`
 - **Problem:** `.dlsite-client/backups` intentionally retains old versions forever, consuming disk space with no UI to inspect, restore, or prune; players moving between Windows PC and Steam Deck need portable save sync.
 - **Scope:**
   - Add a Backup Manager section (per-work backup size/date, one-click Restore via `InstallStaging`, and Prune old backups).
   - Add one-click Save Snapshot / Export and optional Ludusavi custom-game YAML export for Syncthing/Rclone cross-device save sync.
-- **Verify:** Core backup enumeration/restore/prune tests ensuring live installs and saves remain intact on failure.
+- **Verified:** [R7 milestone](MILESTONES.md#r7-update-backup-manager-and-save-data-sync-export) records both managed builds, backup discovery/lock/restore/prune and save/Ludusavi export regression checks, and Japanese and Traditional Chinese headless checks at 960 px.
 
 ---
 

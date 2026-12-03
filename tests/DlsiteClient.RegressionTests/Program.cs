@@ -75,6 +75,500 @@ await CheckPersonalMetadata(root, Check, Write);
 await CheckSteamShortcuts(root, Check);
 await CheckExternalMedia(root, Check, Write, MediaProbeOutput);
 await CheckRejectedSettingsWrite(root, Check);
+await CheckR7(root, Check, Write);
+
+static async Task CheckR7(string root, Action<bool, string> check, Action<string, string> write)
+{
+    var paths = new TestPaths(Path.Combine(root, "r7-app"));
+    var services = new ServiceCollection();
+    services.AddLogging();
+    services.AddSingleton<ICredentialStore, EmptyCredentials>();
+    services.AddSingleton<IProcessLocale, NoProcess>();
+    services.AddDlsiteCore(paths);
+    await using var provider = services.BuildServiceProvider();
+    var db = provider.GetRequiredService<LibraryDatabase>();
+    var settings = provider.GetRequiredService<SettingsService>();
+    var parent = Path.Combine(settings.Current.LibraryDirectory, "Game", "Maker");
+    var install = Path.Combine(parent, "Game [1]'s");
+    var other = Path.Combine(parent, "Other");
+    var recovery = Path.Combine(parent, ".dlsite-client");
+    var backups = Path.Combine(recovery, "backups");
+    var output = Directory.CreateDirectory(Path.Combine(root, "r7-export")).FullName;
+    const string workno = "RJR7";
+    const string latest = "2026-12-01";
+    const string restoredRevision = "2026-11-01";
+    var work = new WorkItem { Workno = workno, WorkName = "Game's\nTitle", UpdateDate = latest };
+    db.UpsertWorks([work, new WorkItem { Workno = "RJOTHER" }, new WorkItem { Workno = "RJSHARED" }]);
+    db.SetDownloaded(workno, true, install, latest);
+    db.SetDownloaded("RJOTHER", true, other, latest);
+    var library = provider.GetRequiredService<LibraryService>();
+    var manager = provider.GetRequiredService<BackupManagerService>();
+    var export = provider.GetRequiredService<SaveExportService>();
+    var launcher = provider.GetRequiredService<LauncherService>();
+    var downloads = provider.GetRequiredService<DownloadQueueService>();
+    var independentLauncher = new LauncherService(db, new CountingStarter(), NullLogger<LauncherService>.Instance,
+        new FakeGames(), paths: paths) { LaunchLockDirectory = Path.Combine(root, "r7-launch-locks") };
+    var independent = new BackupManagerService(db, library, settings, paths, independentLauncher, downloads,
+        NullLogger<BackupManagerService>.Instance);
+    var timestamp = new DateTimeOffset(2026, 11, 1, 1, 2, 3, TimeSpan.Zero);
+
+    string NewBackup(string? origin, BackupMetadata? metadata = null, bool malformed = false)
+    {
+        var path = Path.Combine(backups, Guid.NewGuid().ToString("N"));
+        write(Path.Combine(path, "game.exe"), "old");
+        write(Path.Combine(path, "saves", "slot.dat"), "stale");
+        if (origin is not null) write(path + ".origin.txt", origin);
+        if (metadata is not null)
+            write(path + ".meta.json", JsonSerializer.Serialize(metadata, AppJsonContext.Default.BackupMetadata));
+        if (malformed) write(path + ".meta.json", "{ broken");
+        return path;
+    }
+
+    static bool Error(string key, Action operation)
+    {
+        try { operation(); }
+        catch (BackupOperationException ex) when (ex.ErrorKey == key) { return true; }
+        return false;
+    }
+
+    write(Path.Combine(install, "game.exe"), "current");
+    var save = Path.Combine("saves", "slot.dat");
+    string[] saveFiles = [save, Path.Combine("SaveData", "sub", "profile.bin"), Path.Combine("Save", "x"),
+        "sAvE1.rvDATA", "Save2.rvdata2", "save3.rxdata", "extra.SAV", "e.save", "e.rpgsave", "e.rmmzsave"];
+    foreach (var relative in saveFiles) write(Path.Combine(install, relative), "live");
+    write(Path.Combine(install, "Actors.rvdata2"), "game data");
+    write(Path.Combine(install, ".dlsite-client", "ignored.sav"), "internal");
+    Directory.CreateDirectory(Path.Combine(install, "empty", "saves"));
+    var globName = OperatingSystem.IsWindows() ? "[{slot}]'.sav" : "[{slot}]*?'.sav";
+    write(Path.Combine(install, globName), "live");
+    var expected = saveFiles.Append(globName).Order(StringComparer.Ordinal);
+    check(SaveDataRules.EnumerateSaveFiles(install).SequenceEqual(expected), "R7 save rules match staging predicates and skip recovery files");
+    var targets = SaveDataRules.EnumerateSaveTargets(install);
+    check(targets.Count == expected.Count() && targets.Contains("saves") && targets.Contains("SaveData")
+        && targets.Contains("Save") && !targets.Contains(save), "R7 Ludusavi groups nonempty save directories");
+
+    var dataHome = Path.Combine(root, "r7-xdg");
+    static string Hash(string path) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(path)));
+    var prefix = Path.Combine(dataHome, "dlsite-client", "compatdata", Hash(install));
+    var exportWithPrefix = new SaveExportService(library, NullLogger<SaveExportService>.Instance, dataHome);
+    check(exportWithPrefix.GetLinuxPrefixHintPath(install) is null, "R7 absent Linux prefix has no hint");
+    Directory.CreateDirectory(prefix);
+    var snapshot = exportWithPrefix.ExportSaveSnapshot(workno, output);
+    check(snapshot.FileCount == expected.Count() && snapshot.TotalBytes == 4 * snapshot.FileCount
+        && snapshot.LinuxPrefixHintPath == prefix
+        && expected.All(file => File.ReadAllText(Path.Combine(snapshot.ExportPath, file)) == "live"),
+        "R7 snapshot preserves relative paths and reports size and compatdata hint");
+    var collisionTime = DateTime.UtcNow;
+    for (var i = -1; i <= 5; i++)
+        Directory.CreateDirectory(Path.Combine(output, workno + "-saves-" +
+            collisionTime.AddSeconds(i).ToString("yyyyMMdd-HHmmss", System.Globalization.CultureInfo.InvariantCulture)));
+    check(export.ExportSaveSnapshot(workno, output).ExportPath.EndsWith("-2", StringComparison.Ordinal),
+        "R7 snapshot disambiguates an existing timestamp");
+    var unusual = new WorkItem { Workno = workno, IsDownloaded = true, WorkName = "A\u0080B\u0085C\u2028D\ud800E\uffffF\ufdd0G\U0001fffeH😀" };
+    check(export.BuildLudusaviYaml(unusual, install, out _).Contains("A B C D E F G H😀"), "R7 YAML sanitizes unsupported scalars and noncharacters as single spaces while preserving supplementary Unicode");
+    foreach (var badChar in new[] { "\u0080", "\ufdd0", "\U0001fffe" })
+    {
+        var invalidSave = Path.Combine(install, "slot" + badChar + ".sav");
+        write(invalidSave, "save");
+        try
+        {
+            check(Error("saves.invalidPath", () => export.BuildLudusaviYaml(unusual, install, out _)),
+                $"R7 YAML rejects paths containing U+{(int)Rune.GetRuneAt(badChar, 0).Value:X4}");
+        }
+        finally { File.Delete(invalidSave); }
+    }
+    var yamlPath = Path.Combine(output, workno + "-ludusavi.yaml");
+    write(yamlPath, "previous YAML");
+    check(Error("saves.fileExists", () => export.ExportLudusaviYaml(workno, output, overwrite: false))
+        && File.ReadAllText(yamlPath) == "previous YAML", "R7 YAML export preserves customized content until overwrite");
+    var yaml = exportWithPrefix.ExportLudusaviYaml(workno, output, overwrite: true);
+    check(yaml.FilePath == yamlPath && File.ReadAllText(yamlPath) == yaml.YamlContent
+        && yaml.YamlContent.StartsWith("customGames:\n  - name: 'DLsite RJR7 - Game''s Title'\n    files:\n", StringComparison.Ordinal)
+        && yaml.YamlContent.Contains("[[][{]slot[}][]]" + (OperatingSystem.IsWindows() ? "" : "[*][?]") + "''.sav'")
+        && yaml.EntryCount == targets.Count && yaml.LinuxPrefixHintPath == prefix
+        && !yaml.YamlContent.Contains("registry") && !Directory.EnumerateFileSystemEntries(output, ".tmp-dlsite-saves-*").Any(),
+        "R7 Ludusavi emits escaped paths and atomically replaces the YAML");
+    using (var cancelled = new CancellationTokenSource())
+    {
+        cancelled.Cancel();
+        try { export.ExportLudusaviYaml(workno, output, overwrite: true, ct: cancelled.Token); throw new Exception("Expected cancellation"); }
+        catch (OperationCanceledException) { }
+        check(File.ReadAllText(yamlPath) == yaml.YamlContent, "R7 cancelled YAML export preserves the existing file");
+    }
+    Directory.CreateDirectory(other);
+    Directory.CreateDirectory(recovery);
+    var outputCount = Directory.GetFileSystemEntries(output).Length;
+    check(Error("saves.noSavesFound", () => export.ExportSaveSnapshot("RJOTHER", output))
+        && Directory.GetFileSystemEntries(output).Length == outputCount, "R7 no-save export creates no folder");
+    check(Error("saves.noSavesFound", () => export.ExportLudusaviYaml("RJOTHER", output))
+        && Error("saves.invalidDestination", () => export.ExportSaveSnapshot(workno, Path.Combine(install, "saves")))
+        && Error("saves.invalidDestination", () => export.ExportLudusaviYaml(workno, recovery)),
+        "R7 exports reject empty saves and install or recovery destinations");
+
+    var metadata = NewBackup(install, new(workno, timestamp, restoredRevision));
+    var legacy = NewBackup(install);
+    File.SetLastWriteTimeUtc(legacy + ".origin.txt", timestamp.AddDays(-1).UtcDateTime);
+    var orphan = NewBackup(null);
+    var malformed = NewBackup(install, malformed: true);
+    var forged = NewBackup(other, new(workno, timestamp, latest));
+    db.SetDownloaded("RJSHARED", true, other, latest);
+    var ambiguous = NewBackup(other);
+    write(Path.Combine(backups, "not-a-guid", "data"), "ignored");
+    var entries = manager.ListAllBackups().ToDictionary(entry => entry.BackupPath);
+    var summary = manager.GetStorageSummary();
+    check(entries.Count == 6 && summary is { VerifiedCount: 2, VerifiedTotalBytes: 16, UnverifiedCount: 4, UnverifiedTotalBytes: 32 }
+        && entries[metadata] is { IsVerified: true, IsApproximateDate: false, SizeBytes: 8, RecordedLocalUpdateDate: restoredRevision }
+        && entries[metadata].CreatedAtUtc == timestamp && entries[legacy].CreatedAtUtc == timestamp.AddDays(-1)
+        && entries[legacy] is { IsVerified: true, IsApproximateDate: true, RecordedLocalUpdateDate: null }
+        && new[] { orphan, malformed, forged, ambiguous }.All(path => !entries[path].IsVerified)
+        && manager.ListBackupsForWork(workno).First(entry => entry.IsVerified).BackupPath == metadata,
+        "R7 discovery verifies metadata and unique legacy ownership and reports unsafe or unknown entries");
+
+    var id = Path.GetFileName(metadata);
+    var lockDir = Directory.CreateDirectory(Path.Combine(paths.AppDataRoot, "work-locks")).FullName;
+    var lockFile = Path.Combine(lockDir, Hash(OperatingSystem.IsWindows() ? install.ToUpperInvariant() : install) + ".lock");
+    var start = new ProcessStartInfo(Environment.ProcessPath!)
+    {
+        RedirectStandardInput = true, RedirectStandardOutput = true, UseShellExecute = false,
+    };
+    start.ArgumentList.Add("--hold-launch-lease");
+    start.ArgumentList.Add(lockFile);
+    using (var holder = Process.Start(start)!)
+    {
+        try
+        {
+            check(await holder.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(5)) == "LEASE_READY"
+                && Error("backup.busy", () => manager.RestoreBackup(workno, id))
+                && Error("backup.busy", () => manager.DeleteBackup(workno, id)), "R7 another process blocks restore and delete");
+        }
+        finally
+        {
+            holder.StandardInput.Close();
+            await holder.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        }
+    }
+    check(launcher.TryBeginPreparation(workno) && Error("backup.workBusy", () => manager.RestoreBackup(workno, id)),
+        "R7 launcher preparation blocks restore");
+    launcher.CancelPreparation(workno);
+    var games = new FakeGames { Running = true };
+    var activeLauncher = new LauncherService(db, new CountingStarter(), NullLogger<LauncherService>.Instance,
+        games, paths: paths) { PollInterval = TimeSpan.FromMilliseconds(5) };
+    activeLauncher.ConfirmAndLaunch(workno, Path.Combine(install, "game.exe"), false, false);
+    try
+    {
+        check(Error("backup.busy", () => independent.RestoreBackup(workno, id))
+            && Error("backup.busy", () => independent.DeleteBackup(workno, id))
+            && independent.PruneLibraryBackups(0).DeletedCount == 0,
+            "R7 independent backup manager cannot mutate a destination held by launch monitoring");
+    }
+    finally
+    {
+        games.Running = false;
+        await activeLauncher.WaitForGameExitAsync(workno).WaitAsync(TimeSpan.FromSeconds(5));
+    }
+    var activeTokens = (System.Collections.Concurrent.ConcurrentDictionary<string, CancellationTokenSource>)
+        typeof(DownloadQueueService).GetField("_cts", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(downloads)!;
+    using (var active = new CancellationTokenSource())
+    {
+        activeTokens[workno] = active;
+        try
+        {
+            check(downloads.IsWorkActive(workno) && Error("backup.workBusy", () => manager.DeleteBackup(workno, id)),
+                "R7 active queue cancellation token blocks delete");
+        }
+        finally { activeTokens.TryRemove(workno, out _); }
+    }
+    var queueJobs = (List<DownloadJob>)typeof(DownloadQueueService)
+        .GetField("_jobs", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(downloads)!;
+    var queueGate = typeof(DownloadQueueService)
+        .GetField("_gate", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(downloads)!;
+    lock (queueGate)
+    {
+        var job = new DownloadJob { Workno = workno };
+        queueJobs.Add(job);
+        try
+        {
+            foreach (var state in new[] { DownloadJobState.Downloading, DownloadJobState.Extracting })
+            {
+                job.State = state;
+                check(downloads.IsWorkActive(workno) && Error("backup.workBusy", () => manager.RestoreBackup(workno, id)),
+                    "R7 restore refuses queue state " + state);
+            }
+        }
+        finally { queueJobs.Remove(job); }
+    }
+
+    if (OperatingSystem.IsWindows())
+    {
+        using var locked = new FileStream(Path.Combine(metadata, "game.exe"), FileMode.Open, FileAccess.Read, FileShare.None);
+        try { manager.RestoreBackup(workno, id); throw new Exception("Expected backup copy failure"); }
+        catch (IOException) { }
+        check(File.ReadAllText(Path.Combine(install, "game.exe")) == "current"
+            && File.ReadAllText(Path.Combine(install, save)) == "live",
+            "R7 copy failure preserves the live installation and saves");
+    }
+    var link = Path.Combine(install, "linked.sav");
+    var sourceLink = Path.Combine(metadata, "linked.sav");
+    try
+    {
+        File.CreateSymbolicLink(link, Path.Combine(install, save));
+        File.CreateSymbolicLink(sourceLink, Path.Combine(install, save));
+    }
+    catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or PlatformNotSupportedException)
+    {
+        Console.WriteLine("SKIP R7 symbolic-link checks: " + ex.Message);
+    }
+    if (File.Exists(link))
+    {
+        check(!SaveDataRules.EnumerateSaveFiles(install).Contains("linked.sav"), "R7 save enumeration skips linked files");
+        File.Delete(link);
+    }
+    if (File.Exists(sourceLink))
+    {
+        check(Error("backup.unsafePath", () => manager.RestoreBackup(workno, id))
+            && Error("backup.unsafePath", () => manager.DeleteBackup(workno, id)),
+            "R7 restore and delete reject a backup containing links");
+        File.Delete(sourceLink);
+    }
+    if (OperatingSystem.IsWindows())
+    {
+        var junctionPath = Path.Combine(install, "save", "linked");
+        var junctionStart = new ProcessStartInfo("cmd.exe")
+        {
+            Arguments = $"/d /c mklink /J \"{junctionPath}\" \"{other}\"",
+            RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false,
+        };
+        write(Path.Combine(other, "linked.sav"), "outside install");
+        using var junction = Process.Start(junctionStart)!;
+        await junction.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        if (junction.ExitCode == 0)
+        {
+            check(SaveDataRules.EnumerateSaveFiles(install).SequenceEqual(expected)
+                && Error("saves.installMissing", () => export.BuildLudusaviYaml(
+                    library.GetWork(workno)!, junctionPath, out _))
+                && Error("saves.invalidDestination", () => export.ExportSaveSnapshot(workno, junctionPath)),
+                "R7 junctions are skipped during export and rejected as roots");
+            Directory.Delete(junctionPath);
+        }
+        else Console.WriteLine("SKIP R7 junction check: " + await junction.StandardError.ReadToEndAsync());
+    }
+
+    void LinkDirectory(string path, string target)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            Directory.CreateSymbolicLink(path, target);
+            return;
+        }
+        using var command = Process.Start(new ProcessStartInfo("cmd.exe", $"/d /c mklink /J \"{path}\" \"{target}\"")
+        {
+            RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false
+        })!;
+        if (!command.WaitForExit(5000) || command.ExitCode != 0)
+            throw new IOException("Could not create junction " + path);
+    }
+
+    var outside = Directory.CreateDirectory(Path.Combine(root, "r7-junction-target")).FullName;
+    var stagingParent = Path.Combine(recovery, "staging");
+    if (Directory.Exists(stagingParent)) Directory.Delete(stagingParent);
+    LinkDirectory(stagingParent, outside);
+    try
+    {
+        check(Error("backup.unsafePath", () => new InstallStaging(install, recovery).Dispose())
+            && Error("backup.unsafePath", () => manager.RestoreBackup(workno, id))
+            && !Directory.EnumerateFileSystemEntries(outside).Any()
+            && File.ReadAllText(Path.Combine(install, "game.exe")) == "current",
+            "R7 staging junction rejects ordinary construction and restore");
+    }
+    finally { Directory.Delete(stagingParent); }
+
+    using (var stage = new InstallStaging(install, recovery))
+    {
+        write(Path.Combine(stage.StagePath, "game.exe"), "staged");
+        Directory.Move(backups, backups + "-original");
+        LinkDirectory(backups, outside);
+        try
+        {
+            check(Error("backup.unsafePath", () => stage.Commit())
+                && !Directory.EnumerateFileSystemEntries(outside).Any()
+                && File.ReadAllText(Path.Combine(install, "game.exe")) == "current",
+                "R7 commit rejects a replaced backups parent before writing sidecars or moving live files");
+        }
+        finally
+        {
+            Directory.Delete(backups);
+            Directory.Move(backups + "-original", backups);
+        }
+    }
+
+    var backupSubdir = Path.Combine(metadata, "saves");
+    LinkDirectory(Path.Combine(metadata, "outside"), outside);
+    try
+    {
+        check(Error("backup.unsafePath", () => manager.RestoreBackup(workno, id)),
+            "R7 restore rejects a static junction or directory symlink");
+    }
+    finally { Directory.Delete(Path.Combine(metadata, "outside")); }
+    var swapped = false;
+    manager.BeforeRestoreEntryOpen = path =>
+    {
+        if (path != backupSubdir) return;
+        Directory.Move(backupSubdir, backupSubdir + "-original");
+        LinkDirectory(backupSubdir, outside);
+        swapped = true;
+    };
+    try
+    {
+        check(Error("backup.unsafePath", () => manager.RestoreBackup(workno, id)) && swapped
+            && File.ReadAllText(Path.Combine(install, "game.exe")) == "current",
+            "R7 restore rejects a directory replaced by a junction during traversal");
+    }
+    finally
+    {
+        manager.BeforeRestoreEntryOpen = null;
+        if (swapped)
+        {
+            Directory.Delete(backupSubdir);
+            Directory.Move(backupSubdir + "-original", backupSubdir);
+        }
+    }
+
+    write(Path.Combine(install, "save", "slot01.sav"), "live directory save");
+    write(Path.Combine(install, "slot01.sav"), "live file save");
+    write(Path.Combine(install, "data", "nested.sav"), "live nested save");
+    Directory.CreateDirectory(Path.Combine(install, "empty-save-holder", "save"));
+    write(Path.Combine(metadata, "save"), "staged file");
+    write(Path.Combine(metadata, "slot01.sav", "data"), "staged directory");
+    write(Path.Combine(metadata, "data"), "staged non-save file");
+    write(Path.Combine(metadata, "empty-save-holder"), "staged regular file survives empty save dir");
+    check(RecoveryTreeCopy.LinuxNoFollowFlag(System.Runtime.InteropServices.Architecture.X64) == 0x20000
+        && RecoveryTreeCopy.LinuxNoFollowFlag(System.Runtime.InteropServices.Architecture.Arm64) == 0x8000,
+        "R7 Linux O_NOFOLLOW flag matches x64 and arm64 kernel constants");
+    var restored = manager.RestoreBackup(workno, id);
+    check(File.ReadAllText(Path.Combine(install, "save", "slot01.sav")) == "live directory save"
+        && File.ReadAllText(Path.Combine(install, "slot01.sav")) == "live file save"
+        && File.ReadAllText(Path.Combine(install, "data", "nested.sav")) == "live nested save"
+        && File.Exists(Path.Combine(install, "empty-save-holder"))
+        && File.ReadAllText(Path.Combine(install, "empty-save-holder")) == "staged regular file survives empty save dir",
+        "R7 restore preserves live saves across file, directory, and nested save-descendant collisions while keeping staged files over empty save dirs");
+    var safetyMeta = JsonSerializer.Deserialize(File.ReadAllText(restored.SafetyBackupPath + ".meta.json"),
+        AppJsonContext.Default.BackupMetadata);
+    check(restored.RestoredLocalUpdateDate == restoredRevision && safetyMeta?.LocalUpdateDate == latest
+        && File.ReadAllText(restored.SafetyBackupPath + ".origin.txt") == install
+        && File.ReadAllText(Path.Combine(restored.SafetyBackupPath, "game.exe")) == "current"
+        && File.ReadAllText(Path.Combine(install, "game.exe")) == "old"
+        && File.ReadAllText(Path.Combine(install, save)) == "live"
+        && File.ReadAllText(Path.Combine(metadata, save)) == "stale"
+        && File.ReadAllText(Path.Combine(metadata, "game.exe")) == "old"
+        && expected.All(file => File.ReadAllText(Path.Combine(install, file)) == "live")
+        && library.GetWork(workno)?.LocalUpdateDate == restoredRevision, "R7 restore preserves live saves, source and safety backup, and updates DB");
+    manager.RestoreBackup(workno, Path.GetFileName(legacy));
+    check(library.GetWork(workno) is { LocalUpdateDate: null, HasUpdate: true }, "R7 legacy restore leaves update visible");
+
+    using (var connection = new SqliteConnection(new SqliteConnectionStringBuilder
+    {
+        DataSource = Path.Combine(paths.AppDataRoot, "library.db"),
+    }.ToString()))
+    {
+        connection.Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            CREATE TRIGGER r7_reject_restore BEFORE UPDATE OF local_update_date ON works
+            BEGIN SELECT RAISE(ABORT, 'r7 reject restore'); END;
+            """;
+        command.ExecuteNonQuery();
+        write(Path.Combine(install, "game.exe"), "pre-DB-failure");
+        var count = manager.ListAllBackups().Count;
+        check(Error("backup.restoreDbFailed", () => manager.RestoreBackup(workno, id))
+            && manager.ListAllBackups().Count == count + 1
+            && File.ReadAllText(Path.Combine(install, "game.exe")) == "old"
+            && File.ReadAllText(Path.Combine(install, save)) == "live"
+            && File.ReadAllText(Path.Combine(metadata, "game.exe")) == "old",
+            "R7 DB failure leaves restored install, safety backup and source intact");
+        command.CommandText = "DROP TRIGGER r7_reject_restore";
+        command.ExecuteNonQuery();
+    }
+    var preview = manager.PreviewPrune(1);
+    var beforePrune = manager.ListAllBackups().Where(entry => entry.IsVerified).ToArray();
+    check(preview.Targets.SequenceEqual(beforePrune.Skip(1)) && preview.TotalBytes == preview.Targets.Sum(entry => entry.SizeBytes),
+        "R7 prune preview honors keep count and excludes unverified entries");
+    var staleTrash = Path.Combine(recovery, "trash", Guid.NewGuid().ToString("N"));
+    write(Path.Combine(staleTrash, "leftover"), "stale");
+    write(Path.Combine(backups, Path.GetFileName(staleTrash)) + ".origin.txt", install);
+    manager.DeleteBackup(workno, id);
+    check(!Directory.Exists(metadata) && !File.Exists(metadata + ".meta.json") && !File.Exists(metadata + ".origin.txt")
+        && !Directory.Exists(staleTrash) && !File.Exists(Path.Combine(backups, Path.GetFileName(staleTrash)) + ".origin.txt"),
+        "R7 manual deletion removes both sidecars and retries stale trash");
+    var pruneAll = manager.PreviewPrune(0);
+    var added = NewBackup(install, new(workno, timestamp.AddMinutes(1), latest));
+    var result = manager.PruneLibraryBackups(0, pruneAll.Targets.Select(entry => entry.BackupId).ToHashSet(StringComparer.Ordinal));
+    check(result.DeletedCount == pruneAll.Targets.Count && result.ReclaimedBytes == pruneAll.TotalBytes
+        && result.FailedCount == 0 && Directory.Exists(added) && Directory.Exists(orphan),
+        "R7 prune only deletes verified IDs included in the confirmed preview");
+    var newer = NewBackup(install, new(workno, timestamp.AddDays(1), latest));
+    var allowed = manager.PreviewPrune(1).Targets.Select(entry => entry.BackupId).ToHashSet(StringComparer.Ordinal);
+    check(allowed.SetEquals([Path.GetFileName(added)]), "R7 preview initially targets the older backup");
+    manager.BeforePruneDestinationLock = _ => independent.DeleteBackup(workno, Path.GetFileName(newer));
+    try
+    {
+        check(manager.PruneLibraryBackups(1, allowed) is { DeletedCount: 0, FailedCount: 0 }
+            && Directory.Exists(added) && !Directory.Exists(newer),
+            "R7 prune retains the sole remaining backup after concurrent deletion of the newer one");
+    }
+    finally { manager.BeforePruneDestinationLock = null; }
+
+    var cache = Directory.CreateDirectory(Path.Combine(settings.Current.CacheDirectory, workno)).FullName;
+    using (var zip = ZipFile.Open(Path.Combine(cache, "update.zip"), ZipArchiveMode.Create))
+    using (var writer = new StreamWriter(zip.CreateEntry("game.exe").Open())) writer.Write("extracted");
+    var extract = typeof(DownloadQueueService).GetMethod("ExtractWorkAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
+    var runningGame = new FakeGames { Running = true };
+    var queueBlocker = new LauncherService(db, new CountingStarter(), NullLogger<LauncherService>.Instance,
+        runningGame, paths: paths) { PollInterval = TimeSpan.FromMilliseconds(5) };
+    queueBlocker.ConfirmAndLaunch(workno, Path.Combine(install, "game.exe"), false, false);
+    var busyJob = new DownloadJob { Workno = workno, State = DownloadJobState.Extracting };
+    lock (queueGate) queueJobs.Add(busyJob);
+    try
+    {
+        await (Task)extract.Invoke(downloads, [workno, CancellationToken.None])!;
+        check(busyJob is { State: DownloadJobState.Failed, ErrorMessage: "backup.workBusy" }
+            && File.ReadAllText(Path.Combine(install, "game.exe")) == "old",
+            "R7 extraction fails cleanly while an independent launch holds the destination");
+    }
+    finally
+    {
+        lock (queueGate) queueJobs.Remove(busyJob);
+        runningGame.Running = false;
+        await queueBlocker.WaitForGameExitAsync(workno).WaitAsync(TimeSpan.FromSeconds(5));
+    }
+    var checkedCommit = false;
+    downloads.BeforeInstallCommit = () =>
+    {
+        checkedCommit = Error("backup.busy", () => independent.RestoreBackup(workno, Path.GetFileName(added)))
+            && Error("backup.busy", () => independent.DeleteBackup(workno, Path.GetFileName(added)))
+            && independentLauncher.TryProtocolLaunch(workno).ErrorKey == "backup.workBusy"
+            && File.ReadAllText(Path.Combine(install, "game.exe")) == "old";
+    };
+    try
+    {
+        await (Task)extract.Invoke(downloads, [workno, CancellationToken.None])!;
+        check(checkedCommit && File.ReadAllText(Path.Combine(install, "game.exe")) == "extracted"
+            && db.GetWork(workno)?.LocalUpdateDate == latest,
+            "R7 extraction holds the destination lease during the pre-commit interleaving and updates the DB");
+    }
+    finally { downloads.BeforeInstallCommit = null; }
+
+    db.UpsertWorks([new WorkItem { Workno = "RJUNINSTALLED" }]);
+    var discovered = Path.Combine(settings.Current.LibraryDirectory, "Game", "OldMaker", "OldTitle",
+        ".dlsite-client", "backups", Guid.NewGuid().ToString("N"));
+    write(Path.Combine(discovered, "payload"), "uninstalled");
+    write(discovered + ".meta.json", JsonSerializer.Serialize(new BackupMetadata("RJUNINSTALLED", timestamp, latest),
+        AppJsonContext.Default.BackupMetadata));
+    check(manager.ListBackupsForWork("RJUNINSTALLED").Single() is { IsVerified: true, OriginPath: null },
+        "R7 bounded Game scan finds a metadata-owned backup for an uninstalled work");
+    manager.DeleteBackup("RJUNINSTALLED", Path.GetFileName(discovered));
+    check(!Directory.Exists(discovered) && !File.Exists(discovered + ".meta.json"),
+        "R7 metadata-owned backup can be deleted after uninstall");
+}
 
 static async Task CheckRejectedSettingsWrite(string root, Action<bool, string> check)
 {
@@ -371,7 +865,7 @@ static async Task CheckPersonalMetadata(string root, Action<bool, string> check,
     write(exe, "");
     var install = Path.Combine(root, "r5-install");
     Directory.CreateDirectory(install);
-    var other = new WorkItem { Workno = "R5_OTHER" };
+    var other = new WorkItem { Workno = "R5_OTHER", InstallPath = Path.Combine(root, "r5-other-install") };
     var start = new DateTimeOffset(2026, 12, 3, 4, 5, 0, TimeSpan.Zero);
     static bool RejectsSql(Action action, int code)
     {
@@ -476,6 +970,7 @@ static async Task CheckPersonalMetadata(string root, Action<bool, string> check,
         !database.GetAllWorkCollectionMemberships().ContainsKey(other.Workno) && library.Collections.Single().Id == sibling,
         "R5 deleting a shelf cascades memberships and preserves works and sibling shelf");
 
+    database.SetDownloaded(id, true, install, null);
     var clock = new LaunchClock(start.AddDays(1));
     var gameProcesses = new FakeGames();
     var starter = new CountingStarter();
@@ -483,7 +978,7 @@ static async Task CheckPersonalMetadata(string root, Action<bool, string> check,
     {
         PollInterval = TimeSpan.FromMilliseconds(100),
         StartTimeout = TimeSpan.FromSeconds(2),
-        LaunchLockDirectory = Path.Combine(root, "r5-locks")
+        LaunchLockDirectory = Path.Combine(root, "r5-locks"), WorkLockDirectory = Path.Combine(root, "work-locks")
     };
     var tracker = NewTracker();
     int updates = 0;
@@ -503,8 +998,8 @@ static async Task CheckPersonalMetadata(string root, Action<bool, string> check,
         {
             var observer = NewTracker();
             observer.PlaytimeUpdated += () => observerUpdates++;
-            observer.ConfirmAndLaunch(workno, exe, false, false);
-            observerDone = observer.WaitForGameExitAsync(workno);
+            observer.ConfirmAndLaunch(id, exe, false, false);
+            observerDone = observer.WaitForGameExitAsync(id);
             check(observer.WaitForActiveOwnedSessionsAsync().IsCompletedSuccessfully && !observerDone.IsCompleted,
                 "R5 shutdown wait ignores a non-owning observer");
             observerStartupPoll = await clock.TakePoll();
@@ -581,7 +1076,7 @@ static async Task CheckPersonalMetadata(string root, Action<bool, string> check,
         "R5 failed accounting releases the lease and is not replayed on the next launch");
 
     const string lockedId = "R5_LOCKED_START";
-    database.UpsertWorks([new() { Workno = lockedId }]);
+    database.UpsertWorks([new() { Workno = lockedId, InstallPath = install }]);
     check(NewTracker().WaitForActiveOwnedSessionsAsync().IsCompletedSuccessfully, "R5 shutdown wait completes immediately when idle");
     tracker.ConfirmAndLaunch(lockedId, exe, false, false);
     var confirmLocked = await clock.TakePoll();
@@ -610,7 +1105,7 @@ static async Task CheckPersonalMetadata(string root, Action<bool, string> check,
         "R5 only the two gameplay seconds count when SQLite blocks the start write");
 
     const string sharedId = "R5_OVERLAPPING";
-    database.UpsertWorks([new() { Workno = sharedId }]);
+    database.UpsertWorks([new() { Workno = sharedId, InstallPath = install }]);
     var secondExe = Path.Combine(root, "r5-other.exe");
     write(secondExe, "");
     var firstClock = new LaunchClock(start);
@@ -619,7 +1114,7 @@ static async Task CheckPersonalMetadata(string root, Action<bool, string> check,
     var secondGames = new FakeGames();
     LauncherService NewOverlapTracker(FakeGames games, LaunchClock sessionClock) =>
         new(database, new CountingStarter(), NullLogger<LauncherService>.Instance, games, timeProvider: sessionClock)
-        { LaunchLockDirectory = Path.Combine(root, "r5-locks") };
+        { LaunchLockDirectory = Path.Combine(root, "r5-locks"), WorkLockDirectory = Path.Combine(root, "work-locks") };
 
     var first = NewOverlapTracker(firstGames, firstClock);
     var second = NewOverlapTracker(secondGames, secondClock);
@@ -634,6 +1129,7 @@ static async Task CheckPersonalMetadata(string root, Action<bool, string> check,
     var firstShutdown = first.WaitForActiveOwnedSessionsAsync();
     check(!firstShutdown.IsCompleted, "R5 shutdown wait stays pending while an owned game is running");
 
+    database.SetDownloaded(sharedId, true, Path.Combine(root, "r5-relocated-install"), null);
     second.ConfirmAndLaunch(sharedId, secondExe, false, false);
     var confirmSecond = await secondClock.TakePoll();
     secondGames.Running = true;
@@ -1084,7 +1580,7 @@ static async Task CheckLaunchProfiles(string root, Action<bool, string> check, A
         var games = new ProfileGames();
         var starter = new ProfileStarter();
         var launcher = new LauncherService(profileDb, starter, NullLogger<LauncherService>.Instance, games, settings) {
-            LaunchLockDirectory = Path.Combine(profileRoot, "leases"), StartTimeout = TimeSpan.FromMilliseconds(500),
+            LaunchLockDirectory = Path.Combine(profileRoot, "leases"), WorkLockDirectory = Path.Combine(profileRoot, "work-locks"), StartTimeout = TimeSpan.FromMilliseconds(500),
             PollInterval = TimeSpan.FromMilliseconds(5)
         };
         check(Fails(() => launcher.ConfirmAndLaunch(id, game, false, false), "launcher.localeEmulatorMissing") &&
@@ -1291,7 +1787,9 @@ if (OperatingSystem.IsWindows())
 {
     var rollbackInstall = Path.Combine(root, "rollback-install");
     Write(Path.Combine(rollbackInstall, "game.exe"), "working-game");
-    using var stage = new InstallStaging(rollbackInstall, Path.Combine(root, "rollback-recovery"));
+    Write(Path.Combine(rollbackInstall, "save", "slot.dat"), "working-save");
+    using var stage = new InstallStaging(rollbackInstall, Path.Combine(root, "rollback-recovery"),
+        new BackupMetadata("RJROLLBACK", DateTimeOffset.UtcNow, "2026-11-01"));
     Write(Path.Combine(stage.StagePath, "game.exe"), "replacement");
     using (var handle = NativeLock.CreateFileW(stage.StagePath, 0x80000000, 3, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero))
     {
@@ -1300,6 +1798,9 @@ if (OperatingSystem.IsWindows())
         catch (IOException) { }
         Check(File.ReadAllText(Path.Combine(rollbackInstall, "game.exe")) == "working-game", "failed replacement rename restores working install");
         Check(!Directory.Exists(stage.BackupPath), "rollback returns the backup to its original path");
+        Check(!File.Exists(stage.BackupPath + ".origin.txt") && !File.Exists(stage.BackupPath + ".meta.json")
+            && File.ReadAllText(Path.Combine(rollbackInstall, "save", "slot.dat")) == "working-save",
+            "R7 rollback removes both sidecars and restores live saves");
     }
 }
 
@@ -1607,7 +2108,7 @@ db.UpsertWorks(new[]{new WorkItem{Workno="LAUNCH",InstallPath=install,SelectedEx
 var gameProcesses = new FakeGames();
 var gameStarter = new CountingStarter();
 LauncherService NewLauncher() => new(db,gameStarter,NullLogger<LauncherService>.Instance,gameProcesses) {
-    PollInterval=TimeSpan.FromMilliseconds(5), StartTimeout=TimeSpan.FromMilliseconds(200), LaunchLockDirectory=Path.Combine(root,"launch-locks") };
+    PollInterval=TimeSpan.FromMilliseconds(5), StartTimeout=TimeSpan.FromMilliseconds(200), LaunchLockDirectory=Path.Combine(root,"launch-locks"), WorkLockDirectory=Path.Combine(root,"work-locks") };
 var launches = NewLauncher();
 Check(launches.TryBeginPreparation("LAUNCH") && !launches.TryBeginPreparation("LAUNCH"), "duplicate preparation is rejected");
 launches.ConfirmAndLaunch("LAUNCH",gameFile,false,false);
@@ -1616,8 +2117,10 @@ Check(gameStarter.Calls==1 && launches.GetLaunchState("LAUNCH")==GameLaunchState
 var gameExit = launches.WaitForGameExitAsync("LAUNCH");
 Check(!gameExit.IsCompleted, "R4 Steam lifetime waits while the game is starting");
 var secondLauncher=NewLauncher();
-secondLauncher.ConfirmAndLaunch("LAUNCH",gameFile,false,false);
-Check(gameStarter.Calls==1, "executable lease prevents a second launcher service from launching again");
+try { secondLauncher.ConfirmAndLaunch("LAUNCH",gameFile,false,false); }
+catch (LaunchConfigurationException ex) when (ex.ErrorKey == "backup.workBusy") { }
+Check(gameStarter.Calls==1 && secondLauncher.GetLaunchError("LAUNCH") == "backup.workBusy",
+    "destination lease prevents a second launcher service from launching the same install");
 gameProcesses.Running=true;
 for(var i=0;i<100 && launches.GetLaunchState("LAUNCH")!=GameLaunchState.Running;i++) await Task.Delay(5);
 Check(launches.GetLaunchState("LAUNCH")==GameLaunchState.Running, "process detection ends starting status");
@@ -1625,7 +2128,7 @@ Check(!gameExit.IsCompleted, "R4 Steam lifetime waits while the game is running"
 launches.ConfirmAndLaunch("LAUNCH",gameFile,false,false);
 Check(gameStarter.Calls==1, "running game cannot be launched twice");
 gameProcesses.Running=false;
-for(var i=0;i<100 && (launches.GetLaunchState("LAUNCH")!=GameLaunchState.Idle || secondLauncher.GetLaunchState("LAUNCH")!=GameLaunchState.Idle);i++) await Task.Delay(5);
+for(var i=0;i<100 && launches.GetLaunchState("LAUNCH")!=GameLaunchState.Idle;i++) await Task.Delay(5);
 Check(launches.GetLaunchState("LAUNCH")==GameLaunchState.Idle, "process exit clears launch state");
 Check(await gameExit.WaitAsync(TimeSpan.FromSeconds(5)) == GameLaunchState.Idle,
     "R4 Steam lifetime completes when the game exits");
@@ -1696,7 +2199,7 @@ using (var nativeInput = nativeChild.StandardInput)
         NullLogger<LauncherService>.Instance, new FakeGames(), timeProvider: nativeClock)
     {
         PollInterval = TimeSpan.FromMilliseconds(5), StartTimeout = TimeSpan.FromMilliseconds(500),
-        LaunchLockDirectory = Path.Combine(root, "launch-locks")
+        LaunchLockDirectory = Path.Combine(root, "launch-locks"), WorkLockDirectory = Path.Combine(root, "work-locks")
     };
     var running = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
     var nativePersisted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1736,7 +2239,7 @@ using (var exitedChild = Process.Start(nativeStart)!)
         NullLogger<LauncherService>.Instance, new FakeGames { Running = false }, timeProvider: new LaunchClock(exitedUtc))
     {
         PollInterval = TimeSpan.FromMilliseconds(5), StartTimeout = TimeSpan.FromSeconds(5),
-        LaunchLockDirectory = Path.Combine(root, "launch-locks")
+        LaunchLockDirectory = Path.Combine(root, "launch-locks"), WorkLockDirectory = Path.Combine(root, "work-locks")
     };
     nativeLauncher.ConfirmAndLaunch("LAUNCH_NATIVE", scriptPath, false, false);
     Check(await nativeLauncher.WaitForGameExitAsync("LAUNCH_NATIVE").WaitAsync(TimeSpan.FromSeconds(1)) ==
@@ -1748,7 +2251,7 @@ using (var exitedChild = Process.Start(nativeStart)!)
 if (OperatingSystem.IsWindows())
 {
     const string windowsId = "R5_WINDOWS_DIRECT";
-    db.UpsertWorks([new() { Workno = windowsId }]);
+    db.UpsertWorks([new() { Workno = windowsId, InstallPath = install }]);
     var windowsUtc = new DateTimeOffset(2026, 12, 3, 3, 0, 0, TimeSpan.Zero);
     var windowsClock = new LaunchClock(windowsUtc);
     var windowsStarter = new CountingStarter();
@@ -1756,7 +2259,7 @@ if (OperatingSystem.IsWindows())
         new FakeGames(), timeProvider: windowsClock)
     {
         StartTimeout = TimeSpan.FromSeconds(2),
-        LaunchLockDirectory = Path.Combine(root, "launch-locks")
+        LaunchLockDirectory = Path.Combine(root, "launch-locks"), WorkLockDirectory = Path.Combine(root, "work-locks")
     };
     using var exited = Process.Start(nativeStart)!;
     exited.StandardInput.Close();

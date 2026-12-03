@@ -2,6 +2,9 @@ module DlsiteClient.App.Views.SettingsView
 
 open System
 open System.Globalization
+open System.Collections.Generic
+open DlsiteClient.Core.Services
+open DlsiteClient.App.Fmt
 open System.Runtime.InteropServices
 open System.Threading
 open System.Threading.Tasks
@@ -992,8 +995,144 @@ let internal viewWithNavigation (navigationFlush: NavigationFlush ref) =
                   ] ]
             else []
 
+        let storageSummary = ctx.useState (None: BackupStorageSummary option)
+        let storageLoading = ctx.useState false
+        let storageGeneration = (ctx.useState (ref 0)).Current
+        let keepLatest = ctx.useState "1"
+        let backupBusy = ctx.useState false
+        let backupStatus = ctx.useState ""
+
+        let refreshStorage () =
+            storageGeneration.Value <- storageGeneration.Value + 1
+            let generation = storageGeneration.Value
+            let current () = not isDisposed.Value && storageGeneration.Value = generation
+            storageLoading.Set true
+            run svc.Backups.GetStorageSummary
+                (fun summary ->
+                    if current () then
+                        storageSummary.Set (Some summary)
+                        storageLoading.Set false)
+                (fun ex ->
+                    if current () then
+                        storageLoading.Set false
+                        backupStatus.Set (backupError "backup.operationFailed" ex))
+
+        ctx.useEffect (refreshStorage, [ EffectTrigger.AfterInit ])
+
+        let validateKeep = validateIntRange 0 20 "settings.validation.backupKeepLatest"
+        let finishPrune message =
+            if not isDisposed.Value then
+                backupStatus.Set message
+                backupBusy.Set false
+
+        let prune (source: obj | null) =
+            match validateKeep keepLatest.Current with
+            | Result.Ok keepN when not backupBusy.Current ->
+                backupBusy.Set true
+                backupStatus.Set ""
+                let failed ex = finishPrune (backupError "backup.operationFailed" ex)
+                run (fun () -> svc.Backups.PreviewPrune keepN)
+                    (fun preview ->
+                        if not isDisposed.Value then
+                            if preview.Targets.Count = 0 then finishPrune (t "backup.pruneNothing")
+                            else
+                                let message = fmt3 (t "backup.confirmPrune") preview.Targets.Count (backupSize preview.TotalBytes) keepN
+                                let details =
+                                    preview.Targets
+                                    |> Seq.map (fun entry ->
+                                        let name =
+                                            match svc.Library.GetWork(entry.Workno) with
+                                            | null -> entry.Workno
+                                            | work when String.IsNullOrWhiteSpace work.WorkName -> entry.Workno
+                                            | work -> entry.Workno + " · " + work.WorkName
+                                        let localDate = entry.CreatedAtUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm", System.Globalization.CultureInfo.InvariantCulture)
+                                        let date = if entry.IsApproximateDate then fmt1 (t "backup.dateApprox") localDate else localDate
+                                        fmt4 (t "backup.confirmPruneItem") name date (entry.BackupId.Substring(0, 8)) (backupSize entry.SizeBytes))
+                                    |> Seq.toList
+                                let ids = HashSet<string>(preview.Targets |> Seq.map (fun b -> b.BackupId))
+                                runAsync (fun () -> confirmWithDetailsAsync (Option.ofObj source) message details (t "backup.confirmPruneTitle"))
+                                    (fun confirmed ->
+                                        if not isDisposed.Value then
+                                            if confirmed then
+                                                run
+                                                    (fun () ->
+                                                        svc.Backups.PruneLibraryBackups(keepN, ids))
+                                                    (fun result ->
+                                                        if not isDisposed.Value then
+                                                            refreshStorage ()
+                                                            let size = backupSize result.ReclaimedBytes
+                                                            if result.FailedCount > 0 then
+                                                                finishPrune (fmt3 (t "backup.prunedPartial") result.DeletedCount size result.FailedCount)
+                                                            else finishPrune (fmt2 (t "backup.pruned") result.DeletedCount size))
+                                                    failed
+                                            else backupBusy.Set false)
+                                    failed)
+                    failed
+            | _ -> ()
+
+        let backupCard =
+            let validation =
+                match validateKeep keepLatest.Current with
+                | Result.Ok _ -> ""
+                | Result.Error error -> error
+            let summary =
+                match storageSummary.Current with
+                | _ when storageLoading.Current -> t "backup.loading"
+                | Some summary ->
+                    let verified = fmt2 (t "backup.storageSummary") summary.VerifiedCount (backupSize summary.VerifiedTotalBytes)
+                    if summary.UnverifiedCount > 0 then
+                        verified + "\n" + fmt2 (t "backup.storageUnverified") summary.UnverifiedCount (backupSize summary.UnverifiedTotalBytes)
+                    else verified
+                | None -> ""
+            sectionCard "settings.backups" [
+                TextBlock.create [
+                    TextBlock.name "settings-backup-summary"
+                    TextBlock.text summary
+                    TextBlock.textWrapping TextWrapping.Wrap
+                ]
+                settingRow "settings.backupKeepLatest" (
+                    TextBox.create [
+                        TextBox.name "settings-backup-keep"
+                        TextBox.width 100.0
+                        TextBox.horizontalAlignment HorizontalAlignment.Right
+                        TextBox.text keepLatest.Current
+                        TextBox.onTextChanged (fun raw ->
+                            if raw <> keepLatest.Current then keepLatest.Set raw)
+                    ]
+                    :> IView)
+                TextBlock.create [
+                    TextBlock.name "settings-backup-keep-error"
+                    TextBlock.text validation
+                    TextBlock.isVisible (validation <> "")
+                    TextBlock.foreground Error
+                    TextBlock.textWrapping TextWrapping.Wrap
+                ]
+                WrapPanel.create [
+                    WrapPanel.classes [ "actions" ]
+                    WrapPanel.children [
+                        Button.create [
+                            Button.name "settings-prune-backups"
+                            Button.content (t "backup.pruneAction")
+                            Button.isEnabled (not backupBusy.Current && validation = "")
+                            Button.onClick (fun e -> prune (box e.Source))
+                        ]
+                        Button.create [
+                            Button.name "settings-backup-refresh"
+                            Button.content (t "backup.refresh")
+                            Button.onClick (fun _ -> refreshStorage ())
+                        ]
+                    ]
+                ]
+                TextBlock.create [
+                    TextBlock.name "settings-backup-status"
+                    TextBlock.text backupStatus.Current
+                    TextBlock.isVisible (backupStatus.Current <> "")
+                    TextBlock.textWrapping TextWrapping.Wrap
+                ]
+            ]
+
         let pageCards : IView list =
-            [ accountCard; environmentCard; downloadCard; loggingCard; externalOpenCard ] @ linuxCard @ windowsCard
+            [ accountCard; environmentCard; downloadCard; backupCard; loggingCard; externalOpenCard ] @ linuxCard @ windowsCard
 
         ScrollViewer.create [
             ScrollViewer.background Paper

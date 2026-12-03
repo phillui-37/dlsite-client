@@ -25,6 +25,7 @@ public sealed class SettingsService
         _committedJson = Serialize(_current);
     }
 
+    internal IPathConfig Paths => _paths;
     public AppSettings Current => Volatile.Read(ref _current);
     public event Action? Changed;
 

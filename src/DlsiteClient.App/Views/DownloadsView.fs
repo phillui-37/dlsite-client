@@ -166,7 +166,7 @@ let private jobRow
                             ]
                             if not (String.IsNullOrEmpty j.ErrorMessage) then
                                 TextBlock.create [
-                                    TextBlock.text j.ErrorMessage
+                                    TextBlock.text (if j.ErrorMessage = "backup.workBusy" then t j.ErrorMessage else j.ErrorMessage)
                                     TextBlock.fontSize 12.0
                                     TextBlock.foreground Error
                                     TextBlock.textWrapping TextWrapping.Wrap

@@ -26,6 +26,7 @@ public sealed class LauncherService
     public string? GetTrackingError(string workno) => _trackingErrors.GetValueOrDefault(workno);
     public TimeSpan StartTimeout { get; init; } = TimeSpan.FromMinutes(3);
     public TimeSpan PollInterval { get; init; } = TimeSpan.FromMilliseconds(500);
+    public string WorkLockDirectory { get; init; }
     public string LaunchLockDirectory { get; init; } = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData, Environment.SpecialFolderOption.DoNotVerify), "dlsite-client", "launch-locks");
     public GameLaunchState GetLaunchState(string workno) => _states.GetValueOrDefault(workno);
@@ -85,7 +86,7 @@ public sealed class LauncherService
         "crashpad_handler.exe", "uninstall.exe", "unins000.exe"
     };
 
-    public LauncherService(LibraryDatabase db, IProcessLocale process, ILogger<LauncherService> logger, IGameProcesses? games = null, SettingsService? settings = null, TimeProvider? timeProvider = null)
+    public LauncherService(LibraryDatabase db, IProcessLocale process, ILogger<LauncherService> logger, IGameProcesses? games = null, SettingsService? settings = null, TimeProvider? timeProvider = null, IPathConfig? paths = null)
     {
         _db = db;
         _process = process;
@@ -93,6 +94,7 @@ public sealed class LauncherService
         _games = games ?? new GameProcesses();
         _settings = settings;
         _timeProvider = timeProvider ?? TimeProvider.System;
+        WorkLockDirectory = WorkDestinationLease.DirectoryFor(paths);
     }
 
     public IReadOnlyList<string> FindExecutables(string installPath)
@@ -167,23 +169,31 @@ public sealed class LauncherService
         {
             if (GetLaunchState(workno) is GameLaunchState.Starting or GameLaunchState.Running) return;
             exePath = Path.GetFullPath(exePath);
+            var work = _db.GetWork(workno) ?? throw new LaunchConfigurationException("launcher.workNotFound");
+            var destination = work.InstallPath;
+            if (string.IsNullOrWhiteSpace(destination))
+                throw new LaunchConfigurationException("launcher.installMissing");
+            FileStream destinationLease;
+            try { destinationLease = WorkDestinationLease.Acquire(WorkLockDirectory, destination); }
+            catch (BackupOperationException) { throw new LaunchConfigurationException("backup.workBusy"); }
+
             FileStream? lease = null;
-            var alreadyRunning = _games.IsRunning(exePath);
-            var anotherLaunch = false;
-            if (!alreadyRunning)
-            {
-                Directory.CreateDirectory(LaunchLockDirectory);
-                var key = OperatingSystem.IsWindows() ? exePath.ToUpperInvariant() : exePath;
-                var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(key)));
-                try { lease = new FileStream(Path.Combine(LaunchLockDirectory, hash + ".lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
-                catch (IOException) { anotherLaunch = true; }
-            }
-            _errors.TryRemove(workno, out _);
-            _trackingErrors.TryRemove(workno, out _);
-            _states[workno] = alreadyRunning ? GameLaunchState.Running : GameLaunchState.Starting;
             Process? nativeChild = null;
             try
             {
+                var alreadyRunning = _games.IsRunning(exePath);
+                var anotherLaunch = false;
+                if (!alreadyRunning)
+                {
+                    Directory.CreateDirectory(LaunchLockDirectory);
+                    var key = OperatingSystem.IsWindows() ? exePath.ToUpperInvariant() : exePath;
+                    var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(key)));
+                    try { lease = new FileStream(Path.Combine(LaunchLockDirectory, hash + ".lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+                    catch (IOException) { anotherLaunch = true; }
+                }
+                _errors.TryRemove(workno, out _);
+                _trackingErrors.TryRemove(workno, out _);
+                _states[workno] = alreadyRunning ? GameLaunchState.Running : GameLaunchState.Starting;
                 Changed?.Invoke();
                 if (!alreadyRunning && !anotherLaunch)
                     nativeChild = StartGame(workno, exePath, always, useJapanLocale);
@@ -191,7 +201,7 @@ public sealed class LauncherService
                 DateTimeOffset? nativeStartedUtc = nativeChild is null ? null : _timeProvider.GetUtcNow();
                 var nativeAlreadyExited = nativeChild is not null && nativeChild.HasExited;
                 var observer = Task.Run(() => ObserveLaunchAsync(
-                    workno, exePath, lease, nativeChild, startupStamp, nativeStartedUtc, nativeAlreadyExited));
+                    workno, exePath, lease, destinationLease, nativeChild, startupStamp, nativeStartedUtc, nativeAlreadyExited));
                 if (lease is not null)
                 {
                     _ownedObservers.Add(observer);
@@ -206,6 +216,7 @@ public sealed class LauncherService
             {
                 nativeChild?.Dispose();
                 lease?.Dispose();
+                destinationLease.Dispose();
                 throw;
             }
         }
@@ -246,7 +257,7 @@ public sealed class LauncherService
         return null;
     }
 
-    private async Task ObserveLaunchAsync(string workno, string exePath, FileStream? lease,
+    private async Task ObserveLaunchAsync(string workno, string exePath, FileStream? lease, FileStream destinationLease,
         Process? nativeChild, long startupStamp, DateTimeOffset? nativeStartedUtc, bool nativeAlreadyExited)
     {
         var ownsAccounting = lease is not null;
@@ -295,6 +306,7 @@ public sealed class LauncherService
         {
             nativeChild?.Dispose();
             lease?.Dispose();
+            destinationLease.Dispose();
             _states[workno] = finalState;
             Changed?.Invoke();
         }

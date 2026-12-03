@@ -20,6 +20,8 @@ type AppServices =
     { Provider: ServiceProvider
       Auth: AuthSession
       Library: LibraryService
+      Backups: BackupManagerService
+      SaveExport: SaveExportService
       Downloads: DownloadQueueService
       Settings: SettingsService
       Launcher: LauncherService
@@ -33,6 +35,17 @@ type AppServices =
       Startup: IStartupRegistration
       Shell: IShell
       LocalesDir: string }
+
+let internal backupSize bytes =
+    if bytes >= 1024L && bytes < 1048576L then Fmt.sizeBytes bytes
+    else Fmt.sizePlain bytes
+
+let internal backupError fallback (ex: exn) =
+    match ex with
+    | :? BackupOperationException as error ->
+        let message = t error.ErrorKey
+        if message = error.ErrorKey then t fallback else message
+    | _ -> t fallback
 
 let private parseLevel (s: string) =
     match s.ToLowerInvariant() with
@@ -125,6 +138,8 @@ let build (_args: string[]) : AppServices =
     { Provider = sp
       Auth = auth
       Library = library
+      Backups = sp.GetRequiredService<BackupManagerService>()
+      SaveExport = sp.GetRequiredService<SaveExportService>()
       Downloads = sp.GetRequiredService<DownloadQueueService>()
       Settings = settings
       Launcher = launcher

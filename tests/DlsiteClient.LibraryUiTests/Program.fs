@@ -100,7 +100,7 @@ services.AddSingleton<IHttpClientFactory, OfflineClients>() |> ignore
 services.AddSingleton<LauncherService>(fun sp ->
     LauncherService(sp.GetRequiredService<LibraryDatabase>(), sp.GetRequiredService<IProcessLocale>(),
         sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<LauncherService>>(), sp.GetRequiredService<IGameProcesses>(), sp.GetRequiredService<SettingsService>(),
-        LaunchLockDirectory = Path.Combine(root, "launch-locks"))) |> ignore
+        paths = sp.GetRequiredService<IPathConfig>(), LaunchLockDirectory = Path.Combine(root, "launch-locks"))) |> ignore
 let provider = services.BuildServiceProvider()
 let settings = provider.GetRequiredService<SettingsService>()
 settings.Update(fun s -> s.LibraryDirectory <- Path.Combine(root, "not-created"); s.UiLocale <- "ja"; s.VisibleColumns <- "purchaseDate,maker,workType,rating,salesDate,downloaded,extractSize,update")
@@ -118,6 +118,8 @@ let launcher = provider.GetRequiredService<LauncherService>()
 launcher.add_PlaytimeUpdated(Action(library.RefreshPlaytimeSnapshot))
 Services.shared <- Some {
     Provider = provider; Auth = provider.GetRequiredService<AuthSession>(); Library = library
+    Backups = provider.GetRequiredService<BackupManagerService>()
+    SaveExport = provider.GetRequiredService<SaveExportService>()
     Downloads = provider.GetRequiredService<DownloadQueueService>(); Settings = settings
     Launcher = launcher; MediaOpener = provider.GetRequiredService<MediaOpenerService>(); Paths = paths
     SteamShortcuts = SteamShortcutService(LinuxSteamEnvironment(), steamUserdataRootsOverride = [||])
@@ -1463,7 +1465,7 @@ let checkPersonalMetadataUi () =
 
     let closing = openDetailWindow ()
     let games = provider.GetRequiredService<IGameProcesses>() :?> UiGames
-    db.UpsertWorks [ WorkItem(Workno = "RJ-R5-WINDOW") ]
+    db.UpsertWorks [ WorkItem(Workno = "RJ-R5-WINDOW", InstallPath = Path.GetDirectoryName(gameExe)) ]
     launcher.ConfirmAndLaunch("RJ-R5-WINDOW", gameExe, false, false)
     games.Running <- true
     settleProfile (fun () -> launcher.GetLaunchState("RJ-R5-WINDOW") = GameLaunchState.Running)
@@ -2170,6 +2172,227 @@ let checkExternalMediaUi () =
         Localization.globalI18n.Load(originalLocale, localeDir)
 
 checkExternalMediaUi ()
+
+let checkBackupUi () =
+    let originalWidth = window.Width
+    let originalLocale = Localization.globalI18n.Locale
+    let detailPicker = Views.DetailView.FolderPickerOverride
+    let settingsPicker = Views.SettingsView.FolderPickerOverride
+    let dialogPicker = Dialogs.pickFolderOverride
+    let backups = (Services.get ()).Backups
+    let t = Localization.t
+    let text name = (byName name :?> TextBlock).Text
+    let exists name =
+        descendants () |> List.exists (function :? Control as c -> c.Name = name | _ -> false)
+    let fits name =
+        let control = byName name
+        match control.TranslatePoint(Point(0., 0.), window) |> Option.ofNullable with
+        | Some p ->
+            p.X >= 0. && control.Bounds.Width > 0. &&
+            p.X + control.Bounds.Width <= window.ClientSize.Width + 1.
+        | None -> false
+    let restore id = "detail-backup-restore-" + id
+    let delete id = "detail-backup-delete-" + id
+    let confirm name action title =
+        click (buttonByName action)
+        let dialog = waitConfirmDialog ()
+        assertUi (dialog.Title = t title) ("R7 localized confirmation " + title)
+        clickConfirmDialogButton dialog name
+        pump ()
+    let summaryText (summary: BackupStorageSummary) =
+        let verified = Fmt.fmt2 (t "backup.storageSummary") summary.VerifiedCount (Services.backupSize summary.VerifiedTotalBytes)
+        if summary.UnverifiedCount > 0 then
+            verified + "\n" + Fmt.fmt2 (t "backup.storageUnverified") summary.UnverifiedCount (Services.backupSize summary.UnverifiedTotalBytes)
+        else verified
+    try
+        window.Width <- 960.
+        for locale in [ "ja"; "zh-TW" ] do
+            let label = ( + ) ("R7 " + locale + " ")
+            Localization.globalI18n.Load(locale, Path.GetFullPath "locales")
+            let fixture = Path.Combine(root, "r7-" + locale)
+            let mkdir (parts: string array) = Directory.CreateDirectory(Path.Combine(parts)).FullName
+            let live = mkdir [| fixture; "live" |]
+            let noSaves = mkdir [| fixture; "other"; "live" |]
+            let destination = mkdir [| fixture; "exports" |]
+            let saveDir = mkdir [| live; "save" |]
+            let liveGame = Path.Combine(live, "game.dat")
+            let liveSave = Path.Combine(saveDir, "slot.sav")
+            File.WriteAllText(liveGame, "current")
+            File.WriteAllText(liveSave, "live save")
+            let workno = if locale = "ja" then "RJ700001" else "RJ700002"
+            let noSavesWorkno = workno + "0"
+            let install id path =
+                WorkItem(Workno = id, WorkName = id, WorkType = "GAM",
+                         InstallPath = path, IsDownloaded = true, LocalUpdateDate = "2026-01-01")
+            db.UpsertWorks [ install workno live; install noSavesWorkno noSaves ]
+            library.Reload()
+            let recovery = mkdir [| fixture; ".dlsite-client"; "backups" |]
+            let seed verified days =
+                let id = Guid.NewGuid().ToString("N")
+                let path = mkdir [| recovery; id |]
+                File.WriteAllText(Path.Combine(path, "game.dat"), "previous")
+                let oldSave = mkdir [| path; "save" |]
+                File.WriteAllText(Path.Combine(oldSave, "slot.sav"), "old save")
+                if verified then
+                    let sidecar = path + ".origin.txt"
+                    File.WriteAllText(sidecar, live)
+                    File.SetLastWriteTimeUtc(sidecar, DateTime.UtcNow.AddDays(days))
+                id, path
+            let sourceId, sourcePath = seed true -3.
+            let olderId, olderPath = seed true -5.
+            let unverifiedId, unverifiedPath = seed false -7.
+            let detailStatus () = text "detail-backup-status"
+            Views.DetailView.FolderPickerOverride <- Some (fun _ _ -> Task.FromResult(Some destination))
+            showDetail workno ignore
+            assertUi (not (exists "detail-backup-summary") &&
+                      string (buttonByName "detail-backups-toggle").Content = "▸  " + t "detail.backupsAndSaves")
+                (label "Detail starts collapsed")
+            click (buttonByName "detail-backups-toggle")
+            settleProfile (fun () -> exists (restore sourceId) && exists (restore unverifiedId))
+                (label "Detail loads verified and unverified backups")
+            assertUi ((buttonByName (restore sourceId)).IsEnabled && (buttonByName (delete sourceId)).IsEnabled &&
+                      not (buttonByName (restore unverifiedId)).IsEnabled && not (buttonByName (delete unverifiedId)).IsEnabled)
+                (label "Detail allows actions only for verified backups")
+            click (buttonByName "detail-backups-refresh")
+            confirm "confirm-cancel" (restore sourceId) "backup.confirmRestoreTitle"
+            assertUi (File.ReadAllText(liveGame) = "current" &&
+                      Directory.GetDirectories(recovery).Length = 3 && Directory.Exists(sourcePath))
+                (label "cancelling restore preserves install and backups")
+            confirm "confirm-yes" (restore sourceId) "backup.confirmRestoreTitle"
+            let mutable safetyId = ""
+            settleProfile (fun () ->
+                let safety =
+                    backups.ListBackupsForWork workno
+                    |> Seq.tryFind (fun b -> b.IsVerified && b.BackupId <> sourceId && b.BackupId <> olderId)
+                match safety with
+                | Some entry when detailStatus () = t "backup.restored" && exists (restore entry.BackupId) ->
+                    safetyId <- entry.BackupId
+                    File.ReadAllText(Path.Combine(entry.BackupPath, "game.dat")) = "current"
+                | _ -> false) (label "restore creates and lists a safety backup")
+            assertUi (File.ReadAllText(liveGame) = "previous" && File.ReadAllText(liveSave) = "live save" &&
+                      Directory.Exists(sourcePath)) (label "restore retains live saves and source backup")
+            confirm "confirm-cancel" (delete sourceId) "backup.confirmDeleteTitle"
+            assertUi (Directory.Exists(sourcePath) && exists (delete sourceId)) (label "cancelling delete preserves backup")
+            confirm "confirm-yes" (delete sourceId) "backup.confirmDeleteTitle"
+            settleProfile (fun () ->
+                detailStatus () = t "backup.deleted" && not (Directory.Exists(sourcePath)) && not (exists (delete sourceId)))
+                (label "delete removes backup and refreshes list")
+
+            click (buttonByName "detail-export-saves")
+            settleProfile (fun () ->
+                Directory.GetDirectories(destination)
+                |> Array.exists (fun snapshot ->
+                    let file = Path.Combine(snapshot, "save", "slot.sav")
+                    File.Exists(file) && File.ReadAllText(file) = "live save" &&
+                    detailStatus () = Fmt.fmt2 (t "saves.exported") 1 snapshot))
+                (label "save snapshot exports the live file and reports destination")
+            click (buttonByName "detail-export-ludusavi")
+            let yaml = Path.Combine(destination, workno + "-ludusavi.yaml")
+            settleProfile (fun () -> File.Exists(yaml) && detailStatus () = Fmt.fmt1 (t "saves.ludusaviExported") yaml)
+                (label "Ludusavi YAML exports and reports destination")
+            let generated = File.ReadAllText(yaml)
+            File.WriteAllText(yaml, "customized YAML")
+            let overwriteDialog () =
+                click (buttonByName "detail-export-ludusavi")
+                let dialog = waitConfirmDialog ()
+                assertUi (dialog.Title = t "saves.confirmOverwriteTitle" &&
+                          (textOf dialog).Contains(Fmt.fmt1 (t "saves.confirmOverwrite") yaml))
+                    (label "Ludusavi overwrite confirmation shows the exact path")
+                dialog
+            clickConfirmDialogButton (overwriteDialog ()) "confirm-cancel"
+            settleProfile (fun () -> Dialogs.activeConfirmDialog.IsNone && (buttonByName "detail-export-ludusavi").IsEnabled)
+                (label "cancelling YAML overwrite clears busy state")
+            assertUi (File.ReadAllText(yaml) = "customized YAML") (label "cancelling YAML overwrite preserves custom content")
+            clickConfirmDialogButton (overwriteDialog ()) "confirm-yes"
+            settleProfile (fun () -> File.ReadAllText(yaml) = generated && detailStatus () = Fmt.fmt1 (t "saves.ludusaviExported") yaml)
+                (label "confirming YAML overwrite replaces customized content")
+            let detailControls =
+                [ "detail-backups-toggle"; "detail-backup-summary"; "detail-backups-refresh"; "detail-export-saves"
+                  "detail-export-ludusavi"; "detail-backup-status"; restore safetyId; delete safetyId
+                  restore unverifiedId; delete unverifiedId ]
+            assertUi (window.Bounds.Width = 960. && List.forall fits detailControls &&
+                      (byName "detail-backup-status" :?> TextBlock).TextWrapping = Avalonia.Media.TextWrapping.Wrap)
+                (label "Detail controls and wrapping status fit at 960px")
+            showDetail noSavesWorkno ignore
+            click (buttonByName "detail-backups-toggle")
+            click (buttonByName "detail-export-saves")
+            settleProfile (fun () -> detailStatus () <> "")
+                (label "work without saves reports an export result")
+            assertUi (detailStatus () = t "saves.noSavesFound")
+                (label ("work without saves reports the localized error (actual: " + detailStatus () + ")"))
+            assertUi (Directory.GetDirectories(destination).Length = 1) (label "no-saves export creates no empty snapshot")
+
+            showSettings ()
+            let initial = backups.GetStorageSummary()
+            let settingsSummary () = text "settings-backup-summary"
+            let settingsStatus () = text "settings-backup-status"
+            let keep = "settings-backup-keep"
+            let prune = "settings-prune-backups"
+            settleProfile (fun () -> initial.UnverifiedCount > 0 && settingsSummary () = summaryText initial)
+                (label "Settings loads verified and unverified storage totals")
+            assertUi ((textBoxByName keep).Text = "1") (label "Settings defaults to keeping one backup")
+            for invalid in [ "-1"; "abc"; "21" ] do
+                editBox keep invalid
+                pump ()
+                click (buttonByName prune)
+                assertUi ((textBoxByName keep).Text = invalid &&
+                          text "settings-backup-keep-error" = t "settings.validation.backupKeepLatest" &&
+                          not (buttonByName prune).IsEnabled && Dialogs.activeConfirmDialog.IsNone &&
+                          Directory.Exists(olderPath) && backups.GetStorageSummary() = initial)
+                    (label ("invalid retention stays editable and cannot prune: " + invalid))
+            editBox keep "20"
+            pump ()
+            click (buttonByName prune)
+            settleProfile (fun () -> settingsStatus () = t "backup.pruneNothing")
+                (label "prune reports an empty preview")
+            editBox keep "1"
+            pump ()
+            let preview = backups.PreviewPrune(1)
+            click (buttonByName prune)
+            let dialog = waitConfirmDialog ()
+            let prompt = Fmt.fmt3 (t "backup.confirmPrune") preview.Targets.Count (Services.backupSize preview.TotalBytes) 1
+            let target = preview.Targets.[0]
+            let date = target.CreatedAtUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm", System.Globalization.CultureInfo.InvariantCulture)
+            let date = if target.IsApproximateDate then Fmt.fmt1 (t "backup.dateApprox") date else date
+            let name = library.GetWork(workno).WorkName
+            let detail = Fmt.fmt4 (t "backup.confirmPruneItem") (workno + " · " + name) date (olderId.Substring(0, 8)) (Services.backupSize target.SizeBytes)
+            let scroll = dialog.GetLogicalDescendants() |> Seq.pick (function
+                | :? ScrollViewer as control when control.Name = "confirm-details-scroll" -> Some control
+                | _ -> None)
+            let lines =
+                (scroll.Content :?> StackPanel).Children |> Seq.choose (function
+                    | :? TextBlock as item when item.Name = "confirm-detail-item" -> Some item.Text
+                    | _ -> None) |> Seq.toList
+            assertUi (preview.Targets.Count = 1 && dialog.Title = t "backup.confirmPruneTitle" &&
+                      target.BackupId = olderId && (textOf dialog).Contains(prompt) &&
+                      scroll.MaxHeight = 180.0 && lines = [detail]) (label "prune confirmation describes the exact preview")
+            clickConfirmDialogButton dialog "confirm-cancel"
+            pump ()
+            assertUi (Directory.Exists(olderPath) && backups.GetStorageSummary() = initial)
+                (label "cancelling prune preserves all backups")
+            confirm "confirm-yes" prune "backup.confirmPruneTitle"
+            settleProfile (fun () ->
+                let expected = Fmt.fmt2 (t "backup.pruned") 1 (Services.backupSize preview.TotalBytes)
+                settingsStatus () = expected && settingsSummary () = summaryText (backups.GetStorageSummary()))
+                (label "prune reports reclaimed space and refreshes storage summary")
+            assertUi (not (Directory.Exists(olderPath)) && Directory.Exists(unverifiedPath) &&
+                      (backups.ListBackupsForWork workno |> Seq.exists (fun b -> b.BackupId = safetyId)))
+                (label "prune keeps newest verified and unverified backups")
+            click (buttonByName "settings-backup-refresh")
+            settleProfile (fun () -> settingsSummary () = summaryText (backups.GetStorageSummary()))
+                (label "Settings can refresh backup storage")
+            assertUi (window.Bounds.Width = 960. &&
+                      List.forall fits [ keep; prune; "settings-backup-refresh"; "settings-backup-summary"; "settings-backup-status" ] &&
+                      (byName "settings-backup-status" :?> TextBlock).TextWrapping = Avalonia.Media.TextWrapping.Wrap)
+                (label "Settings controls and wrapping status fit at 960px")
+    finally
+        Views.DetailView.FolderPickerOverride <- detailPicker
+        Views.SettingsView.FolderPickerOverride <- settingsPicker
+        Dialogs.pickFolderOverride <- dialogPicker
+        window.Width <- originalWidth
+        Localization.globalI18n.Load(originalLocale, Path.GetFullPath "locales")
+
+checkBackupUi ()
 
 Dialogs.setDefaultOwner None
 Dialogs.pickFolderOverride <- None

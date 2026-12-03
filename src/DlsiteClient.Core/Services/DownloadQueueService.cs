@@ -10,12 +10,21 @@ namespace DlsiteClient.Core.Services;
 
 public sealed class DownloadQueueService : IAsyncDisposable
 {
+    public bool IsWorkActive(string workno)
+    {
+        lock (_gate)
+            return _cts.ContainsKey(workno) || _jobs.Any(job => job.Workno == workno
+                && job.State is DownloadJobState.Downloading or DownloadJobState.Extracting);
+    }
+
     private readonly DlsiteApiClient _api;
     private readonly AuthSession _auth;
     private readonly SettingsService _settings;
     private readonly LibraryDatabase _db;
     private readonly LibraryService _library;
     private readonly ArchiveExtractor _extractor;
+    private readonly string _workLockDirectory;
+    internal Action? BeforeInstallCommit { get; set; }
     private readonly ILogger<DownloadQueueService> _logger;
     private readonly List<DownloadJob> _jobs = [];
     private readonly object _gate = new();
@@ -45,6 +54,7 @@ public sealed class DownloadQueueService : IAsyncDisposable
         _library = library;
         _extractor = extractor;
         _logger = logger;
+        _workLockDirectory = WorkDestinationLease.DirectoryFor(settings.Paths);
         _downloadSlots = new ConcurrencyGate(settings.Current.MaxConcurrentDownloads);
         _extractSlots = new ConcurrencyGate(settings.Current.MaxConcurrentExtracts);
         ApplyProxyFromSettings();
@@ -562,10 +572,19 @@ public sealed class DownloadQueueService : IAsyncDisposable
             ? Path.Combine(contentRoot, maker, title)
             : Path.Combine(contentRoot, workno);
         // Imported works can use a different layout. Update the actual installed path.
-        if (!string.IsNullOrWhiteSpace(work?.InstallPath) && Directory.Exists(work.InstallPath))
-            dest = work.InstallPath;
+        if (!string.IsNullOrWhiteSpace(work?.InstallPath))
+            dest = RecoveryPaths.Normalize(work.InstallPath);
         var recoveryRoot = Path.Combine(Path.GetDirectoryName(dest)!, ".dlsite-client");
-        using var install = new InstallStaging(dest, recoveryRoot);
+        FileStream lease;
+        try { lease = WorkDestinationLease.Acquire(_workLockDirectory, dest); }
+        catch (BackupOperationException)
+        {
+            Fail(workno, "backup.workBusy", DownloadJobState.Failed);
+            return;
+        }
+        using var destinationLease = lease;
+        using var install = new InstallStaging(dest, recoveryRoot,
+            new BackupMetadata(workno, DateTimeOffset.UtcNow, work?.LocalUpdateDate));
         var (ok, message) = await _extractor.ExtractAsync(archive, install.StagePath, ct).ConfigureAwait(false);
         if (!ok)
         {
@@ -580,6 +599,7 @@ public sealed class DownloadQueueService : IAsyncDisposable
             return;
         }
 
+        BeforeInstallCommit?.Invoke();
         install.Commit(ct);
         _logger.LogInformation("Installed {Workno}; previous install backup: {Backup}", workno, install.BackupPath);
         _db.SetDownloaded(workno, true, dest, work?.UpdateDate);
