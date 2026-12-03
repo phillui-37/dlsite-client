@@ -71,3 +71,7 @@ Tag queries reuse an in-memory per-work parsed set keyed by the current tags JSO
 ## Wabi-sabi presentation
 
 Avalonia Simple supplies control templates. App.fs maps the semantic Palette.fs colors to shared brushes and Simple theme resource keys; WabiSabi.fs defines Avalonia styles through typed F# selectors and properties, installed alongside the existing FuncUI views. Work rows/cards remain keyed by Workno, expose accessible names, and accept keyboard activation. Detail tags have their own bounded scroll area. No AXAML resources or Material dependency remain.
+
+## Backup management and save export
+
+`SaveDataRules` centralizes save-directory and save-file classification for both `InstallStaging` update preservation and `SaveExportService`. `InstallStaging` writes AOT-serialized `.meta.json` beside `.origin.txt` when creating update or pre-restore safety backups. `BackupManagerService` scans `.dlsite-client/backups` without following reparse points, shares the per-destination cross-process lease with LauncherService and DownloadQueueService, recomputes prune retention after locking, restores through verified no-follow source handles into a fresh `InstallStaging` commit, and stages deletions through `.dlsite-client/trash`. `SaveExportService` writes atomic folder snapshots and dependency-free Ludusavi `customGames` YAML fragments. `DetailView` (collapsed per-work card) and `SettingsView` (library backup storage card) run all scans and operations off the UI thread through `UiAsync`.

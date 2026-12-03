@@ -7,6 +7,7 @@
     <RootNamespace>DlsiteClient.Core</RootNamespace>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="DlsiteClient.RegressionTests" />
     <ProjectReference Include="..\DlsiteClient.Platform\DlsiteClient.Platform.csproj" />
   </ItemGroup>
   <ItemGroup>

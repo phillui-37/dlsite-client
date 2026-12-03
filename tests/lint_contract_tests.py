@@ -293,6 +293,7 @@ class LintAndArchitectureContracts(unittest.TestCase):
             "typeof(ProductDetailEnvelopeDto)",
             "typeof(List<ProductDetailDto>)",
             "typeof(WorkTypeResponseDto)",
+            "typeof(BackupMetadata)",
         ):
             self.assertIn(expected, ctx, f"AppJsonContext missing [JsonSerializable({expected})]")
 

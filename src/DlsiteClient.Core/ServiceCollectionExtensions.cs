@@ -26,7 +26,12 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<LibraryService>();
         services.AddSingleton<ArchiveExtractor>();
         services.AddSingleton<DownloadQueueService>();
-        services.AddSingleton<LauncherService>();
+        services.AddSingleton(sp => new LauncherService(
+            sp.GetRequiredService<LibraryDatabase>(), sp.GetRequiredService<IProcessLocale>(),
+            sp.GetRequiredService<ILogger<LauncherService>>(), sp.GetService<IGameProcesses>(),
+            sp.GetRequiredService<SettingsService>(), sp.GetService<TimeProvider>(), paths));
+        services.AddSingleton<BackupManagerService>();
+        services.AddSingleton<SaveExportService>();
         services.AddSingleton<MediaOpenerService>();
 
         services.AddHttpClient("dlsite", (sp, client) =>

@@ -186,12 +186,200 @@ let private detail (workno: string) (onBack: unit -> unit) (navigationFlush: Nav
         let envError = ctx.useState (None: LaunchProfileError option)
         let debouncer = (ctx.useState (lazy (new FieldDebouncer(400)))).Current.Value
         let active = (ctx.useState (ref true)).Current
+        let backupsOpen = ctx.useState false
+        let backupEntries = ctx.useState ([]: BackupEntry list)
+        let backupLoading = ctx.useState false
+        let backupBusy = ctx.useState false
+        let backupStatus = ctx.useState ""
+        let prefixHint = ctx.useState (None: string option)
+        let backupGeneration = (ctx.useState (ref 0)).Current
         let pending = (ctx.useState (ref Map.empty<string, unit -> unit>)).Current
         let queue = (ctx.useState (ref Task.CompletedTask)).Current
         let submitted = (ctx.useState (ref Map.empty<string, (unit -> unit) * Task>)).Current
         let envComparer = if showWindows then StringComparer.OrdinalIgnoreCase else StringComparer.Ordinal
         let mediaCategory = work |> Option.map (fun w -> LibraryService.ClassifyMedia w.WorkType) |> Option.defaultValue MediaFilter.Other
         let isExternalMedia = LibraryService.IsExternalMedia mediaCategory
+        let refreshBackups installPath =
+            backupGeneration.Value <- backupGeneration.Value + 1
+            let generation = backupGeneration.Value
+            let current () = active.Value && backupGeneration.Value = generation
+            backupLoading.Set true
+            run
+                (fun () ->
+                    let entries = svc.Backups.ListBackupsForWork workno |> Seq.toList
+                    let hint =
+                        if isExternalMedia || String.IsNullOrWhiteSpace installPath || not (Path.IsPathFullyQualified installPath) then None
+                        else svc.SaveExport.GetLinuxPrefixHintPath installPath |> Option.ofObj
+                    entries, hint)
+                (fun (entries, hint) ->
+                    if current () then
+                        backupEntries.Set entries
+                        prefixHint.Set hint
+                        backupLoading.Set false)
+                (fun ex ->
+                    if current () then
+                        backupLoading.Set false
+                        backupStatus.Set (backupError "backup.operationFailed" ex))
+
+        let finishBackup statusText =
+            if active.Value then
+                backupStatus.Set statusText
+                backupBusy.Set false
+
+        let exportSaves (source: obj | null) export retryOverwrite =
+            if not backupBusy.Current then
+                backupBusy.Set true
+                backupStatus.Set ""
+                let title = t "saves.pickDestination"
+                let failed ex = finishBackup (backupError "saves.exportFailed" ex)
+                let exportFailed path (ex: exn) =
+                    match ex, retryOverwrite with
+                    | (:? BackupOperationException as conflict), Some retry when conflict.ErrorKey = "saves.fileExists" && active.Value ->
+                        runAsync
+                            (fun () -> confirmAsync (Option.ofObj source) (fmt1 (t "saves.confirmOverwrite") conflict.Message) (t "saves.confirmOverwriteTitle"))
+                            (fun confirmed ->
+                                if active.Value then
+                                    if confirmed then run (fun () -> retry path) finishBackup failed
+                                    else backupBusy.Set false)
+                            failed
+                    | _ -> failed ex
+                runAsync
+                    (fun () ->
+                        match FolderPickerOverride with
+                        | Some picker -> picker title ""
+                        | None -> pickFolderAsync (Option.ofObj source) title "")
+                    (fun picked ->
+                        if active.Value then
+                            match picked with
+                            | Some path -> run (fun () -> export path) finishBackup (exportFailed path)
+                            | None -> backupBusy.Set false)
+                    failed
+
+        let changeBackup installPath (source: obj | null) title message success operation =
+            if not backupBusy.Current then
+                backupBusy.Set true
+                backupStatus.Set ""
+                let failed ex =
+                    if active.Value then refreshBackups installPath
+                    finishBackup (backupError "backup.operationFailed" ex)
+                runAsync (fun () -> confirmAsync (Option.ofObj source) message title)
+                    (fun confirmed ->
+                        if active.Value then
+                            if confirmed then
+                                run operation
+                                    (fun () ->
+                                        if active.Value then refreshBackups installPath
+                                        finishBackup success)
+                                    failed
+                            else backupBusy.Set false)
+                    failed
+
+        let backupsCard installPath =
+            card [
+                Button.create [
+                    Button.name "detail-backups-toggle"
+                    Button.content ((if backupsOpen.Current then "▾  " else "▸  ") + t "detail.backupsAndSaves")
+                    Button.onClick (fun _ ->
+                        let opening = not backupsOpen.Current
+                        backupsOpen.Set opening
+                        if opening then refreshBackups installPath)
+                ]
+                if backupsOpen.Current then
+                    if not isExternalMedia then
+                        WrapPanel.create [
+                            WrapPanel.classes [ "actions" ]
+                            WrapPanel.children [
+                                Button.create [
+                                    Button.name "detail-export-saves"
+                                    Button.content (t "saves.exportSnapshot")
+                                    Button.isEnabled (not backupBusy.Current)
+                                    Button.onClick (fun e ->
+                                        let template = t "saves.exported"
+                                        exportSaves (box e.Source) (fun path ->
+                                            let result = svc.SaveExport.ExportSaveSnapshot(workno, path)
+                                            fmt2 template result.FileCount result.ExportPath) None)
+                                ]
+                                Button.create [
+                                    Button.name "detail-export-ludusavi"
+                                    Button.content (t "saves.exportLudusavi")
+                                    Button.isEnabled (not backupBusy.Current)
+                                    Button.onClick (fun e ->
+                                        let template = t "saves.ludusaviExported"
+                                        let export overwrite path =
+                                            let result = svc.SaveExport.ExportLudusaviYaml(workno, path, overwrite)
+                                            fmt1 template result.FilePath
+                                        exportSaves (box e.Source) (export false) (Some (export true)))
+                                ]
+                            ]
+                        ]
+                        match prefixHint.Current with
+                        | Some path ->
+                            TextBlock.create [
+                                TextBlock.name "detail-linux-prefix-hint"
+                                TextBlock.text (fmt1 (t "saves.linuxPrefixHint") path)
+                                TextBlock.textWrapping TextWrapping.Wrap
+                            ] |> View.withKey "detail-linux-prefix-hint"
+                        | None -> ()
+                    let entries = backupEntries.Current
+                    TextBlock.create [
+                        TextBlock.name "detail-backup-summary"
+                        TextBlock.text (
+                            if backupLoading.Current then t "backup.loading"
+                            else fmt2 (t "backup.workSummary") entries.Length (entries |> List.sumBy (fun b -> b.SizeBytes) |> backupSize))
+                        TextBlock.textWrapping TextWrapping.Wrap
+                    ]
+                    Button.create [
+                        Button.name "detail-backups-refresh"
+                        Button.content (t "backup.refresh")
+                        Button.onClick (fun _ -> refreshBackups installPath)
+                    ]
+                    if not backupLoading.Current && entries.IsEmpty then
+                        TextBlock.create [
+                            TextBlock.text (t "backup.empty")
+                            TextBlock.textWrapping TextWrapping.Wrap
+                        ] |> View.withKey "detail-backup-empty"
+                    for entry in entries do
+                        let localDate = entry.CreatedAtUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm", System.Globalization.CultureInfo.InvariantCulture)
+                        let date = if entry.IsApproximateDate then fmt1 (t "backup.dateApprox") localDate else localDate
+                        let size = backupSize entry.SizeBytes
+                        let label = date + " · " + size + (if entry.IsVerified then "" else " · " + t "backup.unverifiedBadge")
+                        let enabled = entry.IsVerified && not backupBusy.Current
+                        let action name labelKey titleKey messageKey successKey operation =
+                            Button.create [
+                                Button.name (name + entry.BackupId)
+                                Button.content (t labelKey)
+                                Button.isEnabled enabled
+                                Button.onClick (fun e ->
+                                    if entry.IsVerified then
+                                        changeBackup installPath (box e.Source) (t titleKey)
+                                            (fmt2 (t messageKey) date size) (t successKey) operation)
+                            ]
+                        StackPanel.create [
+                            StackPanel.spacing 4.0
+                            StackPanel.children [
+                                TextBlock.create [
+                                    TextBlock.text label
+                                    TextBlock.textWrapping TextWrapping.Wrap
+                                ]
+                                WrapPanel.create [
+                                    WrapPanel.classes [ "actions" ]
+                                    WrapPanel.children [
+                                        action "detail-backup-restore-" "backup.restore" "backup.confirmRestoreTitle" "backup.confirmRestore" "backup.restored"
+                                            (fun () -> svc.Backups.RestoreBackup(workno, entry.BackupId) |> ignore)
+                                        action "detail-backup-delete-" "backup.delete" "backup.confirmDeleteTitle" "backup.confirmDelete" "backup.deleted"
+                                            (fun () -> svc.Backups.DeleteBackup(workno, entry.BackupId))
+                                    ]
+                                ]
+                            ]
+                        ] |> View.withKey entry.BackupId
+                    TextBlock.create [
+                        TextBlock.name "detail-backup-status"
+                        TextBlock.text backupStatus.Current
+                        TextBlock.isVisible (backupStatus.Current <> "")
+                        TextBlock.textWrapping TextWrapping.Wrap
+                    ] |> View.withKey "detail-backup-status"
+            ]
+
         let mediaLabel () =
             match mediaCategory with
             | MediaFilter.Audio -> t "detail.openAudio"
@@ -991,6 +1179,7 @@ let private detail (workno: string) (onBack: unit -> unit) (navigationFlush: Nav
                                     infoCard
                                     collectionsCard
                                     notesCard
+                                    if w.IsDownloaded then backupsCard w.InstallPath
                                     if not isExternalMedia then launchCard
                                 ]
                             ])

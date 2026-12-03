@@ -43,7 +43,7 @@ let resolveOwner (source: obj option) : Window option =
                 | w -> Some w
             | _ -> defaultOwner
 
-let private buildConfirmWindow (message: string) (title: string) : Window =
+let private buildConfirmWindow (message: string) (details: string list) (title: string) : Window =
     let dialog = Window()
     dialog.Title <- title
     dialog.Width <- 440.0
@@ -86,6 +86,11 @@ let private buildConfirmWindow (message: string) (title: string) : Window =
     let stack = StackPanel()
     stack.Spacing <- 18.0
     stack.Children.Add(bodyText)
+    if not details.IsEmpty then
+        let items = StackPanel(Spacing = 6.0)
+        for detail in details do
+            items.Children.Add(TextBlock(Name = "confirm-detail-item", Text = detail, TextWrapping = TextWrapping.Wrap))
+        stack.Children.Add(ScrollViewer(Name = "confirm-details-scroll", MaxHeight = 180.0, Content = items))
     stack.Children.Add(actions)
 
     let frame = Border()
@@ -99,12 +104,12 @@ let private buildConfirmWindow (message: string) (title: string) : Window =
     dialog
 
 /// In-app modal confirmation dialog usable on both Windows and Linux/SteamOS.
-let confirmAsync (source: obj option) (message: string) (title: string) : Task<bool> =
+let confirmWithDetailsAsync (source: obj option) (message: string) (details: string list) (title: string) : Task<bool> =
     task {
         match resolveOwner source with
         | None -> return false
         | Some owner ->
-            let dialog = buildConfirmWindow message title
+            let dialog = buildConfirmWindow message details title
             activeConfirmDialog <- Some dialog
             try
                 return! dialog.ShowDialog<bool>(owner)
@@ -113,6 +118,8 @@ let confirmAsync (source: obj option) (message: string) (title: string) : Task<b
                 | Some current when obj.ReferenceEquals(current, dialog) -> activeConfirmDialog <- None
                 | _ -> ()
     }
+
+let confirmAsync source message title = confirmWithDetailsAsync source message [] title
 
 /// Native folder picker via Avalonia StorageProvider. Returns None when cancelled or unsupported.
 let pickFolderAsync (source: obj option) (title: string) (initialPath: string) : Task<string option> =

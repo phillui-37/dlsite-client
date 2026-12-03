@@ -1,5 +1,7 @@
 namespace DlsiteClient.Core.Models;
 
+public sealed record BackupMetadata(string Workno, DateTimeOffset CreatedAtUtc, string? LocalUpdateDate);
+
 public enum LibraryViewMode
 {
     List,
