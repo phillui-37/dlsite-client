@@ -27,6 +27,7 @@ public sealed class DlsiteApiClient
 
     public string? SessionId => _sessionId;
     public bool IsLoggedIn => !string.IsNullOrEmpty(_sessionId);
+    internal bool AllowLoopbackSessionOriginsForTest { get; set; }
 
     public void SetSession(string? sessionId) => _sessionId = sessionId;
 
@@ -63,10 +64,13 @@ public sealed class DlsiteApiClient
     /// <summary>Dev/test: set SID directly (e.g. after manual OAuth capture).</summary>
     public void LoginWithSessionId(string sessionId) => _sessionId = sessionId;
 
-    public async Task LogoutAsync(CancellationToken ct = default)
+    public async Task LogoutAsync(CancellationToken ct = default, string? sessionIdOverride = null)
     {
         using var req = new HttpRequestMessage(HttpMethod.Delete, $"{ApiBase}/home/api/native-app/nest/login");
         req.Headers.UserAgent.ParseAdd(UserAgent);
+        var effectiveSid = sessionIdOverride ?? _sessionId;
+        if (!string.IsNullOrEmpty(effectiveSid))
+            req.Headers.TryAddWithoutValidation("Cookie", $"__DLsite_SID={effectiveSid};");
         try
         {
             using var res = await SendAsync(req, ct).ConfigureAwait(false);
@@ -75,57 +79,69 @@ public sealed class DlsiteApiClient
         {
             _logger.LogWarning(ex, "Logout request failed");
         }
-        _sessionId = null;
+        if (sessionIdOverride is null)
+            _sessionId = null;
     }
 
-    public async Task<IReadOnlyList<ProductDto>> FetchAllPurchasesAsync(string locale, CancellationToken ct = default)
+    public async Task<IReadOnlyList<ProductDto>> FetchAllPurchasesAsync(string locale, CancellationToken ct = default, string? sessionIdOverride = null)
     {
         var all = new List<ProductDto>();
         var page = 1;
         while (true)
         {
             ct.ThrowIfCancellationRequested();
-            var batch = await FetchPurchasesPageAsync(locale, page, ct).ConfigureAwait(false);
+            var batch = await FetchPurchasesPageAsync(locale, page, ct, sessionIdOverride).ConfigureAwait(false);
             if (batch.Count == 0) break;
             all.AddRange(batch);
-            if (batch.Count < 50) break; // Nest pages tend to be chunked
             page++;
-            if (page > 500) break;
+            if (page > 500)
+                throw new InvalidOperationException("Nest purchases pagination exceeded safety page limit");
         }
         return all;
     }
 
     public async Task<IReadOnlyList<ProductDto>> FetchPurchasesPageAsync(
-        string locale, int page, CancellationToken ct = default)
+        string locale, int page, CancellationToken ct = default, string? sessionIdOverride = null)
     {
-        EnsureSession();
+        var sid = ResolveAuthedSession(sessionIdOverride);
         var url = $"{ApiBase}/home/api/native-app/nest/purchases?locale={Uri.EscapeDataString(locale)}&page={page}";
-        using var req = CreateAuthedGet(url);
+        using var req = CreateAuthedGet(url, sid);
         using var res = await SendAsync(req, ct).ConfigureAwait(false);
-        EnsureAuthedStatus(res);
+        var respondingUri = res.RequestMessage?.RequestUri ?? req.RequestUri;
+        var approvedOrigin = IsApprovedSessionOrigin(respondingUri, AllowLoopbackSessionOriginsForTest);
+        if (approvedOrigin)
+            EnsureAuthedStatus(res);
         res.EnsureSuccessStatusCode();
         await using var stream = await res.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
         var dto = await JsonSerializer.DeserializeAsync(stream, AppJsonContext.Default.PurchaseListResponseDto, ct)
             .ConfigureAwait(false);
-        ThrowIfAuthMeta(dto?.Meta);
-        return dto?.Data?.Purchases ?? [];
+        if (dto is null) throw new InvalidOperationException("Nest purchases API returned an empty response");
+        if (approvedOrigin)
+            ThrowIfAuthMeta(dto.Meta);
+        if (dto.Meta is not null && dto.Meta.Code is not (0 or 200))
+            throw new InvalidOperationException($"Nest purchases API returned error code {dto.Meta.Code}");
+        return dto.Data?.Purchases
+            ?? throw new InvalidOperationException("Nest purchases API returned missing purchases array");
     }
 
     public async Task<ProductDetailDto?> GetProductDetailAsync(
-        string workno, string locale, CancellationToken ct = default)
+        string workno, string locale, CancellationToken ct = default, string? sessionIdOverride = null)
     {
-        EnsureSession();
+        var sid = ResolveAuthedSession(sessionIdOverride);
         const string fields =
             "age_category,dl_format,file_type,intro_s,machine,options,regist_date,work_name,work_name_kana,work_type,maker_id,maker_name,site_id,image_main,image_thum,contents_file_size,is_reserve_work,workno,contents_with_url,os_types,sales_date,inservice,on_sale";
         var url =
             $"{ApiBase}/home/api/native-app/nest/product/detail?workno={Uri.EscapeDataString(workno)}&locale={Uri.EscapeDataString(locale)}&is_ana=0&fields={Uri.EscapeDataString(fields)}";
-        using var req = CreateAuthedGet(url);
+        using var req = CreateAuthedGet(url, sid);
         using var res = await SendAsync(req, ct).ConfigureAwait(false);
-        EnsureAuthedStatus(res);
+        var respondingUri = res.RequestMessage?.RequestUri ?? req.RequestUri;
+        var approvedOrigin = IsApprovedSessionOrigin(respondingUri, AllowLoopbackSessionOriginsForTest);
+        if (approvedOrigin)
+            EnsureAuthedStatus(res);
         res.EnsureSuccessStatusCode();
         await using var stream = await res.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
         using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct).ConfigureAwait(false);
-        var detail = ReadProductDetail(doc.RootElement);
+        var detail = ReadProductDetail(doc.RootElement, approvedOrigin);
         NormalizeContentsUrls(detail);
         return detail;
     }
@@ -133,7 +149,7 @@ public sealed class DlsiteApiClient
     /// <summary>
     /// Nest now returns a product array. Older builds returned <c>{ meta, data }</c>.
     /// </summary>
-    private static ProductDetailDto? ReadProductDetail(JsonElement root)
+    private static ProductDetailDto? ReadProductDetail(JsonElement root, bool approvedOrigin)
     {
         switch (root.ValueKind)
         {
@@ -142,7 +158,10 @@ public sealed class DlsiteApiClient
             case JsonValueKind.Object:
             {
                 var dto = root.Deserialize(AppJsonContext.Default.ProductDetailEnvelopeDto);
-                ThrowIfAuthMeta(dto?.Meta);
+                if (approvedOrigin)
+                    ThrowIfAuthMeta(dto?.Meta);
+                else if (dto?.Meta?.Code is 401 or 403)
+                    throw new InvalidOperationException($"Unexpected auth meta code {dto.Meta.Code} from unapproved origin");
                 return dto?.Data?.FirstOrDefault();
             }
             default:
@@ -174,13 +193,14 @@ public sealed class DlsiteApiClient
     }
 
     /// <summary>Public product.json — tags/genres + pack/DLC probe.</summary>
-    public async Task<JsonDocument?> GetProductJsonAsync(string workno, CancellationToken ct = default, string? siteId = null)
+    public async Task<JsonDocument?> GetProductJsonAsync(string workno, CancellationToken ct = default, string? siteId = null, string? sessionIdOverride = null)
     {
         var url = $"{ApiBase}/{StoreSection(siteId)}/api/=/product.json?workno={Uri.EscapeDataString(workno)}";
         using var req = new HttpRequestMessage(HttpMethod.Get, url);
         req.Headers.UserAgent.ParseAdd(UserAgent);
-        if (!string.IsNullOrEmpty(_sessionId))
-            req.Headers.TryAddWithoutValidation("Cookie", $"__DLsite_SID={_sessionId};");
+        var sid = sessionIdOverride is null ? _sessionId : sessionIdOverride;
+        if (!string.IsNullOrEmpty(sid))
+            req.Headers.TryAddWithoutValidation("Cookie", $"__DLsite_SID={sid};");
         using var res = await SendAsync(req, ct).ConfigureAwait(false);
         if (!res.IsSuccessStatusCode)
         {
@@ -218,31 +238,119 @@ public sealed class DlsiteApiClient
         return await res.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
     }
 
-    public HttpClient CreateDownloadClient()
+    public HttpClient CreateDownloadClient(string? sessionIdOverride = null) =>
+        CreateDownloadClient(sessionIdOverride, CreateHandler(allowAutoRedirect: false));
+
+    internal HttpClient CreateDownloadClient(string? sessionIdOverride, HttpMessageHandler innerHandler)
     {
-        var handler = CreateHandler();
+        var sid = ResolveAuthedSession(sessionIdOverride);
+        var handler = new ScopedSessionDownloadHandler(innerHandler, sid, AllowLoopbackSessionOriginsForTest);
         var client = new HttpClient(handler, disposeHandler: true)
         {
             Timeout = TimeSpan.FromHours(6)
         };
         client.DefaultRequestHeaders.UserAgent.ParseAdd(UserAgent);
-        if (!string.IsNullOrEmpty(_sessionId))
-            client.DefaultRequestHeaders.TryAddWithoutValidation("Cookie", $"__DLsite_SID={_sessionId};");
         return client;
     }
 
-    private HttpRequestMessage CreateAuthedGet(string url)
+    internal static bool IsApprovedSessionOrigin(Uri? uri, bool allowLoopback = false)
+    {
+        if (uri is null || !uri.IsAbsoluteUri) return false;
+        if (allowLoopback && uri.IsLoopback && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps))
+            return true;
+        if (uri.Scheme != Uri.UriSchemeHttps) return false;
+        var host = uri.Host;
+        return host.Equals("dlsite.com", StringComparison.OrdinalIgnoreCase)
+            || host.EndsWith(".dlsite.com", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private sealed class ScopedSessionDownloadHandler(
+        HttpMessageHandler innerHandler,
+        string sessionId,
+        bool allowLoopback = false,
+        int maxRedirects = 10)
+        : DelegatingHandler(innerHandler)
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var currentUri = request.RequestUri;
+            if (currentUri is null || !currentUri.IsAbsoluteUri
+                || (currentUri.Scheme != Uri.UriSchemeHttp && currentUri.Scheme != Uri.UriSchemeHttps))
+            {
+                throw new InvalidOperationException("Unsupported download URL scheme");
+            }
+            var method = request.Method;
+            for (var hop = 0; ; hop++)
+            {
+                var hopReq = new HttpRequestMessage(method, currentUri);
+                var approvedHop = IsApprovedSessionOrigin(currentUri, allowLoopback);
+                foreach (var header in request.Headers)
+                {
+                    if (header.Key.Equals("Cookie", StringComparison.OrdinalIgnoreCase)
+                        || header.Key.Equals("Host", StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    if (!approvedHop && header.Key.Equals("Authorization", StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    hopReq.Headers.TryAddWithoutValidation(header.Key, header.Value);
+                }
+                if (approvedHop)
+                    hopReq.Headers.TryAddWithoutValidation("Cookie", $"__DLsite_SID={sessionId};");
+
+                HttpResponseMessage response;
+                try
+                {
+                    response = await base.SendAsync(hopReq, cancellationToken).ConfigureAwait(false);
+                }
+                catch
+                {
+                    hopReq.Dispose();
+                    throw;
+                }
+                response.RequestMessage ??= hopReq;
+                var isRedirect = response.StatusCode is HttpStatusCode.MovedPermanently
+                    or HttpStatusCode.Found
+                    or HttpStatusCode.SeeOther
+                    or HttpStatusCode.TemporaryRedirect
+                    or HttpStatusCode.PermanentRedirect;
+                if (!isRedirect || response.Headers.Location is null || hop >= maxRedirects)
+                    return response;
+
+                var location = response.Headers.Location;
+                var nextUri = location.IsAbsoluteUri ? location : new Uri(currentUri, location);
+                if (nextUri.Scheme != Uri.UriSchemeHttp && nextUri.Scheme != Uri.UriSchemeHttps)
+                {
+                    response.Dispose();
+                    hopReq.Dispose();
+                    throw new InvalidOperationException("Unsupported redirect URL scheme");
+                }
+                if (response.StatusCode == HttpStatusCode.SeeOther)
+                    method = HttpMethod.Get;
+                response.Dispose();
+                hopReq.Dispose();
+                currentUri = nextUri;
+            }
+        }
+    }
+
+    private HttpRequestMessage CreateAuthedGet(string url, string sid)
     {
         var req = new HttpRequestMessage(HttpMethod.Get, url);
         req.Headers.UserAgent.ParseAdd(UserAgent);
-        req.Headers.TryAddWithoutValidation("Cookie", $"__DLsite_SID={_sessionId};");
+        req.Headers.TryAddWithoutValidation("Cookie", $"__DLsite_SID={sid};");
         return req;
     }
 
-    private void EnsureSession()
+    private string ResolveAuthedSession(string? sessionIdOverride)
     {
-        if (string.IsNullOrEmpty(_sessionId))
+        if (sessionIdOverride is not null)
+        {
+            if (string.IsNullOrWhiteSpace(sessionIdOverride))
+                throw new InvalidOperationException("Not logged in");
+            return sessionIdOverride;
+        }
+        if (string.IsNullOrWhiteSpace(_sessionId))
             throw new InvalidOperationException("Not logged in");
+        return _sessionId;
     }
 
     /// <summary>Throw when Nest rejects the session cookie.</summary>
@@ -271,13 +379,13 @@ public sealed class DlsiteApiClient
         return await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
     }
 
-    private HttpMessageHandler CreateHandler()
+    private HttpMessageHandler CreateHandler(bool allowAutoRedirect = true)
     {
         var handler = new HttpClientHandler
         {
             AutomaticDecompression = DecompressionMethods.All,
-            AllowAutoRedirect = true,
-            UseCookies = true
+            AllowAutoRedirect = allowAutoRedirect,
+            UseCookies = false
         };
         ApplyProxy(handler);
         return handler;

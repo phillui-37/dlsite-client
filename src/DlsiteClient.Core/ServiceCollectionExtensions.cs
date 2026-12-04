@@ -24,6 +24,7 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<DlsiteApiClient>();
         services.AddSingleton<AuthSession>();
         services.AddSingleton<LibraryService>();
+        services.AddSingleton<LocalImportService>();
         services.AddSingleton<ArchiveExtractor>();
         services.AddSingleton<DownloadQueueService>();
         services.AddSingleton(sp => new LauncherService(

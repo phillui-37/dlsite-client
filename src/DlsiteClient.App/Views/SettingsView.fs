@@ -201,8 +201,12 @@ let internal viewWithNavigation (navigationFlush: NavigationFlush ref) =
         let startLogin = ctx.useState s0.StartOnLogin
         let status = ctx.useState ""
         let sidInput = ctx.useState ""
+        let sidLabel = ctx.useState ""
         let sidOpen = ctx.useState false
         let busy = ctx.useState false
+        let authRev = ctx.useState 0
+        let importBusy = ctx.useState false
+        let importStatus = ctx.useState ""
 
         let libErr = ctx.useState ""
         let cacheErr = ctx.useState ""
@@ -285,6 +289,8 @@ let internal viewWithNavigation (navigationFlush: NavigationFlush ref) =
                                     let draft = externalDrafts.[key]
                                     if path <> draft.Current then draft.Set path)
                 svc.Settings.add_Changed refreshPaths
+                let authChanged = Action(fun () -> postUi (fun () -> if not isDisposed.Value then authRev.Set(authRev.Current + 1)))
+                svc.Auth.add_Changed authChanged
                 refreshPaths ()
                 { new IDisposable with
                     member _.Dispose() =
@@ -292,6 +298,7 @@ let internal viewWithNavigation (navigationFlush: NavigationFlush ref) =
                             navigationFlush.Value <- emptyNavigationFlush
                         isDisposed.Value <- true
                         svc.Settings.remove_Changed refreshPaths
+                        svc.Auth.remove_Changed authChanged
                         debouncer.Dispose()
                         pendingLe.Value |> Option.iter (fun submit -> submit ())
                         for KeyValue(_, submit) in pendingExternal.Value do submit () }),
@@ -478,16 +485,19 @@ let internal viewWithNavigation (navigationFlush: NavigationFlush ref) =
                         ]
                     ] :> IView))
         let syncAfterLogin () =
-            busy.Set true
-            status.Set (t "auth.syncing")
-            runPoolAsyncUnit
-                (fun () -> svc.Library.SyncPurchasesAsync())
-                (fun () ->
-                    busy.Set false
-                    status.Set (t "auth.synced"))
-                (fun ex ->
-                    busy.Set false
-                    status.Set (errMsg ex))
+            if not isDisposed.Value then
+                busy.Set true
+                status.Set (t "auth.syncing")
+                runPoolAsyncUnit
+                    (fun () -> svc.Library.SyncPurchasesAsync())
+                    (fun () ->
+                        if not isDisposed.Value then
+                            busy.Set false
+                            status.Set (t "auth.synced"))
+                    (fun ex ->
+                        if not isDisposed.Value then
+                            busy.Set false
+                            status.Set (errMsg ex))
 
         let langName code = if code = "zh-TW" then t "settings.language.zh-TW" else t "settings.language.ja"
         let proxyLabel mode =
@@ -496,6 +506,7 @@ let internal viewWithNavigation (navigationFlush: NavigationFlush ref) =
             | "custom" -> t "settings.proxy.custom"
             | _ -> t "settings.proxy.off"
 
+        let _ = authRev.Current
         let accountCard =
             sectionCard "settings.account" [
                 TextBlock.create [
@@ -506,10 +517,9 @@ let internal viewWithNavigation (navigationFlush: NavigationFlush ref) =
                         else
                             t "auth.login")
                 ]
-                StackPanel.create [
-                    StackPanel.orientation Orientation.Horizontal
-                    StackPanel.spacing 8.0
-                    StackPanel.children [
+                WrapPanel.create [
+                    WrapPanel.orientation Orientation.Horizontal
+                    WrapPanel.children [
                         Button.create [
                             Button.content (t "auth.login")
                             Button.isEnabled (not busy.Current)
@@ -519,31 +529,35 @@ let internal viewWithNavigation (navigationFlush: NavigationFlush ref) =
                                 runAsync
                                     (fun () -> loginAsync svc)
                                     (fun r ->
-                                        busy.Set false
-                                        if r = "ok" then
-                                            status.Set (t "auth.loginOk")
-                                            syncAfterLogin ()
-                                        elif r = "cancelled" then
-                                            status.Set (t "auth.cancelled")
-                                        else
-                                            status.Set r)
+                                        if not isDisposed.Value then
+                                            busy.Set false
+                                            if r = "ok" then
+                                                status.Set (t "auth.loginOk")
+                                                syncAfterLogin ()
+                                            elif r = "cancelled" then
+                                                status.Set (t "auth.cancelled")
+                                            else
+                                                status.Set r)
                                     (fun ex ->
-                                        busy.Set false
-                                        status.Set (errMsg ex)))
+                                        if not isDisposed.Value then
+                                            busy.Set false
+                                            status.Set (errMsg ex)))
                         ]
                         Button.create [
                             Button.content (t "auth.logout")
                             Button.isEnabled (not busy.Current)
                             Button.onClick (fun _ ->
                                 busy.Set true
-                                runAsyncUnit
+                                runPoolAsyncUnit
                                     (fun () -> svc.Auth.LogoutAsync())
                                     (fun () ->
-                                        busy.Set false
-                                        status.Set (t "auth.logout"))
+                                        if not isDisposed.Value then
+                                            busy.Set false
+                                            status.Set (t "auth.logout"))
                                     (fun ex ->
-                                        busy.Set false
-                                        status.Set (errMsg ex)))
+                                        if not isDisposed.Value then
+                                            busy.Set false
+                                            status.Set (errMsg ex)))
                         ]
                         Button.create [
                             Button.content (t "auth.sync")
@@ -560,8 +574,124 @@ let internal viewWithNavigation (navigationFlush: NavigationFlush ref) =
                                         busy.Set false
                                         status.Set (errMsg ex)))
                         ]
+                        Button.create [
+                            Button.name "settings-add-account"
+                            Button.content (t "auth.addAccount")
+                            Button.isEnabled (not busy.Current)
+                            Button.onClick (fun _ ->
+                                busy.Set true
+                                runAsync (fun () -> loginAccountAsync svc None None)
+                                    (fun result ->
+                                        if not isDisposed.Value then
+                                            busy.Set false
+                                            if result = "ok" then
+                                                status.Set (t "auth.loginOk")
+                                                syncAfterLogin ()
+                                            elif result = "cancelled" then
+                                                status.Set (t "auth.cancelled")
+                                            else
+                                                status.Set result)
+                                    (fun ex ->
+                                        if not isDisposed.Value then
+                                            busy.Set false
+                                            status.Set (errMsg ex)))
+                        ]
+                        Button.create [
+                            Button.name "settings-sync-all"
+                            Button.content (t "auth.syncAll")
+                            Button.isEnabled (not busy.Current)
+                            Button.onClick (fun _ ->
+                                busy.Set true
+                                runPoolAsync (fun () -> svc.Library.SyncAllAccountsAsync())
+                                    (fun result ->
+                                        if not isDisposed.Value then
+                                            busy.Set false
+                                            let failed = result.AccountsFailed
+                                            if result.AccountsSynced > 0 && failed = 0 && result.ExpiredAccountIds.Count = 0 then
+                                                status.Set (t "auth.synced")
+                                            elif result.AccountsSynced > 0 then
+                                                status.Set (String.Format(t "accounts.syncPartial", result.AccountsSynced, failed))
+                                            else
+                                                status.Set (t "accounts.syncAllFailed"))
+                                    (fun ex ->
+                                        if not isDisposed.Value then
+                                            busy.Set false
+                                            status.Set (errMsg ex)))
+                        ]
                     ]
                 ]
+                for account in svc.Auth.Accounts do
+                    Border.create [
+                        Border.padding 8.0
+                        Border.margin (0.0, 4.0)
+                        Border.borderBrush colorOutline
+                        Border.borderThickness 1.0
+                        Border.cornerRadius 6.0
+                        Border.child (
+                            WrapPanel.create [
+                                WrapPanel.children [
+                                    TextBlock.create [ TextBlock.text (account.DisplayName + (if String.IsNullOrWhiteSpace account.LoginId || account.LoginId = account.DisplayName then "" else " (" + account.LoginId + ")")); TextBlock.verticalAlignment VerticalAlignment.Center ]
+                                    TextBlock.create [ TextBlock.text (if account.NeedsRelogin then t "accounts.expiredBadge" elif account.IsActive then t "accounts.activeBadge" else ""); TextBlock.margin (8.0, 0.0) ]
+                                    TextBlock.create [ TextBlock.text (fmt1 (t "accounts.workCount") (svc.Library.Works |> Seq.filter (fun work -> work.AccountIds |> Seq.contains account.AccountId) |> Seq.length)); TextBlock.margin (0.0, 0.0, 8.0, 0.0); TextBlock.verticalAlignment VerticalAlignment.Center ]
+                                    if account.LastSyncedAtUtc.HasValue then
+                                        TextBlock.create [ TextBlock.text (String.Format(t "accounts.lastSynced", account.LastSyncedAtUtc.Value.ToLocalTime().ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture))); TextBlock.margin (0.0, 0.0, 8.0, 0.0); TextBlock.foreground colorOnSurfaceVariant; TextBlock.verticalAlignment VerticalAlignment.Center ]
+                                    Button.create [
+                                        Button.name ("account-activate-" + account.AccountId)
+                                        Button.content (t "accounts.setActive")
+                                        Button.isVisible (not account.IsActive)
+                                        Button.onClick (fun _ ->
+                                            run (fun () -> svc.Auth.SetActiveAccount account.AccountId)
+                                                (fun switched -> if switched && not isDisposed.Value then status.Set (t "accounts.activeChanged"))
+                                                (fun ex -> if not isDisposed.Value then status.Set (errMsg ex)))
+                                    ]
+                                    Button.create [
+                                        Button.name ("account-sync-" + account.AccountId)
+                                        Button.content (t "auth.sync")
+                                        Button.isVisible (not account.NeedsRelogin)
+                                        Button.onClick (fun _ ->
+                                            runPoolAsync (fun () -> svc.Library.SyncAccountPurchasesAsync account.AccountId)
+                                                (fun committed -> if not isDisposed.Value then status.Set (t (if committed then "auth.synced" else "accounts.syncAllFailed")))
+                                                (fun ex -> if not isDisposed.Value then status.Set (errMsg ex)))
+                                    ]
+                                    Button.create [
+                                        Button.name ("account-relogin-" + account.AccountId)
+                                        Button.content (t "auth.relogin")
+                                        Button.isVisible account.NeedsRelogin
+                                        Button.onClick (fun _ ->
+                                            runAsync (fun () -> loginAccountAsync svc None (Some account.AccountId))
+                                                (fun result ->
+                                                    if not isDisposed.Value then
+                                                        if result = "ok" then
+                                                            runPoolAsync (fun () -> svc.Library.SyncAccountPurchasesAsync account.AccountId)
+                                                                (fun committed -> if not isDisposed.Value then status.Set (t (if committed then "auth.synced" else "accounts.syncAllFailed")))
+                                                                (fun ex -> if not isDisposed.Value then status.Set (errMsg ex))
+                                                        elif result = "cancelled" then
+                                                            status.Set (t "auth.cancelled")
+                                                        else
+                                                            status.Set result)
+                                                (fun ex -> if not isDisposed.Value then status.Set (errMsg ex)))
+                                    ]
+                                    Button.create [
+                                        Button.name ("account-remove-" + account.AccountId)
+                                        Button.content (t "accounts.remove")
+                                        Button.onClick (fun e ->
+                                            runAsync
+                                                (fun () -> confirmAsync (Some (box e.Source)) (String.Format(t "accounts.confirmRemove", account.DisplayName)) (t "accounts.confirmRemoveTitle"))
+                                                (fun accepted ->
+                                                    if accepted && not isDisposed.Value then
+                                                        runPoolAsyncUnit
+                                                            (fun () ->
+                                                                task {
+                                                                    do! svc.Auth.RemoveAccountAsync account.AccountId
+                                                                    svc.Library.Reload()
+                                                                })
+                                                            (fun () -> if not isDisposed.Value then status.Set (t "accounts.removed"))
+                                                            (fun ex -> if not isDisposed.Value then status.Set (errMsg ex)))
+                                                (fun ex -> if not isDisposed.Value then status.Set (errMsg ex)))
+                                    ]
+                                ]
+                            ])
+                    ] |> View.withKey account.AccountId
                 // Manual SID fallback is a debug path — collapsed out of the primary flow.
                 Button.create [
                     Button.horizontalAlignment HorizontalAlignment.Left
@@ -576,6 +706,13 @@ let internal viewWithNavigation (navigationFlush: NavigationFlush ref) =
                         StackPanel.spacing 8.0
                         StackPanel.children [
                             TextBox.create [
+                                TextBox.name "settings-sid-label"
+                                TextBox.width 180.0
+                                TextBox.watermark (t "accounts.labelPlaceholder")
+                                TextBox.text sidLabel.Current
+                                TextBox.onTextChanged sidLabel.Set
+                            ]
+                            TextBox.create [
                                 TextBox.width 260.0
                                 TextBox.watermark (t "auth.sidPlaceholder")
                                 TextBox.passwordChar '*'
@@ -588,20 +725,53 @@ let internal viewWithNavigation (navigationFlush: NavigationFlush ref) =
                                 Button.onClick (fun _ ->
                                     if not (String.IsNullOrWhiteSpace sidInput.Current) then
                                         let sid = sidInput.Current.Trim()
+                                        let label = if String.IsNullOrWhiteSpace sidLabel.Current then null else sidLabel.Current.Trim()
                                         busy.Set true
-                                        runAsyncUnit
-                                            (fun () -> svc.Auth.ApplyLoginAsync(sid, null))
+                                        runPoolAsyncUnit
+                                            (fun () -> svc.Auth.ApplyAccountLoginAsync(sid, null, label, null) :> Task)
                                             (fun () ->
-                                                sidInput.Set ""
-                                                busy.Set false
-                                                status.Set (t "auth.loginOk")
-                                                syncAfterLogin ())
+                                                if not isDisposed.Value then
+                                                    sidInput.Set ""
+                                                    sidLabel.Set ""
+                                                    busy.Set false
+                                                    status.Set (t "auth.loginOk")
+                                                    syncAfterLogin ())
                                             (fun ex ->
-                                                busy.Set false
-                                                status.Set (errMsg ex)))
+                                                if not isDisposed.Value then
+                                                    busy.Set false
+                                                    status.Set (errMsg ex)))
                             ]
                         ]
                     ]
+            ]
+
+        let localImportCard =
+            sectionCard "settings.localImport" [
+                TextBlock.create [ TextBlock.text (t "localImport.description"); TextBlock.textWrapping TextWrapping.Wrap ]
+                Button.create [
+                    Button.name "settings-import-local"
+                    Button.content (t "localImport.pickAndImport")
+                    Button.isEnabled (not importBusy.Current)
+                    Button.onClick (fun e ->
+                        runAsync (fun () -> pickSettingsFolder (Some (box e.Source)) (t "localImport.pickTitle") lib.Current)
+                            (function
+                             | None -> ()
+                             | Some folder ->
+                                if not isDisposed.Value then
+                                    importBusy.Set true
+                                    runPoolAsync (fun () -> svc.LocalImport.ImportFolderAsync folder)
+                                        (fun result ->
+                                            if not isDisposed.Value then
+                                                importBusy.Set false
+                                                let count = result.ImportedCount + result.LinkedExistingCount + result.MetadataFallbackCount + result.SkippedAlreadyInstalledCount + result.DuplicateSkippedCount + result.ActiveDownloadSkippedCount
+                                                importStatus.Set(if count = 0 then t "localImport.noneFound" else String.Format(t "localImport.summary", result.ImportedCount, result.LinkedExistingCount, result.MetadataFallbackCount, result.SkippedAlreadyInstalledCount + result.DuplicateSkippedCount + result.ActiveDownloadSkippedCount)))
+                                        (fun ex ->
+                                            if not isDisposed.Value then
+                                                importBusy.Set false
+                                                importStatus.Set(String.Format(t "localImport.failed", errorText ex))))
+                            (fun ex -> if not isDisposed.Value then importStatus.Set(String.Format(t "localImport.failed", errorText ex))))
+                ]
+                TextBlock.create [ TextBlock.text importStatus.Current; TextBlock.textWrapping TextWrapping.Wrap ]
             ]
 
         let environmentCard =
@@ -1132,7 +1302,7 @@ let internal viewWithNavigation (navigationFlush: NavigationFlush ref) =
             ]
 
         let pageCards : IView list =
-            [ accountCard; environmentCard; downloadCard; backupCard; loggingCard; externalOpenCard ] @ linuxCard @ windowsCard
+            [ accountCard; environmentCard; localImportCard; downloadCard; backupCard; loggingCard; externalOpenCard ] @ linuxCard @ windowsCard
 
         ScrollViewer.create [
             ScrollViewer.background Paper

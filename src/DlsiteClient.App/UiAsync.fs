@@ -64,6 +64,10 @@ let runAsyncUnit (work: unit -> Task) (onOk: unit -> unit) (onErr: exn -> unit) 
                 postUi (fun () -> onErr ex)
         })
 
+/// Like runAsync but forces the body onto a thread-pool thread (safe for sync/disk/network).
+let runPoolAsync (work: unit -> Task<'T>) (onOk: 'T -> unit) (onErr: exn -> unit) : unit =
+    runAsync (fun () -> Task.Run<'T>(Func<Task<'T>>(work))) onOk onErr
+
 /// Like runAsyncUnit but forces the body onto a thread-pool thread (safe for sync/disk/network).
 /// Do **not** use for WebAuthenticationBroker / UI-owned APIs.
 let runPoolAsyncUnit (work: unit -> Task) (onOk: unit -> unit) (onErr: exn -> unit) : unit =

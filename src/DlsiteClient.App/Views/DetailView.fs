@@ -739,13 +739,14 @@ let private detail (workno: string) (onBack: unit -> unit) (navigationFlush: Nav
                               beginPlay w.UseJapanLocale
                               tick.Set(tick.Current + 1))
                       ]
-                  Button.create [
-                      Button.classes (if w.IsDownloaded then [] else [ "primary" ])
-                      Button.content (t "detail.download")
-                      Button.minHeight 40.0
-                      Button.onClick (fun _ -> svc.Downloads.Enqueue([ w ], false))
-                  ]
-                  if w.HasUpdate then
+                  if not w.IsUnmanagedLocal then
+                      Button.create [
+                          Button.classes (if w.IsDownloaded then [] else [ "primary" ])
+                          Button.content (t "detail.download")
+                          Button.minHeight 40.0
+                          Button.onClick (fun _ -> svc.Downloads.Enqueue([ w ], false))
+                      ]
+                  if w.HasUpdate && not w.IsUnmanagedLocal then
                       Button.create [
                           Button.content (t "library.action.update")
                           Button.minHeight 40.0
@@ -807,6 +808,30 @@ let private detail (workno: string) (onBack: unit -> unit) (navigationFlush: Nav
                               (fun () -> ())
                               (fun ex -> status.Set (errorText ex)))
                   ]
+                  if w.IsUnmanagedLocal then
+                      Button.create [
+                          Button.name "detail-refresh-metadata"
+                          Button.content (t "detail.refreshMetadata")
+                          Button.onClick (fun _ ->
+                              runPoolAsync (fun () -> svc.LocalImport.RefreshUnmanagedMetadataAsync w.Workno)
+                                  (fun refreshed -> if active.Value then status.Set (t (if refreshed then "detail.metadataRefreshed" else "detail.metadataUnavailable")))
+                                  (fun ex -> if active.Value then status.Set (errorText ex)))
+                      ]
+                      Button.create [
+                          Button.name "detail-remove-local"
+                          Button.content (t "detail.removeLocal")
+                          Button.onClick (fun e ->
+                              runAsync (fun () -> confirmAsync (Some (box e.Source)) (String.Format(t "detail.confirmRemoveLocal", w.WorkName)) (t "detail.confirmRemoveLocalTitle"))
+                                  (fun accepted ->
+                                      if accepted then
+                                          run (fun () -> svc.Library.RemoveUnmanagedWork w.Workno)
+                                              (fun removed ->
+                                                  if active.Value then
+                                                      if removed then back ()
+                                                      else status.Set (t "detail.removeLocalFailed"))
+                                              (fun ex -> if active.Value then status.Set (errorText ex)))
+                                  (fun ex -> if active.Value then status.Set (errorText ex)))
+                      ]
                   Button.create [
                       Button.content (t "detail.openStore")
                       Button.minHeight 40.0
@@ -839,6 +864,13 @@ let private detail (workno: string) (onBack: unit -> unit) (navigationFlush: Nav
                     metaRow "library.col.purchaseDate" (orDash w.RegistDate)
                     metaRow "library.col.salesDate" (orDash w.SalesDate)
                     metaRow "library.col.workType" (workTypeLabel svc w.WorkType)
+                    metaRow "detail.source" (
+                        if w.IsUnmanagedLocal then t "detail.sourceLocal"
+                        elif w.AccountIds.Count > 0 then
+                            w.AccountIds
+                            |> Seq.map (fun id -> svc.Auth.Accounts |> Seq.tryFind (fun account -> account.AccountId = id) |> Option.map (fun account -> account.DisplayName) |> Option.defaultValue id)
+                            |> String.concat ", "
+                        else t "detail.sourceNest")
                     metaRow "detail.playtime" (playtimeText w)
                     metaRow "detail.lastPlayed" (lastPlayedText w)
                     cardTitle "detail.playStatus"

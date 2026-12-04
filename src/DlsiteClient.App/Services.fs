@@ -20,6 +20,7 @@ type AppServices =
     { Provider: ServiceProvider
       Auth: AuthSession
       Library: LibraryService
+      LocalImport: LocalImportService
       Backups: BackupManagerService
       SaveExport: SaveExportService
       Downloads: DownloadQueueService
@@ -138,6 +139,7 @@ let build (_args: string[]) : AppServices =
     { Provider = sp
       Auth = auth
       Library = library
+      LocalImport = sp.GetRequiredService<LocalImportService>()
       Backups = sp.GetRequiredService<BackupManagerService>()
       SaveExport = sp.GetRequiredService<SaveExportService>()
       Downloads = sp.GetRequiredService<DownloadQueueService>()
