@@ -166,7 +166,7 @@ let private jobRow
                             ]
                             if not (String.IsNullOrEmpty j.ErrorMessage) then
                                 TextBlock.create [
-                                    TextBlock.text (if j.ErrorMessage = "backup.workBusy" then t j.ErrorMessage else j.ErrorMessage)
+                                    TextBlock.text (t j.ErrorMessage)
                                     TextBlock.fontSize 12.0
                                     TextBlock.foreground Error
                                     TextBlock.textWrapping TextWrapping.Wrap
@@ -300,7 +300,7 @@ let view () =
                                             Border.padding (10.0, 4.0)
                                             Border.child (
                                                 TextBlock.create [
-                                                    TextBlock.text (t "auth.queuePaused")
+                                                    TextBlock.text (if svc.Downloads.IsPausedForAuth || not svc.Auth.HasAnyAuthenticatedAccount then t "auth.queuePaused" else t "auth.accountExpiredPartial")
                                                     TextBlock.foreground ClayHover
                                                     TextBlock.fontSize 12.0
                                                 ])

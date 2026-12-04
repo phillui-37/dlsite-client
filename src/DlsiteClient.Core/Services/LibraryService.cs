@@ -11,6 +11,7 @@ namespace DlsiteClient.Core.Services;
 
 public sealed class LibraryService
 {
+    public const string LocalOnlyAccountFilter = "__local__";
     private readonly LibraryDatabase _db;
     private readonly DlsiteApiClient _api;
     private readonly AuthSession _auth;
@@ -19,12 +20,13 @@ public sealed class LibraryService
     private sealed record Snapshot(List<WorkItem> Works, IReadOnlyList<CollectionItem> Collections);
     private volatile Snapshot _snapshot = new([], []);
     private List<WorkItem> _cache => _snapshot.Works;
-    private readonly Dictionary<string, string> _workTypeNames = new(StringComparer.OrdinalIgnoreCase);
+    private volatile Dictionary<string, string> _workTypeNames = new(StringComparer.OrdinalIgnoreCase);
     private bool _dlcFeatureEnabled;
     private bool _tagsFromProductJson;
     private readonly SemaphoreSlim _tagGate = new(4, 4);
     private readonly HashSet<string> _tagAttempts = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, (string? Json, HashSet<string> Tags)> _parsedTags = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, SemaphoreSlim> _accountSyncLocks = new(StringComparer.Ordinal);
     private readonly object _cacheGate = new();
 
     public LibraryService(
@@ -61,6 +63,12 @@ public sealed class LibraryService
 
     public async Task SyncPurchasesAsync(CancellationToken ct = default)
     {
+        if (_auth.ActiveAccountId is { } activeId)
+        {
+            var committed = await SyncAccountPurchasesAsync(activeId, ct).ConfigureAwait(false);
+            if (!committed) throw new InvalidOperationException("accounts.syncAllFailed");
+            return;
+        }
         try
         {
             var locale = _settings.Current.ApiLocale;
@@ -115,18 +123,99 @@ public sealed class LibraryService
         }
     }
 
+    public async Task<bool> SyncAccountPurchasesAsync(string accountId, CancellationToken ct = default)
+    {
+        var syncLock = _accountSyncLocks.GetOrAdd(accountId, static _ => new SemaphoreSlim(1, 1));
+        await syncLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (!_auth.TryGetAccountSession(accountId, out var snapshot) || snapshot is null)
+                throw new InvalidOperationException("Not logged in");
+            IReadOnlyList<ProductDto> products;
+            try { products = await _api.FetchAllPurchasesAsync(_settings.Current.ApiLocale, ct, snapshot.SessionId).ConfigureAwait(false); }
+            catch (NestSessionExpiredException)
+            {
+                await _auth.InvalidateAccountSessionAsync(snapshot.AccountId, snapshot.Generation, ct).ConfigureAwait(false);
+                throw;
+            }
+            var existing = _db.GetAllWorks().ToDictionary(w => w.Workno, StringComparer.Ordinal);
+            var mapped = new List<WorkItem>();
+            var registDates = new Dictionary<string, string?>(StringComparer.Ordinal);
+            var tagShapeLogged = false;
+            foreach (var p in products)
+            {
+                if (string.IsNullOrWhiteSpace(p.Workno))
+                    throw new InvalidOperationException("Nest purchases API returned an entry without workno");
+                existing.TryGetValue(p.Workno, out var prev);
+                var tags = NormalizeTags(p.Tags, ref tagShapeLogged);
+                mapped.Add(new WorkItem
+                {
+                    Workno = p.Workno, SourceKind = WorkSourceKind.Nest,
+                    WorkName = p.WorkName ?? "", MakerName = p.MakerName ?? "", WorkType = p.WorkType ?? "",
+                    SiteId = p.SiteId ?? "", ContentsFileSize = p.ContentsFileSize, Point = p.Point,
+                    RegistDate = p.RegistDate, SalesDate = p.SalesDate, UpdateDate = p.UpdateDate,
+                    ThumbUrl = p.ImageUrls?.Thum ?? p.ImageUrls?.Main, MainImageUrl = p.ImageUrls?.Main,
+                    TagsJson = ParseTags(tags).Count > 0 ? tags : prev?.TagsJson ?? "[]",
+                    IsFavorite = prev?.IsFavorite ?? false, IsHidden = prev?.IsHidden ?? false,
+                    IsDownloaded = prev?.IsDownloaded ?? false, InstallPath = prev?.InstallPath,
+                    SelectedExe = prev?.SelectedExe, UseJapanLocale = prev?.UseJapanLocale ?? false,
+                    LocalUpdateDate = prev?.LocalUpdateDate, ParentWorkno = prev?.ParentWorkno,
+                    IsDlc = prev?.IsDlc ?? false
+                });
+                registDates[p.Workno] = p.RegistDate;
+            }
+            if (!_auth.IsSessionGenerationCurrent(snapshot.AccountId, snapshot.Generation)) return false;
+            if (!await _auth.RunWithSessionFenceAsync(snapshot.AccountId, snapshot.Generation,
+                    () => _db.CommitAccountPurchases(snapshot.AccountId, mapped, registDates, DateTimeOffset.UtcNow), ct)
+                .ConfigureAwait(false)) return false;
+            await EnsureWorkTypeNamesAsync(ct).ConfigureAwait(false);
+            await EnrichSampleMetadataAsync(mapped.Take(5).ToList(), ct).ConfigureAwait(false);
+            await ReconcileLocalInstallsAsync(ct).ConfigureAwait(false);
+            return true;
+        }
+        finally { syncLock.Release(); }
+    }
+
+    public async Task<MultiAccountSyncResult> SyncAllAccountsAsync(CancellationToken ct = default)
+    {
+        var accounts = _auth.Accounts;
+        if (accounts.Count == 0 && _auth.IsLoggedIn)
+        {
+            await SyncPurchasesAsync(ct).ConfigureAwait(false);
+            return new(1, 0, [], []);
+        }
+        var synced = 0;
+        var failed = 0;
+        var expired = new List<string>();
+        var errors = new List<string>();
+        foreach (var account in accounts)
+        {
+            if (!_auth.TryGetAccountSession(account.AccountId, out _))
+            {
+                failed++;
+                expired.Add(account.AccountId);
+                continue;
+            }
+            try
+            {
+                if (await SyncAccountPurchasesAsync(account.AccountId, ct).ConfigureAwait(false)) synced++;
+                else failed++;
+            }
+            catch (NestSessionExpiredException) { failed++; expired.Add(account.AccountId); }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex) { failed++; errors.Add($"{account.DisplayName}: {ex.Message}"); }
+        }
+        Reload();
+        return new(synced, failed, expired, errors);
+    }
+
     /// <summary>
     /// Match Nest layout Game/{maker}/{workName} (and root {maker}/{workName}, {workno}).
     /// </summary>
     public async Task ReconcileLocalInstallsAsync(CancellationToken ct = default)
     {
         var libRoot = _settings.Current.LibraryDirectory;
-        if (string.IsNullOrWhiteSpace(libRoot) || !Directory.Exists(libRoot))
-        {
-            Reload();
-            return;
-        }
-
+        var hasManagedRoot = !string.IsNullOrWhiteSpace(libRoot) && Directory.Exists(libRoot);
         var works = _db.GetAllWorks().ToList();
         var changed = 0;
         await Task.Run(() =>
@@ -134,7 +223,20 @@ public sealed class LibraryService
             foreach (var w in works)
             {
                 ct.ThrowIfCancellationRequested();
-                var found = ResolveInstallPath(libRoot, w);
+                string? found;
+                if (w.IsUnmanagedLocal && !string.IsNullOrWhiteSpace(w.InstallPath))
+                {
+                    found = Directory.Exists(w.InstallPath) ? w.InstallPath : null;
+                }
+                else if (!hasManagedRoot)
+                {
+                    continue;
+                }
+                else
+                {
+                    found = ResolveInstallPath(libRoot, w);
+                }
+
                 if (found is not null)
                 {
                     var localDate = ResolveLocalUpdateDate(w, found);
@@ -142,14 +244,16 @@ public sealed class LibraryService
                         || !string.Equals(w.InstallPath, found, StringComparison.OrdinalIgnoreCase)
                         || !string.Equals(w.LocalUpdateDate, localDate, StringComparison.Ordinal))
                     {
-                        _db.SetDownloaded(w.Workno, true, found, localDate);
-                        changed++;
+                        if (_db.SetDownloadedIfUnchanged(w.Workno, w.SourceKind, w.IsDownloaded, w.InstallPath, w.LocalUpdateDate, true, found, localDate))
+                            changed++;
                     }
                 }
                 else if (w.IsDownloaded)
                 {
-                    _db.SetDownloaded(w.Workno, false, null, null);
-                    changed++;
+                    var nextPath = w.IsUnmanagedLocal && !string.IsNullOrWhiteSpace(w.InstallPath) ? w.InstallPath : null;
+                    var nextLocalDate = nextPath is not null ? w.LocalUpdateDate : null;
+                    if (_db.SetDownloadedIfUnchanged(w.Workno, w.SourceKind, w.IsDownloaded, w.InstallPath, w.LocalUpdateDate, false, nextPath, nextLocalDate))
+                        changed++;
                 }
             }
         }, ct).ConfigureAwait(false);
@@ -184,6 +288,9 @@ public sealed class LibraryService
 
     public static string? ResolveInstallPath(string libRoot, WorkItem w)
     {
+        if (w.IsUnmanagedLocal && !string.IsNullOrWhiteSpace(w.InstallPath))
+            return Directory.Exists(w.InstallPath) ? w.InstallPath : null;
+
         if (!string.IsNullOrWhiteSpace(w.InstallPath) && Directory.Exists(w.InstallPath))
             return w.InstallPath;
 
@@ -301,12 +408,14 @@ public sealed class LibraryService
         try
         {
             var types = await _api.GetWorkTypesAsync(_settings.Current.ApiLocale, ct).ConfigureAwait(false);
+            var next = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             foreach (var wt in types)
             {
                 if (string.IsNullOrWhiteSpace(wt.Value)) continue;
                 var name = !string.IsNullOrWhiteSpace(wt.Name) ? wt.Name! : wt.Value!;
-                _workTypeNames[wt.Value!] = name;
+                next[wt.Value!] = name;
             }
+            if (next.Count > 0) _workTypeNames = next;
         }
         catch (Exception ex)
         {
@@ -330,7 +439,7 @@ public sealed class LibraryService
             ct.ThrowIfCancellationRequested();
             try
             {
-                using var doc = await _api.GetProductJsonAsync(w.Workno, ct, w.SiteId).ConfigureAwait(false);
+                using var doc = await _api.GetProductJsonAsync(w.Workno, ct, w.SiteId, sessionIdOverride: "").ConfigureAwait(false);
                 if (doc is null) continue;
                 var root = doc.RootElement;
                 // product.json is often an array
@@ -364,7 +473,7 @@ public sealed class LibraryService
         }
     }
 
-    private static bool TryExtractGenres(JsonElement item, out List<string> genres)
+    internal static bool TryExtractGenres(JsonElement item, out List<string> genres)
     {
         genres = [];
         if (item.ValueKind != JsonValueKind.Object) return false;
@@ -372,7 +481,7 @@ public sealed class LibraryService
         {
             foreach (var el in g.EnumerateArray())
             {
-                if (el.ValueKind == JsonValueKind.Object && el.TryGetProperty("name", out var n))
+                if (el.ValueKind == JsonValueKind.Object && el.TryGetProperty("name", out var n) && n.ValueKind == JsonValueKind.String)
                     genres.Add(n.GetString() ?? "");
                 else if (el.ValueKind == JsonValueKind.String)
                     genres.Add(el.GetString() ?? "");
@@ -382,7 +491,7 @@ public sealed class LibraryService
         if (item.TryGetProperty("genre", out var g2) && g2.ValueKind == JsonValueKind.Array)
         {
             foreach (var el in g2.EnumerateArray())
-                genres.Add(el.GetString() ?? el.ToString());
+                if (el.ValueKind == JsonValueKind.String) genres.Add(el.GetString() ?? "");
             return genres.Count > 0;
         }
         return false;
@@ -490,7 +599,7 @@ public sealed class LibraryService
             List<string> tags = [];
             try
             {
-                using var doc = await _api.GetProductJsonAsync(workno, deadline.Token, work.SiteId).ConfigureAwait(false);
+                using var doc = await _api.GetProductJsonAsync(workno, deadline.Token, work.SiteId, sessionIdOverride: "").ConfigureAwait(false);
                 if (doc is not null)
                 {
                     var item = doc.RootElement;
@@ -558,9 +667,14 @@ public sealed class LibraryService
         IReadOnlyCollection<string>? tagFilters = null,
         bool matchAllTags = true,
         PlayStatus? playStatus = null,
-        long? collectionId = null)
+        long? collectionId = null,
+        string? accountFilter = null)
     {
         IEnumerable<WorkItem> q = _cache;
+        if (string.Equals(accountFilter, LocalOnlyAccountFilter, StringComparison.Ordinal))
+            q = q.Where(w => w.IsUnmanagedLocal);
+        else if (!string.IsNullOrWhiteSpace(accountFilter))
+            q = q.Where(w => w.AccountIds.Contains(accountFilter, StringComparer.Ordinal));
         if (!showHidden) q = q.Where(w => !w.IsHidden);
         if (favoritesOnly) q = q.Where(w => w.IsFavorite);
         if (downloadedOnly) q = q.Where(w => w.IsDownloaded);
@@ -639,6 +753,12 @@ public sealed class LibraryService
     public static bool IsExternalMedia(string? workType) => IsExternalMedia(ClassifyMedia(workType));
 
     public void SetFavorite(string workno, bool v) { _db.SetFavorite(workno, v); Reload(); }
+    public bool RemoveUnmanagedWork(string workno)
+    {
+        var removed = _db.DeleteUnmanagedWork(workno);
+        if (removed) Reload();
+        return removed;
+    }
     public void SetHidden(string workno, bool v) { _db.SetHidden(workno, v); Reload(); }
 
     public void SetPlayStatus(string workno, PlayStatus status) { _db.SetPlayStatus(workno, status); Reload(); }

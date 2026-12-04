@@ -22,10 +22,10 @@ let private mainWindow () : Window option =
 /// Nest OIDC via Avalonia WebAuthenticationBroker (MIT WebView >= 11.4.0).
 /// Nest redirect is https://www.dlsite.com/home/login (fragment) — needs NativeWebDialog / WebView2, not Browser loopback.
 /// Caller must not block the UI thread; Program.main must be STA for WebView2.
-let loginAsync (svc: AppServices) : Task<string> =
+let loginAccountAsync (svc: AppServices) (displayName: string option) (targetAccountId: string option) : Task<string> =
     task {
         match mainWindow () with
-        | None -> return "no main window"
+        | None -> return Localization.t "auth.loginFailed"
         | Some owner ->
             let lang =
                 let ui = svc.Settings.Current.UiLocale
@@ -46,10 +46,13 @@ let loginAsync (svc: AppServices) : Task<string> =
                     let mutable state = ""
                     let mutable sessionState = ""
                     if NestOidc.TryParseCallback(callback, expectedState, &idToken, &state, &sessionState) then
-                        do! svc.Auth.LoginWithOidcAsync(idToken, state, sessionState)
+                        let! _ = svc.Auth.LoginAccountWithOidcAsync(idToken, state, sessionState, Option.toObj displayName, Option.toObj targetAccountId)
                         return "ok"
                     else
-                        return "bad callback"
+                        return Localization.t "auth.loginFailed"
             with ex ->
-                return Localization.errorText ex
+                let localized = Localization.t ex.Message
+                return if localized <> ex.Message then localized else Localization.errorText ex
     }
+
+let loginAsync (svc: AppServices) : Task<string> = loginAccountAsync svc None None

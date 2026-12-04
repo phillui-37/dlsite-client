@@ -76,6 +76,7 @@ await CheckSteamShortcuts(root, Check);
 await CheckExternalMedia(root, Check, Write, MediaProbeOutput);
 await CheckRejectedSettingsWrite(root, Check);
 await CheckR7(root, Check, Write);
+await CheckR8(root, Check);
 
 static async Task CheckR7(string root, Action<bool, string> check, Action<string, string> write)
 {
@@ -266,17 +267,10 @@ static async Task CheckR7(string root, Action<bool, string> check, Action<string
         games.Running = false;
         await activeLauncher.WaitForGameExitAsync(workno).WaitAsync(TimeSpan.FromSeconds(5));
     }
-    var activeTokens = (System.Collections.Concurrent.ConcurrentDictionary<string, CancellationTokenSource>)
-        typeof(DownloadQueueService).GetField("_cts", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(downloads)!;
-    using (var active = new CancellationTokenSource())
+    using (downloads.EnterActiveClaimForTest(workno))
     {
-        activeTokens[workno] = active;
-        try
-        {
-            check(downloads.IsWorkActive(workno) && Error("backup.workBusy", () => manager.DeleteBackup(workno, id)),
-                "R7 active queue cancellation token blocks delete");
-        }
-        finally { activeTokens.TryRemove(workno, out _); }
+        check(downloads.IsWorkActive(workno) && Error("backup.workBusy", () => manager.DeleteBackup(workno, id)),
+            "R7 active queue cancellation token blocks delete");
     }
     var queueJobs = (List<DownloadJob>)typeof(DownloadQueueService)
         .GetField("_jobs", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(downloads)!;
@@ -2571,7 +2565,7 @@ using(var holder=System.Diagnostics.Process.Start(leaseStart)!)
 
     var e2eCreds = new InMemoryCredentials();
     var e2eApiHttp = new E2eNestApiHttpFactory(server.BaseUrl);
-    var e2eApi = new DlsiteApiClient(e2eApiHttp, NullLogger<DlsiteApiClient>.Instance);
+    var e2eApi = new DlsiteApiClient(e2eApiHttp, NullLogger<DlsiteApiClient>.Instance) { AllowLoopbackSessionOriginsForTest = true };
     var e2eAuth = new AuthSession(e2eApi, e2eCreds, NullLogger<AuthSession>.Instance);
     var e2eLib = new LibraryService(e2eDb, e2eApi, e2eAuth, e2eSettings, NullLogger<LibraryService>.Instance);
     await using var e2eQueue = new DownloadQueueService(e2eApi, e2eAuth, e2eSettings, e2eDb, e2eLib, extractor, NullLogger<DownloadQueueService>.Instance);
@@ -2675,6 +2669,687 @@ using(var holder=System.Diagnostics.Process.Start(leaseStart)!)
 }
 
 Console.WriteLine($"{passed} checks passed. Test data: {root}");
+
+static async Task CheckR8(string root, Action<bool, string> check)
+{
+    var r8Root = Path.Combine(root, "r8");
+    Directory.CreateDirectory(r8Root);
+    using var database = new LibraryDatabase(Path.Combine(r8Root, "library.db"), NullLogger<LibraryDatabase>.Instance);
+    database.Initialize();
+    var credentials = new R8Credentials();
+    await credentials.SaveAsync(AuthSession.CredKeySid, "legacy-sid");
+    await credentials.SaveAsync(AuthSession.CredKeyLoginId, "legacy-user");
+    var httpFactory = new R8HttpFactory();
+    var api = new DlsiteApiClient(httpFactory, NullLogger<DlsiteApiClient>.Instance);
+    var auth = new AuthSession(api, credentials, NullLogger<AuthSession>.Instance, database);
+    await auth.RestoreAsync();
+    check(auth.ActiveAccountId == "legacy-user", "R8 restores the legacy login as an account");
+    check(await credentials.GetAsync(AuthSession.CredentialKeyFor("legacy-user")) == "legacy-sid", "R8 migrates legacy credentials to the account key");
+    check(database.GetSetting(AuthSession.LegacyMigrationMarkerKey) == "1", "R8 records completion of legacy credential migration");
+    check(await credentials.GetAsync(AuthSession.CredKeySid) is null && await credentials.GetAsync(AuthSession.CredKeyLoginId) is null, "R8 removes migrated legacy credential keys");
+    await auth.RemoveAccountAsync("legacy-user");
+    await credentials.SaveAsync(AuthSession.CredKeySid, "stale-sid");
+    await auth.RestoreAsync();
+    check(auth.ActiveAccountId is null && await credentials.GetAsync(AuthSession.CredKeySid) == "stale-sid", "R8 migration marker prevents stale legacy account import");
+
+    database.UpsertAccount(new AccountInfo("missing", "Missing", "missing", true, false, DateTimeOffset.UtcNow, null));
+    await auth.RestoreAsync();
+    check(auth.Accounts.First(a => a.AccountId == "missing").NeedsRelogin && database.GetAccount("missing")?.NeedsRelogin == false,
+        "R8 missing credential marks relogin in memory without permanently expiring SQLite on transient outage");
+    await credentials.SaveAsync(AuthSession.CredentialKeyFor("missing"), "recovered-sid");
+    await auth.RestoreAsync();
+    check(auth.TryGetAccountSession("missing", out var recoveredSnap) && recoveredSnap?.SessionId == "recovered-sid",
+        "R8 judge R2: transient credential outage recovers automatically on next RestoreAsync");
+    await auth.RemoveAccountAsync("missing");
+
+    // Multi-account linking, per-account SID sync, deduplication, expiry fencing, and transactional removal.
+    var r8Paths = new TestPaths(Path.Combine(r8Root, "appdata"));
+    Directory.CreateDirectory(r8Paths.AppDataRoot);
+    Directory.CreateDirectory(r8Paths.DefaultLibraryDirectory);
+    Directory.CreateDirectory(r8Paths.DefaultCacheDirectory);
+    var r8Settings = new SettingsService(database, r8Paths);
+    var r8Library = new LibraryService(database, api, auth, r8Settings, NullLogger<LibraryService>.Instance);
+    var r8Extractor = new ArchiveExtractor(NullLogger<ArchiveExtractor>.Instance);
+    await using var r8Queue = new DownloadQueueService(api, auth, r8Settings, database, r8Library, r8Extractor, NullLogger<DownloadQueueService>.Instance);
+    var r8Importer = new LocalImportService(database, api, r8Queue, r8Library);
+
+    await auth.ApplyAccountLoginAsync("sid-a-1", "acctA", "Account A");
+    await auth.ApplyAccountLoginAsync("sid-b-1", "acctB", "Account B");
+    check(auth.Accounts.Count == 2 && auth.ActiveAccountId == "acctB", "R8 links two accounts with newest active");
+    check(auth.SetActiveAccount("acctA") && auth.ActiveAccountId == "acctA" && api.SessionId == "sid-a-1",
+        "R8 switches active account atomically and updates API session");
+
+    var syncResult = await r8Library.SyncAllAccountsAsync();
+    check(syncResult.AccountsSynced == 2 && syncResult.AccountsFailed == 0 && syncResult.ExpiredAccountIds.Count == 0,
+        "R8 SyncAllAccountsAsync syncs both accounts cleanly");
+    check(httpFactory.SeenCookies.Contains("__DLsite_SID=sid-a-1;") && httpFactory.SeenCookies.Contains("__DLsite_SID=sid-b-1;"),
+        "R8 multi-account sync sends each account's own session cookie");
+
+    var shared = r8Library.GetWork("RJ900001");
+    check(shared is not null && shared.AccountIds.Count == 2 && shared.AccountIds.Contains("acctA") && shared.AccountIds.Contains("acctB"),
+        "R8 deduplicates shared purchase into one work row with both account owners");
+    check(database.GetAccount("acctA")?.LastSyncedAtUtc is not null && database.GetAccount("acctB")?.LastSyncedAtUtc is not null,
+        "R8 records LastSyncedAtUtc for each synced account");
+
+    var allCount = r8Library.Query(MediaFilter.All, null, false, true, false, null).Count;
+    var aOnly = r8Library.Query(MediaFilter.All, null, false, true, false, null, accountFilter: "acctA");
+    var bOnly = r8Library.Query(MediaFilter.All, null, false, true, false, null, accountFilter: "acctB");
+    check(allCount == 5 && aOnly.Count == 4 && bOnly.Count == 2,
+        "R8 LibraryService.Query filters accurately by accountFilter");
+
+    // Account-aware download session resolution while acctA is active for a B-only work.
+    var bWork = r8Library.GetWork("RJ900005")!;
+    check(auth.TryResolveSessionForWork(bWork, out var bSnap) && bSnap is not null && bSnap.AccountId == "acctB" && bSnap.SessionId == "sid-b-1",
+        "R8 resolves owning account session for B-only work while acctA is active");
+
+    // Failed paginated sync (page 2 returns HTTP 500) must NOT wipe existing ownership for acctB.
+    httpFactory.FailAcctBPage2 = true;
+    var failedSync = await r8Library.SyncAllAccountsAsync();
+    httpFactory.FailAcctBPage2 = false;
+    check(failedSync.AccountsFailed == 1 && r8Library.GetWork("RJ900005")?.AccountIds.Contains("acctB") == true,
+        "R8 failed paginated sync preserves existing account ownership");
+
+    // Per-account 401 expiry: only acctA is invalidated; acctB remains healthy!
+    check(auth.TryGetAccountSession("acctA", out var oldASnap) && oldASnap is not null, "R8 captures acctA session generation");
+    httpFactory.ExpireAcctA = true;
+    var partialExpiry = await r8Library.SyncAllAccountsAsync();
+    httpFactory.ExpireAcctA = false;
+    check(partialExpiry.AccountsSynced == 1 && partialExpiry.ExpiredAccountIds.Contains("acctA"),
+        "R8 per-account 401 expires only acctA while acctB syncs");
+    check(database.GetAccount("acctA")?.NeedsRelogin == true && database.GetAccount("acctB")?.NeedsRelogin == false,
+        "R8 marks only expired account as NeedsRelogin");
+    check(await credentials.GetAsync(AuthSession.CredentialKeyFor("acctA")) is null &&
+          await credentials.GetAsync(AuthSession.CredentialKeyFor("acctB")) == "sid-b-1",
+        "R8 clears only expired account credential from store");
+
+    // Re-login acctA with new SID and verify stale generation invalidation is fenced out.
+    await auth.ApplyAccountLoginAsync("sid-a-2", "acctA");
+    check(auth.TryGetAccountSession("acctA", out var newASnap) && newASnap is not null && newASnap.Generation > oldASnap!.Generation,
+        "R8 increments credential generation on re-login");
+    await auth.InvalidateAccountSessionAsync("acctA", oldASnap!.Generation);
+    check(auth.TryGetAccountSession("acctA", out var stillLive) && stillLive?.SessionId == "sid-a-2" && database.GetAccount("acctA")?.NeedsRelogin == false,
+        "R8 stale credential generation invalidation does not wipe fresh login");
+
+    // Mark RJ900002 as installed on disk and RJ900003 with personal metadata (notes + favorite) before removing acctA.
+    var rj2Dir = Directory.CreateDirectory(Path.Combine(r8Paths.DefaultLibraryDirectory, "RJ900002")).FullName;
+    File.WriteAllText(Path.Combine(rj2Dir, "game.exe"), "stub");
+    database.SetDownloaded("RJ900002", true, rj2Dir, "2026-01-01 00:00:00");
+    r8Library.SetFavorite("RJ900003", true);
+    r8Library.SetNotes("RJ900003", "keep my notes");
+    r8Library.Reload();
+
+    await auth.RemoveAccountAsync("acctA");
+    r8Library.Reload();
+    check(auth.ActiveAccountId == "acctB" && auth.Accounts.Count == 1,
+        "R8 removing active account promotes remaining healthy account");
+    var sharedAfter = r8Library.GetWork("RJ900001");
+    var rj2After = r8Library.GetWork("RJ900002");
+    var rj3After = r8Library.GetWork("RJ900003");
+    var rj4After = r8Library.GetWork("RJ900004");
+    check(sharedAfter is { SourceKind: WorkSourceKind.Nest } && sharedAfter.AccountIds.Count == 1 && sharedAfter.AccountIds[0] == "acctB",
+        "R8 shared work remains Nest under surviving owner after account removal");
+    check(rj2After is { IsUnmanagedLocal: true, IsDownloaded: true } && rj2After.InstallPath == rj2Dir,
+        "R8 exclusive installed work converts to unmanaged local and preserves install path");
+    check(rj3After is { IsUnmanagedLocal: true, IsFavorite: true } && rj3After.Notes == "keep my notes",
+        "R8 exclusive uninstalled work with personal metadata converts to local and preserves notes/favorite");
+    check(rj4After is null,
+        "R8 exclusive untouched cloud-only work is deleted when last owner is removed");
+    check(!rj2After!.HasUpdate && !auth.TryResolveSessionForWork(rj2After, out _),
+        "R8 unmanaged local work reports HasUpdate=false and cannot resolve Nest download session");
+
+    // Enqueue skips unmanaged local works.
+    r8Queue.Enqueue([rj2After!], isUpdate: false);
+    check(r8Queue.UpNext.Count == 0 && r8Queue.Active.Count == 0,
+        "R8 DownloadQueueService.Enqueue skips unmanaged local works");
+
+    // Re-syncing acctB when acctB now owns RJ900003 promotes it back to Nest while keeping personal metadata!
+    httpFactory.IncludeRj900003InAcctB = true;
+    await r8Library.SyncAccountPurchasesAsync("acctB");
+    var promoted = r8Library.GetWork("RJ900003");
+    check(promoted is { SourceKind: WorkSourceKind.Nest, IsFavorite: true } && promoted.Notes == "keep my notes" && promoted.AccountIds.Contains("acctB"),
+        "R8 later purchase sync promotes retained local work back to Nest while preserving personal metadata");
+
+    // Workno extraction unit checks.
+    foreach (var input in new[] { "RJ123456", "RJ01234567", "[Circle] BJ12345678 Title", "vj999999_game" })
+        check(LocalImportService.TryExtractWorkno(input, out _), "R8 extracts valid work number " + input);
+    foreach (var input in new[] { "RJ123456abc", "fooRJ123456", "RJ12345", "RJ１２３４５６" })
+        check(!LocalImportService.TryExtractWorkno(input, out _), "R8 rejects invalid work number " + input);
+
+    // Unmanaged local folder scan + public product.json hydration + offline fallback + deduplication + safety rules.
+    var scanRoot = Path.Combine(r8Root, "scan-unmanaged");
+    var rj81 = Directory.CreateDirectory(Path.Combine(scanRoot, "RJ810001")).FullName;
+    Directory.CreateDirectory(Path.Combine(rj81, "RJ810099")); // nested inside matched work -> must NOT descend!
+    var bj82 = Directory.CreateDirectory(Path.Combine(scanRoot, "nested", "BJ810002 - Manga")).FullName;
+    var vj83 = Directory.CreateDirectory(Path.Combine(scanRoot, "deep", "sub", "VJ810003")).FullName;
+    var rj84 = Directory.CreateDirectory(Path.Combine(scanRoot, "RJ810004 - Offline Title")).FullName;
+    File.WriteAllText(Path.Combine(rj84, "readme.txt"), "keep-me");
+    Directory.CreateDirectory(Path.Combine(scanRoot, "sub", "RJ810001")); // deeper duplicate -> skipped!
+    Directory.CreateDirectory(Path.Combine(scanRoot, ".dlsite-client", "RJ810088")); // recovery dir -> ignored!
+    var existingNestDir = Directory.CreateDirectory(Path.Combine(scanRoot, "RJ900005")).FullName; // existing Nest work not yet downloaded
+
+    var importRes = await r8Importer.ImportFolderAsync(scanRoot + Path.DirectorySeparatorChar);
+    check(importRes.ImportedCount == 4 && importRes.LinkedExistingCount == 1 && importRes.MetadataFallbackCount == 1 && importRes.DuplicateSkippedCount == 1,
+        $"R8 local import counts match expected (imp={importRes.ImportedCount}, link={importRes.LinkedExistingCount}, fb={importRes.MetadataFallbackCount}, dup={importRes.DuplicateSkippedCount})");
+    check(r8Library.GetWork("RJ810099") is null && r8Library.GetWork("RJ810088") is null,
+        "R8 local import does not descend into matched work dirs or .dlsite-client");
+    var w81 = r8Library.GetWork("RJ810001");
+    var w82 = r8Library.GetWork("BJ810002");
+    var w83 = r8Library.GetWork("VJ810003");
+    var w84 = r8Library.GetWork("RJ810004");
+    var w95 = r8Library.GetWork("RJ900005");
+    check(w81 is { IsUnmanagedLocal: true, WorkName: "Hydrated RJ Game", MakerName: "Hydrated Maker", Point: 47 } &&
+          w81.InstallPath == rj81 && w81.ThumbUrl == "https://img.dlsite.jp/rj81.jpg" && w81.TagsJson.Contains("RPG"),
+        "R8 hydrates RJ work from maniax product.json with normalized URL, rating, and tags");
+    check(w82 is { IsUnmanagedLocal: true, WorkName: "Hydrated BJ Book", SiteId: "books" } && w82.InstallPath == bj82,
+        "R8 hydrates BJ work from books product.json");
+    check(w83 is { IsUnmanagedLocal: true, WorkName: "Hydrated VJ Pro", SiteId: "pro" } && w83.InstallPath == vj83,
+        "R8 hydrates VJ work from pro product.json");
+    check(w84 is { IsUnmanagedLocal: true, WorkName: "Offline Title" } && w84.InstallPath == rj84,
+        "R8 imports offline/404 work with folder fallback title");
+    check(w95 is { SourceKind: WorkSourceKind.Nest, IsDownloaded: true } && w95.InstallPath == existingNestDir,
+        "R8 links missing install path for existing Nest work without overwriting Nest ownership");
+
+    // Re-importing the same folder skips already-installed works cleanly.
+    var reimportRes = await r8Importer.ImportFolderAsync(scanRoot);
+    check(reimportRes.ImportedCount == 0 && reimportRes.LinkedExistingCount == 0 && reimportRes.SkippedAlreadyInstalledCount == 5,
+        "R8 re-import skips already-installed works without duplicates");
+
+    // Single-work root folder with trailing separator works.
+    var singleDir = Directory.CreateDirectory(Path.Combine(r8Root, "RJ810005")).FullName;
+    var singleRes = await r8Importer.ImportFolderAsync(singleDir + Path.DirectorySeparatorChar);
+    check(singleRes.ImportedCount == 1 && r8Library.GetWork("RJ810005")?.InstallPath == singleDir,
+        "R8 single-work root folder with trailing separator imports cleanly");
+
+    // Local-only library filter returns unmanaged local works only.
+    var localOnly = r8Library.Query(MediaFilter.All, null, false, true, false, null, accountFilter: LibraryService.LocalOnlyAccountFilter);
+    check(localOnly.All(w => w.IsUnmanagedLocal) && localOnly.Any(w => w.Workno == "RJ810001") && !localOnly.Any(w => w.Workno == "RJ900005"),
+        "R8 LocalOnlyAccountFilter returns only unmanaged local works");
+
+    // RefreshUnmanagedMetadataAsync updates offline work when public product.json becomes available.
+    r8Library.SetNotes("RJ810004", "my offline note");
+    httpFactory.ServeRj810004 = true;
+    var refreshed = await r8Importer.RefreshUnmanagedMetadataAsync("RJ810004");
+    var w84Refreshed = r8Library.GetWork("RJ810004");
+    check(refreshed && w84Refreshed is { WorkName: "Recovered Online Title", MakerName: "Recovered Circle" } &&
+          w84Refreshed.InstallPath == rj84 && w84Refreshed.Notes == "my offline note",
+        "R8 RefreshUnmanagedMetadataAsync updates metadata while preserving install path and notes");
+
+    // RemoveUnmanagedWork deletes DB row only (keeps files on disk) and refuses Nest works.
+    check(!r8Library.RemoveUnmanagedWork("RJ900005") && r8Library.GetWork("RJ900005") is not null,
+        "R8 RemoveUnmanagedWork refuses to remove Nest-owned work");
+    check(r8Library.RemoveUnmanagedWork("RJ810004") && r8Library.GetWork("RJ810004") is null && File.Exists(Path.Combine(rj84, "readme.txt")),
+        "R8 RemoveUnmanagedWork removes DB entry while keeping disk files intact");
+
+    // --- Round 1 judge regression coverage ---
+    // 1. Re-login onto targetAccountId rejects mismatched OIDC login_id BEFORE touching credentials, and rejects missing target.
+    await auth.ApplyAccountLoginAsync("sid-c-1", "acctC", "Account C");
+    var mismatchRejected = false;
+    try { await auth.ApplyAccountLoginAsync("sid-b-hijack", "acctB", null, targetAccountId: "acctC"); }
+    catch (InvalidOperationException ex) when (ex.Message == "accounts.identityMismatch") { mismatchRejected = true; }
+    check(mismatchRejected && await credentials.GetAsync(AuthSession.CredentialKeyFor("acctC")) == "sid-c-1",
+        "R8 judge: mismatched target re-login rejects without overwriting target credential");
+    var missingTargetRejected = false;
+    try { await auth.ApplyAccountLoginAsync("sid-ghost", "ghost", null, targetAccountId: "does-not-exist"); }
+    catch (InvalidOperationException ex) when (ex.Message == "accounts.targetNotFound") { missingTargetRejected = true; }
+    check(missingTargetRejected, "R8 judge: re-login with missing targetAccountId fails cleanly");
+
+    // 2. Application-level error envelope (meta.code 500) & missing purchases array abort sync without wiping ownership.
+    httpFactory.ErrorEnvelopeForAcctB = true;
+    var errEnvelopeSync = await r8Library.SyncAllAccountsAsync();
+    httpFactory.ErrorEnvelopeForAcctB = false;
+    check(errEnvelopeSync.AccountsFailed >= 1 && r8Library.GetWork("RJ900005")?.AccountIds.Contains("acctB") == true,
+        "R8 judge: HTTP 200 error envelope meta.code 500 rejects page and preserves ownership");
+
+    httpFactory.MissingPurchasesForAcctB = true;
+    var missingArrSync = await r8Library.SyncAllAccountsAsync();
+    httpFactory.MissingPurchasesForAcctB = false;
+    check(missingArrSync.AccountsFailed >= 1 && r8Library.GetWork("RJ900005")?.AccountIds.Contains("acctB") == true,
+        "R8 judge: missing data.purchases rejects page and preserves ownership");
+
+    // 3. RestoreAsync respects durable NeedsRelogin even if stale credential lingers, and drops removed credentials on rebuild.
+    await credentials.SaveAsync(AuthSession.CredentialKeyFor("acctC"), "stale-leftover-sid");
+    database.SetAccountNeedsRelogin("acctC", true);
+    await auth.RestoreAsync();
+    check(!auth.TryGetAccountSession("acctC", out _) && database.GetAccount("acctC")?.NeedsRelogin == true,
+        "R8 judge: RestoreAsync keeps durable NeedsRelogin authoritative over lingering credential");
+    await auth.RemoveAccountAsync("acctC");
+
+    // 4. LogoutAsync marks logged-out account NeedsRelogin=true so Settings shows Re-login, and recomputes active session.
+    await auth.ApplyAccountLoginAsync("sid-d-1", "acctD", "Account D");
+    await auth.LogoutAsync();
+    check(database.GetAccount("acctD")?.NeedsRelogin == true && !auth.TryGetAccountSession("acctD", out _) && !auth.IsLoggedIn,
+        "R8 judge: LogoutAsync marks account NeedsRelogin=true and clears active session");
+    await auth.RemoveAccountAsync("acctD");
+
+    // 5. Account removal retains exclusive uninstalled works with ONLY is_hidden or launch_args set.
+    await auth.ApplyAccountLoginAsync("sid-e-1", "acctE", "Account E");
+    database.CommitAccountPurchases("acctE", [
+        new WorkItem { Workno = "RJ910001", WorkName = "HiddenOnly", WorkType = "RPG", SiteId = "maniax", SourceKind = WorkSourceKind.Nest },
+        new WorkItem { Workno = "RJ910002", WorkName = "LaunchArgsOnly", WorkType = "RPG", SiteId = "maniax", SourceKind = WorkSourceKind.Nest },
+        new WorkItem { Workno = "RJ910003", WorkName = "UntouchedE", WorkType = "RPG", SiteId = "maniax", SourceKind = WorkSourceKind.Nest }
+    ], new Dictionary<string, string?> { ["RJ910001"] = "2026-04-01", ["RJ910002"] = "2026-04-02", ["RJ910003"] = "2026-04-03" }, DateTimeOffset.UtcNow);
+    r8Library.SetHidden("RJ910001", true);
+    r8Library.SetLaunchArgs("RJ910002", "--dx11");
+    await auth.RemoveAccountAsync("acctE");
+    r8Library.Reload();
+    check(r8Library.GetWork("RJ910001") is { IsUnmanagedLocal: true, IsHidden: true } &&
+          r8Library.GetWork("RJ910002") is { IsUnmanagedLocal: true, LaunchArgs: "--dx11" } &&
+          r8Library.GetWork("RJ910003") is null,
+        "R8 judge: account removal retains hidden and launch-profile works as local and drops untouched orphans");
+
+    // 6. Purchase reconciliation drops last owner -> reconciles orphan (retains customized as local, deletes untouched).
+    await auth.ApplyAccountLoginAsync("sid-f-1", "acctF", "Account F");
+    database.CommitAccountPurchases("acctF", [
+        new WorkItem { Workno = "RJ920001", WorkName = "Kept", WorkType = "RPG", SiteId = "maniax", SourceKind = WorkSourceKind.Nest },
+        new WorkItem { Workno = "RJ920002", WorkName = "RefundedUntouched", WorkType = "RPG", SiteId = "maniax", SourceKind = WorkSourceKind.Nest },
+        new WorkItem { Workno = "RJ920003", WorkName = "RefundedNoted", WorkType = "RPG", SiteId = "maniax", SourceKind = WorkSourceKind.Nest }
+    ], new Dictionary<string, string?> { ["RJ920001"] = "2026-04-01", ["RJ920002"] = "2026-04-02", ["RJ920003"] = "2026-04-03" }, DateTimeOffset.UtcNow);
+    r8Library.SetNotes("RJ920003", "remember me");
+    database.CommitAccountPurchases("acctF", [
+        new WorkItem { Workno = "RJ920001", WorkName = "Kept", WorkType = "RPG", SiteId = "maniax", SourceKind = WorkSourceKind.Nest }
+    ], new Dictionary<string, string?> { ["RJ920001"] = "2026-04-01" }, DateTimeOffset.UtcNow);
+    r8Library.Reload();
+    check(r8Library.GetWork("RJ920002") is null && r8Library.GetWork("RJ920003") is { IsUnmanagedLocal: true, Notes: "remember me" },
+        "R8 judge: purchase reconciliation cleans untouched orphans and converts customized orphans to local");
+    await auth.RemoveAccountAsync("acctF");
+
+    // 7. LocalImportService rejects .dlsite-client root/ancestor, handles malformed JSON rating/genres per candidate, and refuses Nest metadata refresh.
+    var recoverySub = Directory.CreateDirectory(Path.Combine(r8Root, ".dlsite-client", "backups", "RJ830001")).FullName;
+    var rejectedRecovery = false;
+    try { await r8Importer.ImportFolderAsync(recoverySub); }
+    catch (ArgumentException) { rejectedRecovery = true; }
+    check(rejectedRecovery, "R8 judge: LocalImportService rejects roots inside .dlsite-client recovery tree");
+
+    var malformedRoot = Path.Combine(r8Root, "scan-malformed");
+    Directory.CreateDirectory(Path.Combine(malformedRoot, "RJ830010 - Weird Rating"));
+    Directory.CreateDirectory(Path.Combine(malformedRoot, "RJ830011 - Good Sibling"));
+    var malformedRes = await r8Importer.ImportFolderAsync(malformedRoot);
+    check(malformedRes.ImportedCount == 2 && r8Library.GetWork("RJ830010") is { Point: 0, WorkName: "Weird Rating Work" } &&
+          r8Library.GetWork("RJ830011") is { WorkName: "Good Sibling Work" },
+        "R8 judge: unexpected string/null rating or non-string genre does not abort sibling folder import");
+
+    check(!await r8Importer.RefreshUnmanagedMetadataAsync("RJ900005") &&
+          !database.UpdateLocalWorkMetadata(new WorkItem { Workno = "RJ900005", WorkName = "Hijacked", WorkType = "RPG", SiteId = "maniax" }) &&
+          r8Library.GetWork("RJ900005")?.WorkName != "Hijacked",
+        "R8 judge: RefreshUnmanagedMetadataAsync and UpdateLocalWorkMetadata refuse Nest works");
+
+    // 8. ReconcileLocalInstallsAsync preserves external install_path when unmanaged local folder is temporarily offline.
+    var extDir = Path.Combine(r8Root, "external-drive", "RJ830020");
+    Directory.CreateDirectory(extDir);
+    await r8Importer.ImportFolderAsync(extDir);
+    Directory.Delete(extDir, true);
+    await r8Library.ReconcileLocalInstallsAsync();
+    var offlineLocal = r8Library.GetWork("RJ830020");
+    check(offlineLocal is { IsDownloaded: false } && offlineLocal.InstallPath == extDir,
+        "R8 judge: offline unmanaged local work preserves external InstallPath across reconciliation");
+    Directory.CreateDirectory(extDir);
+    await r8Library.ReconcileLocalInstallsAsync();
+    var restoredLocal = r8Library.GetWork("RJ830020");
+    check(restoredLocal is { IsDownloaded: true } && restoredLocal.InstallPath == extDir,
+        "R8 judge: reconnected unmanaged local folder automatically restores IsDownloaded");
+
+    // 9. SettingsAwareProxyHandler disables automatic cookies and swaps transport cleanly without InnerHandler mutation errors.
+    using var proxyHandler = new SettingsAwareProxyHandler(r8Settings);
+    check(proxyHandler.CurrentHandlerForTest is { UseCookies: false },
+        "R8 judge: SettingsAwareProxyHandler disables automatic cookies on pooled handler");
+    var prevHandler = proxyHandler.CurrentHandlerForTest;
+    r8Settings.Update(s => { s.ProxyMode = "custom"; s.ProxyUrl = "http://127.0.0.1:8888"; });
+    check(proxyHandler.CurrentHandlerForTest is { UseCookies: false } nextHandler && !ReferenceEquals(prevHandler, nextHandler),
+        "R8 judge R2: SettingsAwareProxyHandler swaps transport cleanly on proxy change");
+    r8Settings.Update(s => { s.ProxyMode = "off"; s.ProxyUrl = null; });
+
+    // 10. AuthSession.Accounts immediately reflects LastSyncedAtUtc after SyncAccountPurchasesAsync (without RestoreAsync).
+    var beforeSyncTs = auth.Accounts.First(a => a.AccountId == "acctB").LastSyncedAtUtc;
+    await Task.Delay(20);
+    await r8Library.SyncAccountPurchasesAsync("acctB");
+    var afterSyncTs = auth.Accounts.First(a => a.AccountId == "acctB").LastSyncedAtUtc;
+    check(afterSyncTs is not null && (beforeSyncTs is null || afterSyncTs >= beforeSyncTs),
+        "R8 judge: SyncAccountPurchasesAsync refreshes AuthSession.Accounts LastSyncedAtUtc immediately");
+
+    // 11. Round 2 judge checks: missing login_id on targeted relogin, empty {} product.json fallback, missing workno purchase entry, offline external path exclusivity, expired account accounting in SyncAll, and queued orphan termination.
+    var missingLoginIdRejected = false;
+    try { await auth.ApplyAccountLoginAsync("sid-no-id", null, null, targetAccountId: "acctB"); }
+    catch (InvalidOperationException ex) when (ex.Message == "accounts.identityMismatch") { missingLoginIdRejected = true; }
+    check(missingLoginIdRejected, "R8 judge R2: targeted re-login with missing login_id rejects for identified account");
+
+    httpFactory.BlankWorknoForAcctB = true;
+    var blankWorknoFailed = false;
+    try { await r8Library.SyncAccountPurchasesAsync("acctB"); }
+    catch (InvalidOperationException) { blankWorknoFailed = true; }
+    httpFactory.BlankWorknoForAcctB = false;
+    check(blankWorknoFailed && r8Library.GetWork("RJ900005")?.AccountIds.Contains("acctB") == true,
+        "R8 judge R2: purchase entry without workno aborts sync without dropping ownership");
+
+    // Empty {} product.json response must NOT be treated as successful hydration!
+    var emptyJsonDir = Directory.CreateDirectory(Path.Combine(r8Root, "scan-empty-json", "RJ830099 - EmptyJsonFallback")).FullName;
+    var emptyJsonRes = await r8Importer.ImportFolderAsync(emptyJsonDir);
+    check(emptyJsonRes.ImportedCount == 1 && emptyJsonRes.MetadataFallbackCount == 1 &&
+          r8Library.GetWork("RJ830099")?.WorkName == "EmptyJsonFallback",
+        "R8 judge R2: empty {} product.json triggers fallback instead of false hydration");
+
+    // Offline unmanaged local work must NOT be hijacked by a same-workno folder in managed library dir!
+    var managedDecoy = Directory.CreateDirectory(Path.Combine(r8Paths.DefaultLibraryDirectory, "RJ830020")).FullName;
+    Directory.Delete(extDir, true);
+    await r8Library.ReconcileLocalInstallsAsync();
+    var offlineNoHijack = r8Library.GetWork("RJ830020");
+    check(offlineNoHijack is { IsDownloaded: false } && offlineNoHijack.InstallPath == extDir,
+        "R8 judge R2: offline unmanaged work is not hijacked by matching folder in managed library");
+    Directory.Delete(managedDecoy, true);
+
+    // SyncAllAccountsAsync counts already-expired accounts as failed/expired (not silent full success).
+    database.UpsertAccount(new AccountInfo("expiredOnly", "Expired", "expiredOnly", false, true, DateTimeOffset.UtcNow, null));
+    await auth.RestoreAsync();
+    var mixedSync = await r8Library.SyncAllAccountsAsync();
+    check(mixedSync.AccountsSynced == 1 && mixedSync.AccountsFailed == 1 && mixedSync.ExpiredAccountIds.Contains("expiredOnly"),
+        "R8 judge R2: SyncAllAccountsAsync counts already-expired accounts in failed/expired totals");
+    await auth.RemoveAccountAsync("expiredOnly");
+
+    // Round 3 checks:
+    // a) Short page (< 50 items) followed by page 2 still fetches page 2 until empty page.
+    httpFactory.ShortPage2ForAcctB = true;
+    await r8Library.SyncAccountPurchasesAsync("acctB");
+    httpFactory.ShortPage2ForAcctB = false;
+    check(r8Library.GetWork("RJ900099")?.AccountIds.Contains("acctB") == true,
+        "R8 judge R3: short page (<50) continues paginating until empty page");
+    await r8Library.SyncAccountPurchasesAsync("acctB");
+
+    // b) Unavailable managed library directory still reconciles reconnected unmanaged external path,
+    //    and re-importing a reconnected offline work restores is_downloaded=1 preserving its path.
+    Directory.CreateDirectory(extDir);
+    var savedLibDir = r8Settings.Current.LibraryDirectory;
+    r8Settings.Update(s => s.LibraryDirectory = Path.Combine(r8Root, "missing-managed-root"));
+    await r8Library.ReconcileLocalInstallsAsync();
+    check(r8Library.GetWork("RJ830020") is { IsDownloaded: true } wExtOk && wExtOk.InstallPath == extDir,
+        "R8 judge R3: reconciliation restores external unmanaged path even when managed library root is absent");
+    r8Settings.Update(s => s.LibraryDirectory = savedLibDir);
+    database.SetDownloaded("RJ830020", false, extDir, "2026-01-01 00:00:00");
+    var relinkOffline = await r8Importer.ImportFolderAsync(extDir);
+    check(relinkOffline.LinkedExistingCount == 1 && r8Library.GetWork("RJ830020") is { IsDownloaded: true } wRelink && wRelink.InstallPath == extDir,
+        "R8 judge R3: importing reconnected offline work restores IsDownloaded while preserving recorded path");
+
+    // c) Removing the last account terminates stranded queued jobs so ClearCompleted can clean them up.
+    await auth.RemoveAccountAsync("acctB");
+    await auth.ApplyAccountLoginAsync("sid-z-1", "acctZ", "Account Z");
+    database.CommitAccountPurchases("acctZ", [
+        new WorkItem { Workno = "RJ940001", WorkName = "StrandedQueue", WorkType = "RPG", SiteId = "maniax", SourceKind = WorkSourceKind.Nest }
+    ], new Dictionary<string, string?> { ["RJ940001"] = "2026-04-01" }, DateTimeOffset.UtcNow);
+    r8Library.Reload();
+    r8Queue.PauseForAuth();
+    r8Queue.Enqueue([r8Library.GetWork("RJ940001")!], isUpdate: false);
+    await auth.RemoveAccountAsync("acctZ");
+    var swStranded = System.Diagnostics.Stopwatch.StartNew();
+    while (!r8Queue.Completed.Any(j => j.Workno == "RJ940001" && j.State == DownloadJobState.Failed) && swStranded.ElapsedMilliseconds < 5000)
+        await Task.Delay(20);
+    check(r8Queue.Completed.Any(j => j.Workno == "RJ940001" && j.State == DownloadJobState.Failed && j.ErrorMessage == "downloads.unmanagedLocal"),
+        "R8 judge R3: removing last account terminates stranded queued job into clearable Failed state");
+    r8Queue.ClearCompleted();
+    check(r8Queue.Completed.All(j => j.Workno != "RJ940001") && r8Queue.UpNext.All(j => j.Workno != "RJ940001"),
+        "R8 judge R3: ClearCompleted removes terminated orphan job");
+
+    // Active-account switch during queued download does NOT expire the wrong account on 401.
+    await auth.ApplyAccountLoginAsync("sid-g-1", "acctG", "Account G");
+    await auth.ApplyAccountLoginAsync("sid-h-1", "acctH", "Account H");
+    auth.SetActiveAccount("acctG");
+    database.CommitAccountPurchases("acctG", [
+        new WorkItem { Workno = "RJ930001", WorkName = "SharedDL", WorkType = "RPG", SiteId = "maniax", SourceKind = WorkSourceKind.Nest }
+    ], new Dictionary<string, string?> { ["RJ930001"] = "2026-04-01" }, DateTimeOffset.UtcNow);
+    database.CommitAccountPurchases("acctH", [
+        new WorkItem { Workno = "RJ930001", WorkName = "SharedDL", WorkType = "RPG", SiteId = "maniax", SourceKind = WorkSourceKind.Nest }
+    ], new Dictionary<string, string?> { ["RJ930001"] = "2026-04-01" }, DateTimeOffset.UtcNow);
+    r8Library.Reload();
+    var dlGateStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var dlGateRelease = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+    httpFactory.OnDetailRequest = (url, cookie) =>
+    {
+        if (url.Contains("RJ930001") && cookie.Contains("sid-g-1"))
+        {
+            dlGateStarted.TrySetResult(true);
+            dlGateRelease.Task.GetAwaiter().GetResult();
+            return new HttpResponseMessage(HttpStatusCode.Unauthorized);
+        }
+        return null;
+    };
+    r8Queue.Enqueue([r8Library.GetWork("RJ930001")!], isUpdate: false);
+    await dlGateStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+    // Switch active account to acctH while acctG's download worker is in flight!
+    auth.SetActiveAccount("acctH");
+    dlGateRelease.TrySetResult(true);
+    var swRace = System.Diagnostics.Stopwatch.StartNew();
+    while (database.GetAccount("acctG")?.NeedsRelogin != true && swRace.ElapsedMilliseconds < 5000)
+        await Task.Delay(20);
+    httpFactory.OnDetailRequest = null;
+    check(database.GetAccount("acctG")?.NeedsRelogin == true && database.GetAccount("acctH")?.NeedsRelogin == false && auth.TryGetAccountSession("acctH", out _),
+        "R8 judge: 401 on in-flight download expires worker's own account (acctG) even after active switch to acctH");
+    await auth.RemoveAccountAsync("acctG");
+    await auth.RemoveAccountAsync("acctH");
+
+    // Round 4 judge fixes:
+    // 1) Scoped download cookie handler sends SID only to approved origins and strips it across cross-origin redirects.
+    var seenDownloadHeaders = new List<(string Url, string Cookie)>();
+    using var scopedInner = new R8DelegateHandler(req =>
+    {
+        var url = req.RequestUri!.ToString();
+        var cookie = req.Headers.TryGetValues("Cookie", out var vals) ? string.Join(";", vals) : "";
+        seenDownloadHeaders.Add((url, cookie));
+        if (url == "https://download.dlsite.com/work/RJ1.zip")
+        {
+            var redir = new HttpResponseMessage(HttpStatusCode.Found);
+            redir.Headers.Location = new Uri("https://cdn.other.example/signed/RJ1.zip");
+            return redir;
+        }
+        return new HttpResponseMessage(HttpStatusCode.OK);
+    });
+    using (var dlClient = api.CreateDownloadClient("sid-secret-1", scopedInner))
+    {
+        using var r1 = await dlClient.GetAsync("https://download.dlsite.com/work/RJ1.zip");
+        using var r2 = await dlClient.GetAsync("https://evil.example/steal.zip");
+        using var r3 = await dlClient.GetAsync("http://127.0.0.1:9999/local-leak.zip");
+    }
+    check(seenDownloadHeaders.Count == 4
+        && seenDownloadHeaders[0].Cookie.Contains("sid-secret-1")
+        && string.IsNullOrEmpty(seenDownloadHeaders[1].Cookie)
+        && string.IsNullOrEmpty(seenDownloadHeaders[2].Cookie)
+        && string.IsNullOrEmpty(seenDownloadHeaders[3].Cookie),
+        "R8 judge R4/R6: download client scopes SID cookie to DLsite HTTPS origins only (strips cross-origin redirects and loopback in production)");
+
+    // 2) Download filename sanitization blocks traversal and accepts clean filenames.
+    check(DownloadQueueService.SanitizeDownloadFileName("RJ123456.zip") == "RJ123456.zip"
+        && DownloadQueueService.SanitizeDownloadFileName("../escape.zip") is null
+        && DownloadQueueService.SanitizeDownloadFileName("sub/file.zip") is null
+        && DownloadQueueService.SanitizeDownloadFileName("sub\\file.zip") is null
+        && DownloadQueueService.SanitizeDownloadFileName("..") is null,
+        "R8 judge R4: download filename sanitization blocks traversal and path separators");
+
+    // 3) Legacy pre-R8 works are atomically attached to migrated account and cleaned up if removed before first sync.
+    var migDir = Path.Combine(root, "r8-r4-mig");
+    Directory.CreateDirectory(migDir);
+    using (var migDb = new LibraryDatabase(Path.Combine(migDir, "library.db"), NullLogger<LibraryDatabase>.Instance))
+    {
+        migDb.Initialize();
+        migDb.UpsertWorks([
+            new WorkItem { Workno = "RJ950001", WorkName = "PreR8CloudOnly", WorkType = "RPG", SiteId = "maniax", SourceKind = WorkSourceKind.Nest }
+        ]);
+        var migCreds = new R8Credentials();
+        await migCreds.SaveAsync(AuthSession.CredKeySid, "sid-pre-r8");
+        await migCreds.SaveAsync(AuthSession.CredKeyLoginId, "legacyOwner");
+        var migApi = new DlsiteApiClient(new R8HttpFactory(), NullLogger<DlsiteApiClient>.Instance);
+        var migAuth = new AuthSession(migApi, migCreds, NullLogger<AuthSession>.Instance, migDb);
+        await migAuth.RestoreAsync();
+        check(migDb.GetWork("RJ950001") is { } preW && preW.AccountIds.Contains("legacyOwner"),
+            "R8 judge R4: legacy migration attaches pre-R8 ownerless Nest works to migrated account");
+        await migAuth.RemoveAccountAsync("legacyOwner");
+        check(migDb.GetWork("RJ950001") is null,
+            "R8 judge R4: removing migrated legacy account before first sync cleans untouched cloud-only works");
+    }
+
+    // 4) Conditional reconciliation update does not overwrite a newer concurrent import path or source-kind change.
+    database.UpsertWorks([
+        new WorkItem { Workno = "RJ950002", WorkName = "ConcurrentImport", WorkType = "RPG", SiteId = "maniax", SourceKind = WorkSourceKind.Local, IsDownloaded = false, InstallPath = @"C:\stale\RJ950002" }
+    ]);
+    database.SetDownloaded("RJ950002", true, @"C:\fresh\RJ950002", null);
+    var staleApplied = database.SetDownloadedIfUnchanged("RJ950002", WorkSourceKind.Local, false, @"C:\stale\RJ950002", null, false, @"C:\stale\RJ950002", null);
+    check(!staleApplied && database.GetWork("RJ950002") is { IsDownloaded: true, InstallPath: @"C:\fresh\RJ950002" },
+        "R8 judge R4: SetDownloadedIfUnchanged prevents stale reconciliation snapshot from clobbering concurrent import");
+    var staleKindApplied = database.SetDownloadedIfUnchanged("RJ950002", WorkSourceKind.Nest, true, @"C:\fresh\RJ950002", null, false, null, null);
+    check(!staleKindApplied && database.GetWork("RJ950002") is { IsDownloaded: true, InstallPath: @"C:\fresh\RJ950002" },
+        "R8 judge R5: SetDownloadedIfUnchanged rejects stale Nest snapshot after concurrent conversion to Local");
+
+    // 4b) Ordinary fresh login does NOT adopt ownerless pre-R8 Nest works.
+    var freshDir = Path.Combine(root, "r8-r5-fresh");
+    Directory.CreateDirectory(freshDir);
+    using (var freshDb = new LibraryDatabase(Path.Combine(freshDir, "library.db"), NullLogger<LibraryDatabase>.Instance))
+    {
+        freshDb.Initialize();
+        freshDb.UpsertWorks([
+            new WorkItem { Workno = "RJ950009", WorkName = "ForeignPreR8", WorkType = "RPG", SiteId = "maniax", SourceKind = WorkSourceKind.Nest }
+        ]);
+        var freshAuth = new AuthSession(new DlsiteApiClient(new R8HttpFactory(), NullLogger<DlsiteApiClient>.Instance),
+            new R8Credentials(), NullLogger<AuthSession>.Instance, freshDb);
+        await freshAuth.ApplyAccountLoginAsync("sid-new-user", "newUser", "New User");
+        check(freshDb.GetWork("RJ950009") is { } foreignW && foreignW.AccountIds.Count == 0,
+            "R8 judge R5: ordinary fresh login does not adopt ownerless pre-R8 Nest works");
+    }
+
+    // 4c) Shared API proxy handler disables both automatic cookies and automatic redirects to prevent cross-origin SID leaks.
+    using (var r5ProxyHandler = new SettingsAwareProxyHandler(r8Settings))
+    {
+        check(r5ProxyHandler.CurrentHandlerForTest is { UseCookies: false, AllowAutoRedirect: false },
+            "R8 judge R5: SettingsAwareProxyHandler disables automatic redirects and cookies");
+    }
+
+    // 5) Active claim unwinding during last-account removal while auth-paused terminates into clearable Failed state.
+    await auth.ApplyAccountLoginAsync("sid-w-1", "acctW", "Account W");
+    database.CommitAccountPurchases("acctW", [
+        new WorkItem { Workno = "RJ950003", WorkName = "ClaimedUnwind", WorkType = "RPG", SiteId = "maniax", SourceKind = WorkSourceKind.Nest }
+    ], new Dictionary<string, string?> { ["RJ950003"] = "2026-04-01" }, DateTimeOffset.UtcNow);
+    r8Library.Reload();
+    r8Queue.PauseForAuth();
+    r8Queue.Enqueue([r8Library.GetWork("RJ950003")!], isUpdate: false);
+    using (r8Queue.EnterActiveClaimForTest("RJ950003"))
+    {
+        await auth.RemoveAccountAsync("acctW");
+    }
+    var swUnwind = System.Diagnostics.Stopwatch.StartNew();
+    while (!r8Queue.Completed.Any(j => j.Workno == "RJ950003" && j.State == DownloadJobState.Failed) && swUnwind.ElapsedMilliseconds < 5000)
+        await Task.Delay(20);
+    check(r8Queue.Completed.Any(j => j.Workno == "RJ950003" && j.State == DownloadJobState.Failed && j.ErrorMessage == "downloads.unmanagedLocal"),
+        "R8 judge R4: claimed job unwinding after last-account removal while auth-paused drains into Failed state");
+}
+
+sealed class R8DelegateHandler(Func<HttpRequestMessage, HttpResponseMessage> handler) : HttpMessageHandler
+{
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+        Task.FromResult(handler(request));
+}
+
+sealed class R8Credentials : ICredentialStore
+{
+    private readonly Dictionary<string, string> _values = new(StringComparer.Ordinal);
+    public Task SaveAsync(string key, string value, CancellationToken ct = default) { _values[key] = value; return Task.CompletedTask; }
+    public Task<string?> GetAsync(string key, CancellationToken ct = default) =>
+        Task.FromResult(_values.TryGetValue(key, out var value) ? value : null);
+    public Task DeleteAsync(string key, CancellationToken ct = default) { _values.Remove(key); return Task.CompletedTask; }
+}
+
+sealed class R8HttpFactory : IHttpClientFactory
+{
+    public System.Collections.Concurrent.ConcurrentBag<string> SeenCookies { get; } = [];
+    public volatile bool ExpireAcctA;
+    public volatile bool FailAcctBPage2;
+    public volatile bool ErrorEnvelopeForAcctB;
+    public volatile bool MissingPurchasesForAcctB;
+    public volatile bool BlankWorknoForAcctB;
+    public volatile bool ShortPage2ForAcctB;
+    public volatile bool IncludeRj900003InAcctB;
+    public volatile bool ServeRj810004;
+    public Func<string, string, HttpResponseMessage?>? OnDetailRequest;
+    public HttpClient CreateClient(string name) => new(new Handler(this));
+    private sealed class Handler(R8HttpFactory owner) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            var url = request.RequestUri!.ToString();
+            var cookie = request.Headers.TryGetValues("Cookie", out var vals) ? string.Join("; ", vals) : "";
+            if (!string.IsNullOrEmpty(cookie)) owner.SeenCookies.Add(cookie);
+
+            if (url.Contains("/nest/purchases"))
+            {
+                if (cookie.Contains("sid-a-"))
+                {
+                    if (owner.ExpireAcctA) return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Unauthorized));
+                    if (!url.EndsWith("page=1", StringComparison.Ordinal)) return JsonOk("""{"meta":{"code":200},"data":{"purchases":[]}}""");
+                    return JsonOk("""
+                    {"meta":{"code":200},"data":{"purchases":[
+                      {"workno":"RJ900001","work_name":"Shared Work","maker_name":"Shared Circle","work_type":"RPG","site_id":"maniax","update_date":"2026-03-01 00:00:00"},
+                      {"workno":"RJ900002","work_name":"A Installed","maker_name":"Circle A","work_type":"RPG","site_id":"maniax","update_date":"2026-03-02 00:00:00"},
+                      {"workno":"RJ900003","work_name":"A Personal","maker_name":"Circle A","work_type":"ADV","site_id":"maniax","update_date":"2026-03-03 00:00:00"},
+                      {"workno":"RJ900004","work_name":"A Untouched","maker_name":"Circle A","work_type":"SOU","site_id":"maniax","update_date":"2026-03-04 00:00:00"}
+                    ]}}
+                    """);
+                }
+                if (cookie.Contains("sid-b-"))
+                {
+                    if (owner.ErrorEnvelopeForAcctB)
+                        return JsonOk("""{"meta":{"code":500},"data":{"purchases":[]}}""");
+                    if (owner.MissingPurchasesForAcctB)
+                        return JsonOk("""{"meta":{"code":200},"data":{}}""");
+                    if (owner.BlankWorknoForAcctB)
+                        return JsonOk("""{"meta":{"code":200},"data":{"purchases":[{}]}}""");
+                    if (owner.FailAcctBPage2)
+                    {
+                        if (url.Contains("page=1"))
+                        {
+                            var fifty = string.Join(",", Enumerable.Range(1, 50).Select(i =>
+                                $"{{\"workno\":\"RJ99{i:D4}\",\"work_name\":\"P{i}\",\"maker_name\":\"M\",\"work_type\":\"RPG\",\"site_id\":\"maniax\"}}"));
+                            return JsonOk("{\"meta\":{\"code\":200},\"data\":{\"purchases\":[" + fifty + "]}}");
+                        }
+                        return Task.FromResult(new HttpResponseMessage(HttpStatusCode.InternalServerError));
+                    }
+                    if (url.EndsWith("page=2", StringComparison.Ordinal) && owner.ShortPage2ForAcctB)
+                        return JsonOk("""{"meta":{"code":200},"data":{"purchases":[{"workno":"RJ900099","work_name":"Page2Short","maker_name":"Circle B","work_type":"RPG","site_id":"maniax"}]}}""");
+                    if (!url.EndsWith("page=1", StringComparison.Ordinal))
+                        return JsonOk("""{"meta":{"code":200},"data":{"purchases":[]}}""");
+                    var extra = owner.IncludeRj900003InAcctB
+                        ? """,{"workno":"RJ900003","work_name":"A Personal","maker_name":"Circle A","work_type":"ADV","site_id":"maniax","update_date":"2026-03-03 00:00:00"}"""
+                        : "";
+                    return JsonOk(
+                        "{\"meta\":{\"code\":200},\"data\":{\"purchases\":["
+                        + "{\"workno\":\"RJ900001\",\"work_name\":\"Shared Work\",\"maker_name\":\"Shared Circle\",\"work_type\":\"RPG\",\"site_id\":\"maniax\",\"update_date\":\"2026-03-01 00:00:00\"},"
+                        + "{\"workno\":\"RJ900005\",\"work_name\":\"B Only\",\"maker_name\":\"Circle B\",\"work_type\":\"RPG\",\"site_id\":\"maniax\",\"update_date\":\"2026-03-05 00:00:00\"}"
+                        + extra + "]}}");
+                }
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Unauthorized));
+            }
+            if (url.Contains("/nest/all/work/types"))
+                return JsonOk("""{"meta":{"code":200},"data":{"all_work_types":[{"value":"RPG","name":"RPG"}]}}""");
+            if (url.Contains("/nest/product/detail") && owner.OnDetailRequest is { } onDetail)
+            {
+                var custom = onDetail(url, cookie);
+                if (custom is not null) return Task.FromResult(custom);
+            }
+            if (url.Contains("/maniax/api/=/product.json?workno=RJ830099") || url.Contains("/home/api/=/product.json?workno=RJ830099"))
+                return JsonOk("{}");
+            if (url.Contains("/maniax/api/=/product.json?workno=RJ830010"))
+                return JsonOk("""[{"work_name":"Weird Rating Work","maker_name":"Maker","work_type":"RPG","site_id":"maniax","rate_average_2dp":"N/A","genres":[{"name":123},{"name":"ValidGenre"}]}]""");
+            if (url.Contains("/maniax/api/=/product.json?workno=RJ830011"))
+                return JsonOk("""[{"work_name":"Good Sibling Work","maker_name":"Maker","work_type":"RPG","site_id":"maniax"}]""");
+            if (url.Contains("/maniax/api/=/product.json?workno=RJ810001"))
+                return JsonOk("""[{"work_name":"Hydrated RJ Game","maker_name":"Hydrated Maker","work_type":"RPG","site_id":"maniax","rate_average_2dp":4.7,"image_thumb":"//img.dlsite.jp/rj81.jpg","genres":[{"name":"RPG"}]}]""");
+            if (url.Contains("/books/api/=/product.json?workno=BJ810002"))
+                return JsonOk("""[{"work_name":"Hydrated BJ Book","maker_name":"Book Maker","work_type":"MNG","site_id":"books"}]""");
+            if (url.Contains("/pro/api/=/product.json?workno=VJ810003"))
+                return JsonOk("""[{"work_name":"Hydrated VJ Pro","maker_name":"Pro Maker","work_type":"ADV","site_id":"pro"}]""");
+            if (url.Contains("/maniax/api/=/product.json?workno=RJ810004") && owner.ServeRj810004)
+                return JsonOk("""[{"work_name":"Recovered Online Title","maker_name":"Recovered Circle","work_type":"RPG","site_id":"maniax"}]""");
+            if (url.Contains("/product.json"))
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+            return JsonOk("{}");
+        }
+        private static Task<HttpResponseMessage> JsonOk(string body) =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            { Content = new StringContent(body, Encoding.UTF8, "application/json") });
+    }
+}
 
 sealed record TestPaths(string AppDataRoot) : IPathConfig
 {

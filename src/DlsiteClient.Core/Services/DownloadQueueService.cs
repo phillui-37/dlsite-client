@@ -10,11 +10,48 @@ namespace DlsiteClient.Core.Services;
 
 public sealed class DownloadQueueService : IAsyncDisposable
 {
+    private sealed record ActiveJobClaim(CancellationTokenSource Cts, AccountSessionSnapshot Session);
+
+    internal IDisposable EnterActiveClaimForTest(string workno)
+    {
+        var claim = new ActiveJobClaim(new CancellationTokenSource(), new AccountSessionSnapshot("test", "test-sid", 0));
+        _activeClaims[workno] = claim;
+        return new ActionDisposable(() =>
+        {
+            _activeClaims.TryRemove(new KeyValuePair<string, ActiveJobClaim>(workno, claim));
+            claim.Cts.Dispose();
+            _wake.Writer.TryWrite("next");
+        });
+    }
+
+    private sealed class ActionDisposable(Action onDispose) : IDisposable
+    {
+        public void Dispose() => onDispose();
+    }
+
     public bool IsWorkActive(string workno)
     {
         lock (_gate)
-            return _cts.ContainsKey(workno) || _jobs.Any(job => job.Workno == workno
+            return _activeClaims.ContainsKey(workno) || _jobs.Any(job => job.Workno == workno
                 && job.State is DownloadJobState.Downloading or DownloadJobState.Extracting);
+    }
+
+    private object WorkReservationLock(string workno) =>
+        _workReservationLocks.GetOrAdd(workno, static _ => new object());
+
+    public bool TryExecuteIfNotDownloading(string workno, Action action)
+    {
+        lock (WorkReservationLock(workno))
+        {
+            lock (_gate)
+            {
+                if (_activeClaims.ContainsKey(workno) || _jobs.Any(job => job.Workno == workno
+                    && job.State is DownloadJobState.Queued or DownloadJobState.Downloading or DownloadJobState.Extracting))
+                    return false;
+            }
+            action();
+            return true;
+        }
     }
 
     private readonly DlsiteApiClient _api;
@@ -28,7 +65,8 @@ public sealed class DownloadQueueService : IAsyncDisposable
     private readonly ILogger<DownloadQueueService> _logger;
     private readonly List<DownloadJob> _jobs = [];
     private readonly object _gate = new();
-    private readonly ConcurrentDictionary<string, CancellationTokenSource> _cts = new();
+    private readonly ConcurrentDictionary<string, object> _workReservationLocks = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, ActiveJobClaim> _activeClaims = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, byte> _extractOnly = new();
     private readonly ConcurrencyGate _downloadSlots;
     private readonly ConcurrencyGate _extractSlots;
@@ -37,6 +75,7 @@ public sealed class DownloadQueueService : IAsyncDisposable
     private readonly CancellationTokenSource _runCts = new();
     private long _lastProgressPersistTicks;
     private volatile bool _pausedForAuth;
+    private int _pendingOrphanCleanup;
 
     public DownloadQueueService(
         DlsiteApiClient api,
@@ -60,6 +99,7 @@ public sealed class DownloadQueueService : IAsyncDisposable
         ApplyProxyFromSettings();
         _settings.Changed += OnSettingsChanged;
         _auth.SessionExpired += OnSessionExpired;
+        _auth.AccountRemoved += OnAccountRemoved;
         _auth.Changed += OnAuthChanged;
         foreach (var j in db.LoadDownloadJobs())
         {
@@ -119,28 +159,35 @@ public sealed class DownloadQueueService : IAsyncDisposable
 
     public void Enqueue(IEnumerable<WorkItem> works, bool isUpdate)
     {
-        lock (_gate)
+        var list = works.Where(w => !w.IsUnmanagedLocal).ToList();
+        var addedAny = false;
+        foreach (var w in list)
         {
-            var order = _jobs.Count == 0 ? 0 : _jobs.Max(j => j.QueueOrder) + 1;
-            foreach (var w in works)
+            lock (WorkReservationLock(w.Workno))
             {
-                var existing = _jobs.FirstOrDefault(j => j.Workno == w.Workno
-                    && j.State is not DownloadJobState.Completed);
-                if (existing is not null) continue;
-                _jobs.RemoveAll(j => j.Workno == w.Workno && j.State == DownloadJobState.Completed);
-                _jobs.Add(new DownloadJob
+                lock (_gate)
                 {
-                    Workno = w.Workno,
-                    WorkName = w.WorkName,
-                    ThumbUrl = w.ThumbUrl,
-                    State = DownloadJobState.Queued,
-                    QueueOrder = order++,
-                    IsUpdate = isUpdate,
-                    BytesTotal = w.ContentsFileSize
-                });
+                    var existing = _jobs.FirstOrDefault(j => j.Workno == w.Workno
+                        && j.State is not DownloadJobState.Completed);
+                    if (existing is not null) continue;
+                    var order = _jobs.Count == 0 ? 0 : _jobs.Max(j => j.QueueOrder) + 1;
+                    _jobs.RemoveAll(j => j.Workno == w.Workno && j.State == DownloadJobState.Completed);
+                    _jobs.Add(new DownloadJob
+                    {
+                        Workno = w.Workno,
+                        WorkName = w.WorkName,
+                        ThumbUrl = w.ThumbUrl,
+                        State = DownloadJobState.Queued,
+                        QueueOrder = order,
+                        IsUpdate = isUpdate,
+                        BytesTotal = w.ContentsFileSize
+                    });
+                    addedAny = true;
+                }
             }
-            Persist(force: true);
         }
+        if (addedAny)
+            lock (_gate) Persist(force: true);
         Notify();
         _wake.Writer.TryWrite("enqueue");
     }
@@ -181,7 +228,8 @@ public sealed class DownloadQueueService : IAsyncDisposable
 
     public void Pause(string workno)
     {
-        if (_cts.TryGetValue(workno, out var cts)) cts.Cancel();
+        if (_activeClaims.TryGetValue(workno, out var claim))
+            try { claim.Cts.Cancel(); } catch { /* ignore */ }
         lock (_gate)
         {
             var j = _jobs.FirstOrDefault(x => x.Workno == workno);
@@ -195,16 +243,19 @@ public sealed class DownloadQueueService : IAsyncDisposable
     public void ResumeJob(string workno)
     {
         _extractOnly.TryRemove(workno, out _);
-        lock (_gate)
+        lock (WorkReservationLock(workno))
         {
-            var j = _jobs.FirstOrDefault(x => x.Workno == workno);
-            if (j is null) return;
-            if (j.State is DownloadJobState.Paused or DownloadJobState.Failed)
+            lock (_gate)
             {
-                j.State = DownloadJobState.Queued;
-                j.ErrorMessage = null;
+                var j = _jobs.FirstOrDefault(x => x.Workno == workno);
+                if (j is null) return;
+                if (j.State is DownloadJobState.Paused or DownloadJobState.Failed)
+                {
+                    j.State = DownloadJobState.Queued;
+                    j.ErrorMessage = null;
+                }
+                Persist(force: true);
             }
-            Persist(force: true);
         }
         Notify();
         _wake.Writer.TryWrite("resume");
@@ -213,18 +264,31 @@ public sealed class DownloadQueueService : IAsyncDisposable
     /// <summary>Resume interrupted jobs without discarding partial downloads or queue order.</summary>
     public void ResumeAll()
     {
+        List<string> candidates;
         lock (_gate)
+            candidates = _jobs
+                .Where(job => job.State is DownloadJobState.Paused or DownloadJobState.Failed)
+                .Select(job => job.Workno)
+                .ToList();
+        var changed = false;
+        foreach (var workno in candidates)
         {
-            foreach (var job in _jobs)
+            lock (WorkReservationLock(workno))
             {
-                if (job.State is not (DownloadJobState.Paused or DownloadJobState.Failed))
-                    continue;
-                _extractOnly.TryRemove(job.Workno, out _);
-                job.State = DownloadJobState.Queued;
-                job.ErrorMessage = null;
+                lock (_gate)
+                {
+                    var job = _jobs.FirstOrDefault(x => x.Workno == workno);
+                    if (job is null || job.State is not (DownloadJobState.Paused or DownloadJobState.Failed))
+                        continue;
+                    _extractOnly.TryRemove(job.Workno, out _);
+                    job.State = DownloadJobState.Queued;
+                    job.ErrorMessage = null;
+                    changed = true;
+                }
             }
-            Persist(force: true);
         }
+        if (changed)
+            lock (_gate) Persist(force: true);
         Notify();
         _wake.Writer.TryWrite("resume-all");
     }
@@ -247,23 +311,44 @@ public sealed class DownloadQueueService : IAsyncDisposable
         foreach (var workno in removed)
         {
             _extractOnly.TryRemove(workno, out _);
-            if (_cts.TryRemove(workno, out var cts))
+            if (_activeClaims.TryRemove(workno, out var claim))
             {
-                try { cts.Cancel(); } catch { /* already done */ }
-                cts.Dispose();
+                try { claim.Cts.Cancel(); } catch { /* already done */ }
+                claim.Cts.Dispose();
             }
             TryDeleteWorkCache(workno);
         }
         Notify();
     }
 
-    private void TryDeleteWorkCache(string workno)
+    private bool TryGetSafeWorkCacheDir(string workno, out string cacheDir) =>
+        TryGetSafeWorkCacheDir(_settings.Current.CacheDirectory, workno, out cacheDir);
+
+    private static bool TryGetSafeWorkCacheDir(string? cacheDirectory, string workno, out string cacheDir)
     {
-        if (string.IsNullOrWhiteSpace(workno)) return;
-        var root = Path.GetFullPath(_settings.Current.CacheDirectory);
-        var cacheDir = Path.GetFullPath(Path.Combine(root, workno));
-        var prefix = root.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
-        if (!cacheDir.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+        cacheDir = "";
+        var safeWorkno = SanitizeDownloadFileName(workno);
+        if (safeWorkno is null || string.IsNullOrWhiteSpace(cacheDirectory))
+            return false;
+        var cacheBase = Path.GetFullPath(cacheDirectory);
+        if (IsReparsePointPath(cacheBase))
+            return false;
+        var candidate = Path.GetFullPath(Path.Combine(cacheBase, safeWorkno));
+        var prefix = cacheBase.EndsWith(Path.DirectorySeparatorChar)
+            ? cacheBase
+            : cacheBase + Path.DirectorySeparatorChar;
+        if (!candidate.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) || IsReparsePointPath(candidate))
+            return false;
+        cacheDir = candidate;
+        return true;
+    }
+
+    private void TryDeleteWorkCache(string workno) =>
+        TryDeleteWorkCache(_settings.Current.CacheDirectory, workno);
+
+    private void TryDeleteWorkCache(string? cacheDirectory, string workno)
+    {
+        if (!TryGetSafeWorkCacheDir(cacheDirectory, workno, out var cacheDir))
             return;
         try
         {
@@ -278,26 +363,21 @@ public sealed class DownloadQueueService : IAsyncDisposable
     public void RequestRedownload(string workno)
     {
         _extractOnly.TryRemove(workno, out _);
-        var cacheDir = Path.Combine(_settings.Current.CacheDirectory, workno);
-        try
+        TryDeleteWorkCache(workno);
+        lock (WorkReservationLock(workno))
         {
-            if (Directory.Exists(cacheDir)) Directory.Delete(cacheDir, true);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Failed to wipe cache for {Workno}", workno);
-        }
-        lock (_gate)
-        {
-            var j = _jobs.FirstOrDefault(x => x.Workno == workno);
-            if (j is not null)
+            lock (_gate)
             {
-                j.State = DownloadJobState.Queued;
-                j.BytesDownloaded = 0;
-                j.ProgressPercent = 0;
-                j.ErrorMessage = null;
+                var j = _jobs.FirstOrDefault(x => x.Workno == workno);
+                if (j is not null)
+                {
+                    j.State = DownloadJobState.Queued;
+                    j.BytesDownloaded = 0;
+                    j.ProgressPercent = 0;
+                    j.ErrorMessage = null;
+                }
+                Persist(force: true);
             }
-            Persist(force: true);
         }
         Notify();
         _wake.Writer.TryWrite("redownload");
@@ -306,14 +386,17 @@ public sealed class DownloadQueueService : IAsyncDisposable
     public void RequestRetryExtract(string workno)
     {
         _extractOnly[workno] = 0;
-        lock (_gate)
+        lock (WorkReservationLock(workno))
         {
-            var j = _jobs.FirstOrDefault(x => x.Workno == workno);
-            if (j is null) return;
-            j.State = DownloadJobState.Queued;
-            j.ErrorMessage = null;
-            if (j.ProgressPercent < 99) j.ProgressPercent = 99;
-            Persist(force: true);
+            lock (_gate)
+            {
+                var j = _jobs.FirstOrDefault(x => x.Workno == workno);
+                if (j is null) return;
+                j.State = DownloadJobState.Queued;
+                j.ErrorMessage = null;
+                if (j.ProgressPercent < 99) j.ProgressPercent = 99;
+                Persist(force: true);
+            }
         }
         Notify();
         _wake.Writer.TryWrite("retry-extract");
@@ -327,11 +410,74 @@ public sealed class DownloadQueueService : IAsyncDisposable
         _wake.Writer.TryWrite("settings");
     }
 
-    private void OnSessionExpired() => PauseForAuth();
+    private void OnSessionExpired()
+    {
+        if (!_auth.HasAnyAuthenticatedAccount) PauseForAuth();
+        else
+        {
+            foreach (var entry in _activeClaims)
+                if (!_auth.IsSessionGenerationCurrent(entry.Value.Session.AccountId, entry.Value.Session.Generation))
+                    try { entry.Value.Cts.Cancel(); } catch { /* ignore */ }
+            Notify();
+            _wake.Writer.TryWrite("account-expired");
+        }
+    }
+
+    private void OnAccountRemoved()
+    {
+        var hadActiveClaims = !_activeClaims.IsEmpty;
+        Volatile.Write(ref _pendingOrphanCleanup, 1);
+        foreach (var entry in _activeClaims)
+            if (!_auth.IsSessionGenerationCurrent(entry.Value.Session.AccountId, entry.Value.Session.Generation))
+                try { entry.Value.Cts.Cancel(); } catch { /* ignore */ }
+        TerminateIneligibleQueuedJobs(includeMissingWorks: true);
+        if (!hadActiveClaims && _activeClaims.IsEmpty)
+            Interlocked.CompareExchange(ref _pendingOrphanCleanup, 0, 1);
+        else
+            _wake.Writer.TryWrite("account-removed");
+    }
+
+    private void TerminateIneligibleQueuedJobs(bool includeMissingWorks, CancellationToken ct = default)
+    {
+        List<DownloadJob> queued;
+        lock (_gate)
+            queued = _jobs.Where(j => j.State == DownloadJobState.Queued).OrderBy(j => j.QueueOrder).ToList();
+
+        var terminatedAny = false;
+        foreach (var job in queued)
+        {
+            if (ct.IsCancellationRequested) break;
+            lock (WorkReservationLock(job.Workno))
+            {
+                lock (_gate)
+                {
+                    var current = _jobs.FirstOrDefault(j => j.Workno == job.Workno);
+                    if (current is null || current.State != DownloadJobState.Queued || _activeClaims.ContainsKey(job.Workno))
+                        continue;
+                    var work = _db.GetWork(job.Workno);
+                    if ((includeMissingWorks && work is null) || work is { IsUnmanagedLocal: true })
+                    {
+                        current.State = DownloadJobState.Failed;
+                        current.ErrorMessage = "downloads.unmanagedLocal";
+                        terminatedAny = true;
+                    }
+                }
+            }
+        }
+        if (terminatedAny)
+        {
+            lock (_gate) Persist(force: true);
+            Notify();
+        }
+    }
 
     private void OnAuthChanged()
     {
-        if (_auth.IsLoggedIn)
+        foreach (var entry in _activeClaims)
+            if (!_auth.IsSessionGenerationCurrent(entry.Value.Session.AccountId, entry.Value.Session.Generation))
+                try { entry.Value.Cts.Cancel(); } catch { /* ignore */ }
+
+        if (_auth.HasAnyAuthenticatedAccount)
         {
             if (_pausedForAuth)
             {
@@ -343,7 +489,9 @@ public sealed class DownloadQueueService : IAsyncDisposable
         }
         else
         {
+            if (_auth.NeedsRelogin) _pausedForAuth = true;
             Notify();
+            _wake.Writer.TryWrite("auth-changed");
         }
     }
 
@@ -351,9 +499,9 @@ public sealed class DownloadQueueService : IAsyncDisposable
     public void PauseForAuth()
     {
         _pausedForAuth = true;
-        foreach (var cts in _cts.Values)
+        foreach (var claim in _activeClaims.Values)
         {
-            try { cts.Cancel(); }
+            try { claim.Cts.Cancel(); }
             catch { /* ignore */ }
         }
         Notify();
@@ -376,7 +524,15 @@ public sealed class DownloadQueueService : IAsyncDisposable
 
     private async Task PumpAsync(CancellationToken ct)
     {
-        if (_pausedForAuth || !_auth.IsLoggedIn)
+        // Terminate ineligible queued jobs even when logged out; preserve synthetic paused fixtures while auth-paused
+        // (account removal sets _pendingOrphanCleanup until all unwinding claims have drained).
+        var hadActiveClaims = !_activeClaims.IsEmpty;
+        var pendingOrphan = Volatile.Read(ref _pendingOrphanCleanup) != 0;
+        TerminateIneligibleQueuedJobs(includeMissingWorks: !_pausedForAuth || pendingOrphan, ct);
+        if (pendingOrphan && !hadActiveClaims && _activeClaims.IsEmpty)
+            Interlocked.CompareExchange(ref _pendingOrphanCleanup, 0, 1);
+
+        if (_pausedForAuth || !_auth.HasAnyAuthenticatedAccount)
             return;
 
         List<DownloadJob> queued;
@@ -386,15 +542,56 @@ public sealed class DownloadQueueService : IAsyncDisposable
         foreach (var job in queued)
         {
             if (ct.IsCancellationRequested || _pausedForAuth) break;
-            _ = Task.Run(() => RunJobAsync(job.Workno, ct), ct);
+            ActiveJobClaim? claimed = null;
+            var terminalFailure = false;
+            lock (WorkReservationLock(job.Workno))
+            {
+                lock (_gate)
+                {
+                    var current = _jobs.FirstOrDefault(j => j.Workno == job.Workno);
+                    if (current is null || current.State != DownloadJobState.Queued || _activeClaims.ContainsKey(job.Workno))
+                        continue;
+                    var work = _db.GetWork(job.Workno);
+                    if (work is null || work.IsUnmanagedLocal)
+                    {
+                        current.State = DownloadJobState.Failed;
+                        current.ErrorMessage = "downloads.unmanagedLocal";
+                        Persist(force: true);
+                        terminalFailure = true;
+                    }
+                    else if (_auth.TryResolveSessionForWork(work, out var session) && session is not null)
+                    {
+                        var candidate = new ActiveJobClaim(CancellationTokenSource.CreateLinkedTokenSource(ct), session);
+                        if (_activeClaims.TryAdd(job.Workno, candidate))
+                        {
+                            // Recheck generation after publishing claim so concurrent logout/removal cannot miss us.
+                            if (_auth.IsSessionGenerationCurrent(session.AccountId, session.Generation))
+                            {
+                                claimed = candidate;
+                            }
+                            else
+                            {
+                                _activeClaims.TryRemove(new KeyValuePair<string, ActiveJobClaim>(job.Workno, candidate));
+                                candidate.Cts.Dispose();
+                            }
+                        }
+                        else
+                        {
+                            candidate.Cts.Dispose();
+                        }
+                    }
+                }
+            }
+            if (terminalFailure) { Notify(); continue; }
+            if (claimed is not null)
+                _ = Task.Run(() => RunJobAsync(job.Workno, claimed, ct), ct);
         }
     }
 
-    private async Task RunJobAsync(string workno, CancellationToken ct)
+    private async Task RunJobAsync(string workno, ActiveJobClaim claim, CancellationToken ct)
     {
-        if (!_cts.TryAdd(workno, CancellationTokenSource.CreateLinkedTokenSource(ct)))
-            return;
-        var linked = _cts[workno];
+        var linked = claim.Cts;
+        var session = claim.Session;
         var extractOnly = _extractOnly.TryRemove(workno, out _);
         try
         {
@@ -404,8 +601,15 @@ public sealed class DownloadQueueService : IAsyncDisposable
                 await _downloadSlots.WaitAsync(linked.Token).ConfigureAwait(false);
                 try
                 {
+                    // Persist Downloading first so orphan reconciliation retains the work row, then re-verify eligibility.
                     SetState(workno, DownloadJobState.Downloading);
-                    var ok = await DownloadWorkAsync(workno, linked.Token).ConfigureAwait(false);
+                    var work = _db.GetWork(workno);
+                    if (work is null || work.IsUnmanagedLocal)
+                    {
+                        Fail(workno, "downloads.unmanagedLocal", DownloadJobState.Failed);
+                        return;
+                    }
+                    var ok = await DownloadWorkAsync(workno, session, linked.Token).ConfigureAwait(false);
                     if (!ok) return;
                 }
                 finally
@@ -418,6 +622,12 @@ public sealed class DownloadQueueService : IAsyncDisposable
             try
             {
                 SetState(workno, DownloadJobState.Extracting);
+                var extractWork = _db.GetWork(workno);
+                if (extractWork is null || extractWork.IsUnmanagedLocal)
+                {
+                    Fail(workno, "downloads.unmanagedLocal", DownloadJobState.Failed);
+                    return;
+                }
                 await ExtractWorkAsync(workno, linked.Token).ConfigureAwait(false);
             }
             finally
@@ -428,7 +638,7 @@ public sealed class DownloadQueueService : IAsyncDisposable
         catch (NestSessionExpiredException ex)
         {
             _logger.LogWarning(ex, "Session expired during job {Workno}", workno);
-            await _auth.InvalidateLocalSessionAsync().ConfigureAwait(false);
+            await _auth.InvalidateAccountSessionAsync(session.AccountId, session.Generation).ConfigureAwait(false);
             lock (_gate)
             {
                 var j = _jobs.FirstOrDefault(x => x.Workno == workno);
@@ -440,11 +650,22 @@ public sealed class DownloadQueueService : IAsyncDisposable
         }
         catch (OperationCanceledException)
         {
+            var work = _db.GetWork(workno);
             lock (_gate)
             {
                 var j = _jobs.FirstOrDefault(x => x.Workno == workno);
-                if (j is not null && j.State != DownloadJobState.Paused)
-                    j.State = DownloadJobState.Queued;
+                if (j is not null)
+                {
+                    if (work is null || work.IsUnmanagedLocal)
+                    {
+                        j.State = DownloadJobState.Failed;
+                        j.ErrorMessage = "downloads.unmanagedLocal";
+                    }
+                    else if (j.State != DownloadJobState.Paused)
+                    {
+                        j.State = DownloadJobState.Queued;
+                    }
+                }
                 Persist(force: true);
             }
             Notify();
@@ -456,14 +677,15 @@ public sealed class DownloadQueueService : IAsyncDisposable
         }
         finally
         {
-            if (_cts.TryRemove(workno, out var cts)) cts.Dispose();
+            _activeClaims.TryRemove(new KeyValuePair<string, ActiveJobClaim>(workno, claim));
+            claim.Cts.Dispose();
             _wake.Writer.TryWrite("next");
         }
     }
 
-    private async Task<bool> DownloadWorkAsync(string workno, CancellationToken ct)
+    private async Task<bool> DownloadWorkAsync(string workno, AccountSessionSnapshot session, CancellationToken ct)
     {
-        var detail = await _api.GetProductDetailAsync(workno, _settings.Current.ApiLocale, ct)
+        var detail = await _api.GetProductDetailAsync(workno, _settings.Current.ApiLocale, ct, session.SessionId)
             .ConfigureAwait(false);
         var files = detail?.ContentsWithUrl?.Where(f => !string.IsNullOrEmpty(f.Url)).ToList() ?? [];
         if (files.Count == 0)
@@ -472,8 +694,17 @@ public sealed class DownloadQueueService : IAsyncDisposable
             return false;
         }
 
-        var cacheDir = Path.Combine(_settings.Current.CacheDirectory, workno);
+        if (!TryGetSafeWorkCacheDir(workno, out var cacheDir))
+        {
+            Fail(workno, "Unsafe download cache directory", DownloadJobState.Failed);
+            return false;
+        }
         Directory.CreateDirectory(cacheDir);
+        if (!TryGetSafeWorkCacheDir(workno, out var cacheRoot))
+        {
+            Fail(workno, "Unsafe download cache directory", DownloadJobState.Failed);
+            return false;
+        }
         long total = 0, done = 0;
         foreach (var f in files)
         {
@@ -482,14 +713,30 @@ public sealed class DownloadQueueService : IAsyncDisposable
         UpdateJob(workno, j => j.BytesTotal = total > 0 ? total : j.BytesTotal, persist: true);
 
         ApplyProxyFromSettings();
-        using var client = _api.CreateDownloadClient();
+        using var client = _api.CreateDownloadClient(session.SessionId);
         var limit = _settings.Current.RateLimitMBps;
 
+        var cachePrefix = cacheRoot.EndsWith(Path.DirectorySeparatorChar)
+            ? cacheRoot
+            : cacheRoot + Path.DirectorySeparatorChar;
         foreach (var f in files)
         {
             ct.ThrowIfCancellationRequested();
-            var name = f.FileName ?? Path.GetFileName(new Uri(f.Url!).AbsolutePath);
-            var dest = Path.Combine(cacheDir, name);
+            var rawName = string.IsNullOrWhiteSpace(f.FileName)
+                ? Path.GetFileName(new Uri(f.Url!).AbsolutePath)
+                : f.FileName;
+            var name = SanitizeDownloadFileName(rawName);
+            if (name is null)
+            {
+                Fail(workno, "Invalid download filename", DownloadJobState.Failed);
+                return false;
+            }
+            var dest = Path.GetFullPath(Path.Combine(cacheRoot, name));
+            if (!dest.StartsWith(cachePrefix, StringComparison.OrdinalIgnoreCase) || IsReparsePointPath(dest))
+            {
+                Fail(workno, "Invalid download filename", DownloadJobState.Failed);
+                return false;
+            }
             UpdateJob(workno, j => j.CurrentFileName = name, persist: false);
             var existing = File.Exists(dest) ? new FileInfo(dest).Length : 0L;
             using var req = new HttpRequestMessage(HttpMethod.Get, f.Url);
@@ -503,8 +750,15 @@ public sealed class DownloadQueueService : IAsyncDisposable
                 done += existing;
                 continue;
             }
-            DlsiteApiClient.EnsureAuthedStatus(res);
+            var respondingUri = res.RequestMessage?.RequestUri ?? new Uri(f.Url!);
+            if (DlsiteApiClient.IsApprovedSessionOrigin(respondingUri, _api.AllowLoopbackSessionOriginsForTest))
+                DlsiteApiClient.EnsureAuthedStatus(res);
             res.EnsureSuccessStatusCode();
+            if (IsReparsePointPath(cacheRoot) || IsReparsePointPath(dest))
+            {
+                Fail(workno, "Unsafe download cache destination", DownloadJobState.Failed);
+                return false;
+            }
             var append = res.StatusCode == System.Net.HttpStatusCode.PartialContent;
             await using var input = await res.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
             await using var output = new FileStream(
@@ -554,7 +808,12 @@ public sealed class DownloadQueueService : IAsyncDisposable
 
     private async Task ExtractWorkAsync(string workno, CancellationToken ct)
     {
-        var cacheDir = Path.Combine(_settings.Current.CacheDirectory, workno);
+        var extractCacheBase = _settings.Current.CacheDirectory;
+        if (!TryGetSafeWorkCacheDir(extractCacheBase, workno, out var cacheDir))
+        {
+            Fail(workno, "Unsafe download cache directory", DownloadJobState.Failed);
+            return;
+        }
         var archive = ArchiveExtractor.FindPrimaryArchive(cacheDir);
         if (archive is null)
         {
@@ -603,14 +862,7 @@ public sealed class DownloadQueueService : IAsyncDisposable
         install.Commit(ct);
         _logger.LogInformation("Installed {Workno}; previous install backup: {Backup}", workno, install.BackupPath);
         _db.SetDownloaded(workno, true, dest, work?.UpdateDate);
-        try
-        {
-            if (Directory.Exists(cacheDir)) Directory.Delete(cacheDir, true);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Cache cleanup failed for {Workno}", workno);
-        }
+        TryDeleteWorkCache(extractCacheBase, workno);
 
         lock (_gate)
         {
@@ -626,6 +878,28 @@ public sealed class DownloadQueueService : IAsyncDisposable
         }
         _library.Reload();
         Notify();
+    }
+
+    private static bool IsReparsePointPath(string path)
+    {
+        if (!File.Exists(path) && !Directory.Exists(path)) return false;
+        try
+        {
+            if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) return true;
+            if (Directory.Exists(path)) return new DirectoryInfo(path).LinkTarget is not null;
+            return new FileInfo(path).LinkTarget is not null;
+        }
+        catch { return true; }
+    }
+
+    internal static string? SanitizeDownloadFileName(string? rawName)
+    {
+        if (string.IsNullOrWhiteSpace(rawName)) return null;
+        var trimmed = rawName.Trim();
+        if (trimmed is "." or "..") return null;
+        if (trimmed.Contains('/') || trimmed.Contains('\\') || trimmed.Contains('\0')) return null;
+        if (trimmed.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0) return null;
+        return Path.GetFileName(trimmed) == trimmed ? trimmed : null;
     }
 
     private void Fail(string workno, string message, DownloadJobState state)
@@ -686,6 +960,7 @@ public sealed class DownloadQueueService : IAsyncDisposable
     {
         _settings.Changed -= OnSettingsChanged;
         _auth.SessionExpired -= OnSessionExpired;
+        _auth.AccountRemoved -= OnAccountRemoved;
         _auth.Changed -= OnAuthChanged;
         _runCts.Cancel();
         _wake.Writer.TryComplete();

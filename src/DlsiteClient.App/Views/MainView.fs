@@ -149,12 +149,16 @@ let internal viewWithNavigation (navigationFlush: NavigationFlush ref) =
                                 Button.onClick (fun _ ->
                                     reloginBusy.Set true
                                     runAsync
-                                        (fun () -> loginAsync svc)
+                                        (fun () ->
+                                            let expired = svc.Auth.Accounts |> Seq.tryFind (fun account -> account.NeedsRelogin)
+                                            loginAccountAsync svc None (expired |> Option.map (fun account -> account.AccountId)))
                                         (fun r ->
                                             if r = "ok" then
                                                 needsRelogin.Set false
                                                 runPoolAsyncUnit
-                                                    (fun () -> svc.Library.SyncPurchasesAsync())
+                                                    (fun () ->
+                                                        if svc.Auth.Accounts.Count = 0 then svc.Library.SyncPurchasesAsync()
+                                                        else svc.Library.SyncAllAccountsAsync() :> System.Threading.Tasks.Task)
                                                     (fun () -> reloginBusy.Set false)
                                                     (fun _ ->
                                                         reloginBusy.Set false
@@ -178,7 +182,7 @@ let internal viewWithNavigation (navigationFlush: NavigationFlush ref) =
                                         TextBlock.textWrapping TextWrapping.Wrap
                                     ]
                                     TextBlock.create [
-                                        TextBlock.text (t "auth.queuePaused")
+                                        TextBlock.text (t (if svc.Auth.HasAnyAuthenticatedAccount then "auth.accountExpiredPartial" else "auth.queuePaused"))
                                         TextBlock.foreground ClayHover
                                         TextBlock.fontSize 12.0
                                         TextBlock.opacity 0.85

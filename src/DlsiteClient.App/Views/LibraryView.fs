@@ -80,6 +80,7 @@ type LibraryViewState() =
     member val Updates = false with get, set
     member val PlayStatusFilter: PlayStatus option = None with get, set
     member val CollectionIdFilter: int64 option = None with get, set
+    member val AccountFilter: string option = None with get, set
     member val TagFilter = Set.empty<string> with get, set
     member val TagSearch = "" with get, set
     member val TagLimit = 60 with get, set
@@ -208,12 +209,13 @@ let private contextMenu
                                             (fun _ -> svc.Launcher.CancelPreparation w.Workno; onOpenDetail ()))
                                 (fun _ -> svc.Launcher.CancelPreparation w.Workno; onOpenDetail ()))
                 ]
-            MenuItem.create [
-                MenuItem.header (t "library.action.install")
-                MenuItem.onClick (fun _ ->
-                    svc.Downloads.Enqueue([ w ], false)
-                    onGoDownloads ())
-            ]
+            if not w.IsUnmanagedLocal then
+                MenuItem.create [
+                    MenuItem.header (t "library.action.install")
+                    MenuItem.onClick (fun _ ->
+                        svc.Downloads.Enqueue([ w ], false)
+                        onGoDownloads ())
+                ]
             MenuItem.create [
                 MenuItem.header (
                     if w.IsFavorite then t "library.action.unfavorite" else t "library.action.favorite")
@@ -300,6 +302,8 @@ let private viewCore (sharedState: LibraryViewState option) (navigationFlush: Na
                     System.Threading.Interlocked.Exchange(&pendingRefresh, 1) |> ignore
                 let libHandler = Action(bumpUi)
                 svc.Library.add_Changed libHandler
+                let authHandler = Action(bumpUi)
+                svc.Auth.add_Changed authHandler
                 svc.Launcher.add_Changed libHandler
                 let thumbSub = subscribe (Action(bumpUi))
                 runPoolAsyncUnit
@@ -320,6 +324,7 @@ let private viewCore (sharedState: LibraryViewState option) (navigationFlush: Na
                         if obj.ReferenceEquals(navigationFlush.Value, flushNavigation) then
                             navigationFlush.Value <- emptyNavigationFlush
                         svc.Library.remove_Changed libHandler
+                        svc.Auth.remove_Changed authHandler
                         svc.Launcher.remove_Changed libHandler
                         thumbSub.Dispose()
                         refreshTimer.Stop() }),
@@ -339,6 +344,11 @@ let private viewCore (sharedState: LibraryViewState option) (navigationFlush: Na
         if state.CollectionIdFilter |> Option.exists (fun id -> collections |> List.exists (fun shelf -> shelf.Id = id) |> not) then
             state.CollectionIdFilter <- None
             state.Page <- 0
+        if state.AccountFilter |> Option.exists (fun id ->
+            id <> LibraryService.LocalOnlyAccountFilter &&
+            (svc.Auth.Accounts |> Seq.exists (fun account -> account.AccountId = id) |> not)) then
+            state.AccountFilter <- None
+            state.Page <- 0
 
         let queryWorks () =
             let wt = ResizeArray(state.WorkTypes) :> System.Collections.Generic.IReadOnlyCollection<string>
@@ -346,7 +356,8 @@ let private viewCore (sharedState: LibraryViewState option) (navigationFlush: Na
             svc.Library.Query(
                 state.Media, state.Search, state.Favorites, state.Hidden, state.Downloaded,
                 null, wt, state.Updates, tags, state.MatchAllTags,
-                Option.toNullable state.PlayStatusFilter, Option.toNullable state.CollectionIdFilter)
+                Option.toNullable state.PlayStatusFilter, Option.toNullable state.CollectionIdFilter,
+                Option.toObj state.AccountFilter)
             |> Seq.toList
 
         let worksRaw = queryWorks ()
@@ -443,7 +454,7 @@ let private viewCore (sharedState: LibraryViewState option) (navigationFlush: Na
 
         let selectedWorks () =
             let set = state.Selected
-            svc.Library.Works |> Seq.filter (fun w -> set.Contains w.Workno) |> Seq.toList
+            svc.Library.Works |> Seq.filter (fun w -> set.Contains w.Workno && not w.IsUnmanagedLocal) |> Seq.toList
 
         let enqueue isUpdate =
             let items = selectedWorks ()
@@ -869,6 +880,7 @@ let private viewCore (sharedState: LibraryViewState option) (navigationFlush: Na
                     || not state.TagFilter.IsEmpty
                     || state.PlayStatusFilter.IsSome
                     || state.CollectionIdFilter.IsSome
+                    || state.AccountFilter.IsSome
                     || not state.WorkTypes.IsEmpty
                     || state.Favorites
                     || state.Hidden
@@ -881,6 +893,7 @@ let private viewCore (sharedState: LibraryViewState option) (navigationFlush: Na
                         s.TagFilter <- Set.empty
                         s.PlayStatusFilter <- None
                         s.CollectionIdFilter <- None
+                        s.AccountFilter <- None
                         s.WorkTypes <- Set.empty
                         s.Favorites <- false
                         s.Hidden <- false
@@ -904,7 +917,7 @@ let private viewCore (sharedState: LibraryViewState option) (navigationFlush: Na
                                 Button.horizontalAlignment HorizontalAlignment.Center
                                 Button.onClick (fun _ -> resetFilters ())
                             ]
-                        elif svc.Auth.IsLoggedIn && svc.Library.Works.Count = 0 then
+                        elif (svc.Auth.IsLoggedIn || svc.Auth.HasAnyAuthenticatedAccount) && svc.Library.Works.Count = 0 then
                             Button.create [
 
                                 Button.content (if syncing.Current then t "auth.syncing" else t "auth.sync")
@@ -914,14 +927,31 @@ let private viewCore (sharedState: LibraryViewState option) (navigationFlush: Na
                                     syncing.Set true
                                     status.Set ""
                                     statusDetail.Set ""
-                                    runPoolAsyncUnit
-                                        (fun () -> svc.Library.SyncPurchasesAsync())
-                                        (fun () -> syncing.Set false; bump ())
-                                        (fun ex ->
-                                            syncing.Set false
-                                            status.Set (t "library.syncFailed")
-                                            statusDetail.Set (errorText ex)
-                                            bump ()))
+                                    if svc.Auth.Accounts.Count > 1 then
+                                        runPoolAsync
+                                            (fun () -> svc.Library.SyncAllAccountsAsync())
+                                            (fun result ->
+                                                syncing.Set false
+                                                if result.AccountsFailed > 0 || result.ExpiredAccountIds.Count > 0 then
+                                                    if result.AccountsSynced > 0 then
+                                                        status.Set (String.Format(t "accounts.syncPartial", result.AccountsSynced, result.AccountsFailed))
+                                                    else
+                                                        status.Set (t "accounts.syncAllFailed")
+                                                bump ())
+                                            (fun ex ->
+                                                syncing.Set false
+                                                status.Set (t "library.syncFailed")
+                                                statusDetail.Set (errorText ex)
+                                                bump ())
+                                    else
+                                        runPoolAsyncUnit
+                                            (fun () -> svc.Library.SyncPurchasesAsync())
+                                            (fun () -> syncing.Set false; bump ())
+                                            (fun ex ->
+                                                syncing.Set false
+                                                status.Set (t "library.syncFailed")
+                                                statusDetail.Set (errorText ex)
+                                                bump ()))
                             ]
                     ]
                 ]
@@ -998,10 +1028,12 @@ let private viewCore (sharedState: LibraryViewState option) (navigationFlush: Na
                                       StackPanel.children [
                                           Button.create [
                                               Button.content (t "library.action.download")
+                                              Button.isEnabled (selectedWorks () |> List.isEmpty |> not)
                                               Button.onClick (fun _ -> enqueue false)
                                           ]
                                           Button.create [
                                               Button.content (t "library.action.update")
+                                              Button.isEnabled (selectedWorks () |> List.exists (fun w -> not w.IsUnmanagedLocal && w.HasUpdate))
                                               Button.onClick (fun _ -> enqueue true)
                                           ]
                                           Button.create [
@@ -1028,7 +1060,8 @@ let private viewCore (sharedState: LibraryViewState option) (navigationFlush: Na
               state.Downloaded
               state.Updates
               state.PlayStatusFilter.IsSome
-              state.CollectionIdFilter.IsSome ]
+              state.CollectionIdFilter.IsSome
+              state.AccountFilter.IsSome ]
             |> List.sumBy (fun active -> if active then 1 else 0)
             |> fun count -> count + state.WorkTypes.Count + state.TagFilter.Count
 
@@ -1043,6 +1076,7 @@ let private viewCore (sharedState: LibraryViewState option) (navigationFlush: Na
                 s.TagFilter <- Set.empty
                 s.PlayStatusFilter <- None
                 s.CollectionIdFilter <- None
+                s.AccountFilter <- None
                 s.Page <- 0)
 
         let modePanel : IView =
@@ -1199,6 +1233,10 @@ let private viewCore (sharedState: LibraryViewState option) (navigationFlush: Na
         let metadataFilters : IView =
             let statuses = (None, t "library.filter.all") :: (playStatuses |> List.map (fun (value, key) -> Some value, t key))
             let shelves = (None, t "library.filter.all") :: (collections |> List.map (fun shelf -> Some shelf.Id, shelf.Name))
+            let accounts =
+                (None, t "library.filter.allAccounts")
+                :: ((svc.Auth.Accounts |> Seq.map (fun account -> Some account.AccountId, account.DisplayName) |> Seq.toList)
+                    @ [ Some LibraryService.LocalOnlyAccountFilter, t "library.filter.localOnly" ])
             let selector name label (items: ('Value option * string) list) selected change =
                 let choices = items |> List.map (fun (value, title) -> { Value = value; Label = title })
                 StackPanel.create [
@@ -1240,6 +1278,8 @@ let private viewCore (sharedState: LibraryViewState option) (navigationFlush: Na
                 StackPanel.children [
                     WrapPanel.create [
                         WrapPanel.children [
+                            selector "library-account-filter" "library.filter.accountSource" accounts state.AccountFilter
+                                (fun value -> updateState (fun s -> s.AccountFilter <- value; s.Page <- 0))
                             selector "library-play-status-filter" "detail.playStatus" statuses state.PlayStatusFilter
                                 (fun value -> updateState (fun s -> s.PlayStatusFilter <- value; s.Page <- 0))
                             selector "library-collection-filter" "collections.title" shelves state.CollectionIdFilter

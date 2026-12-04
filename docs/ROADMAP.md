@@ -73,8 +73,9 @@ Post-M6 enhancement backlog. Each item is scoped as an independent slice to upda
 
 ## Tier 3 — Ecosystem & Polish
 
-### R8. Multi-account merging & unmanaged local folder import — `planned`
-- **Scope:** Support linking multiple DLsite accounts into one deduplicated catalog, and scanning unmanaged local `RJ*` folders hydrated from public `product.json` metadata.
+### R8. Multi-account merging & unmanaged local folder import — `done`
+- **Scope:** Support linking multiple DLsite accounts into one deduplicated catalog, and scanning unmanaged local `RJ*`/`BJ*`/`VJ*` folders hydrated from public `product.json` metadata.
+- **Verified:** [R8 milestone](MILESTONES.md#r8-multi-account-merging-and-unmanaged-local-folder-import--2026-12-05) records both managed builds, multi-account ownership/sync/session/import/security regression checks, and Japanese and Traditional Chinese headless checks at 960 px.
 
 ### R9. Update changelogs, patch-conflict warnings, gamepad nav & MSI polish — `planned`
 - **Scope:**

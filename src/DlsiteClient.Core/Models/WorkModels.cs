@@ -29,6 +29,13 @@ public enum PlayStatus
 
 public sealed record CollectionItem(long Id, string Name);
 
+public enum WorkSourceKind { Nest, Local }
+
+public sealed record AccountInfo(string AccountId, string DisplayName, string? LoginId, bool IsActive, bool NeedsRelogin, DateTimeOffset AddedAtUtc, DateTimeOffset? LastSyncedAtUtc);
+public sealed record AccountSessionSnapshot(string AccountId, string SessionId, long Generation);
+public sealed record LocalImportResult(int ImportedCount, int LinkedExistingCount, int MetadataFallbackCount, int SkippedAlreadyInstalledCount, int DuplicateSkippedCount, int ActiveDownloadSkippedCount, IReadOnlyList<string> ImportedWorknos);
+public sealed record MultiAccountSyncResult(int AccountsSynced, int AccountsFailed, IReadOnlyList<string> ExpiredAccountIds, IReadOnlyList<string> FailedAccountErrors);
+
 public sealed class CollectionNotFoundException(long collectionId) : InvalidOperationException("The collection no longer exists.")
 {
     public long CollectionId { get; } = collectionId;
@@ -42,6 +49,9 @@ public sealed class WorkMetadataException(string errorKey) : ArgumentException(e
 public sealed class WorkItem
 {
     public required string Workno { get; init; }
+    public WorkSourceKind SourceKind { get; set; } = WorkSourceKind.Nest;
+    public IReadOnlyList<string> AccountIds { get; set; } = [];
+    public bool IsUnmanagedLocal => SourceKind == WorkSourceKind.Local && AccountIds.Count == 0;
     public string WorkName { get; set; } = "";
     public string MakerName { get; set; } = "";
     public string WorkType { get; set; } = "";
@@ -93,6 +103,8 @@ public sealed class WorkItem
     {
         get
         {
+            if (IsUnmanagedLocal)
+                return false;
             if (!IsDownloaded || string.IsNullOrWhiteSpace(UpdateDate))
                 return false;
             if (string.IsNullOrWhiteSpace(LocalUpdateDate))

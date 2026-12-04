@@ -23,9 +23,13 @@ open DlsiteClient.Platform.Linux
 open DlsiteClient.App
 
 // No network, account, downloads or real library are used.
+let mutable offlineHttpOverride: (HttpRequestMessage -> HttpResponseMessage option) = fun _ -> None
 type OfflineHandler() =
     inherit HttpMessageHandler()
-    override _.SendAsync(_, _) = Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK, Content = new StringContent("{}")))
+    override _.SendAsync(req, _) =
+        match offlineHttpOverride req with
+        | Some res -> Task.FromResult(res)
+        | None -> Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK, Content = new StringContent("{}")))
 type OfflineClients() =
     interface IHttpClientFactory with
         member _.CreateClient _ = new HttpClient(new OfflineHandler())
@@ -118,6 +122,7 @@ let launcher = provider.GetRequiredService<LauncherService>()
 launcher.add_PlaytimeUpdated(Action(library.RefreshPlaytimeSnapshot))
 Services.shared <- Some {
     Provider = provider; Auth = provider.GetRequiredService<AuthSession>(); Library = library
+    LocalImport = provider.GetRequiredService<LocalImportService>()
     Backups = provider.GetRequiredService<BackupManagerService>()
     SaveExport = provider.GetRequiredService<SaveExportService>()
     Downloads = provider.GetRequiredService<DownloadQueueService>(); Settings = settings
@@ -2393,6 +2398,204 @@ let checkBackupUi () =
         Localization.globalI18n.Load(originalLocale, Path.GetFullPath "locales")
 
 checkBackupUi ()
+
+let checkR8Ui () =
+    let originalLocale = Localization.globalI18n.Locale
+    let originalWidth = window.Width
+    let settingsPicker = Views.SettingsView.FolderPickerOverride
+    let originalHttp = offlineHttpOverride
+    let svc = Services.get ()
+    let t = Localization.t
+    let exists name =
+        descendants () |> List.exists (function :? Control as c -> c.Name = name | _ -> false)
+    let fits name =
+        let control = byName name
+        match control.TranslatePoint(Point(0., 0.), window) |> Option.ofNullable with
+        | Some p ->
+            p.X >= 0. && control.Bounds.Width > 0. &&
+            p.X + control.Bounds.Width <= window.ClientSize.Width + 1.
+        | None -> false
+    try
+        window.Width <- 960.
+        for locale in [ "ja"; "zh-TW" ] do
+            let label = ( + ) ("R8 " + locale + " ")
+            Localization.globalI18n.Load(locale, Path.GetFullPath "locales")
+            let suffix = if locale = "ja" then "ja" else "zh"
+            let acctA = "r8-acct-a-" + suffix
+            let acctB = "r8-acct-b-" + suffix
+            let nestWorkno = if locale = "ja" then "RJ820101" else "RJ820201"
+            let localWorkno = if locale = "ja" then "RJ820102" else "RJ820202"
+            let scanRoot = Directory.CreateDirectory(Path.Combine(root, "r8-scan-" + suffix)).FullName
+            let emptyRoot = Directory.CreateDirectory(Path.Combine(root, "r8-empty-" + suffix)).FullName
+            let localWorkDir = Directory.CreateDirectory(Path.Combine(scanRoot, localWorkno + " - Local Sample")).FullName
+            let keepFile = Path.Combine(localWorkDir, "keep.txt")
+            File.WriteAllText(keepFile, "do-not-delete")
+
+            svc.Auth.ApplyAccountLoginAsync("sid-a-" + suffix, acctA, "Alpha " + suffix).GetAwaiter().GetResult() |> ignore
+            svc.Auth.ApplyAccountLoginAsync("sid-b-" + suffix, acctB, "Beta " + suffix).GetAwaiter().GetResult() |> ignore
+            svc.Auth.SetActiveAccount(acctA) |> ignore
+            db.SetAccountNeedsRelogin(acctB, true)
+            db.SetAccountLastSynced(acctA, DateTimeOffset(2026, 12, 4, 10, 30, 0, TimeSpan.Zero))
+            svc.Auth.RestoreAsync().GetAwaiter().GetResult()
+            // Restore clears needs_relogin when cred exists, so expire acctB explicitly via generation-fenced invalidation.
+            let mutable bSnap: AccountSessionSnapshot = null
+            if svc.Auth.TryGetAccountSession(acctB, &bSnap) && not (isNull bSnap) then
+                svc.Auth.InvalidateAccountSessionAsync(acctB, bSnap.Generation).GetAwaiter().GetResult()
+            db.CommitAccountPurchases(
+                acctA,
+                [ WorkItem(Workno = nestWorkno, WorkName = "Alpha Owned " + suffix, MakerName = "Alpha Circle", WorkType = "RPG", SiteId = "maniax", SourceKind = WorkSourceKind.Nest) ],
+                readOnlyDict [ nestWorkno, "2026-12-01" ],
+                DateTimeOffset(2026, 12, 4, 10, 30, 0, TimeSpan.Zero)) |> ignore
+            library.Reload()
+
+            // SettingsView: linked accounts, active/expired badges, switch active, local folder import (non-empty + empty), remove with cancel/accept, 960px fit.
+            let mutable serveHydrated = false
+            offlineHttpOverride <- fun req ->
+                let url = req.RequestUri.ToString()
+                if url.Contains(localWorkno) then
+                    if serveHydrated then
+                        Some (new HttpResponseMessage(HttpStatusCode.OK, Content = new StringContent("""[{"work_name":"Refreshed Title","maker_name":"Online Maker","work_type":"RPG","site_id":"maniax"}]""", System.Text.Encoding.UTF8, "application/json")))
+                    else
+                        Some (new HttpResponseMessage(HttpStatusCode.NotFound))
+                else None
+
+            showSettings ()
+            settleProfile (fun () -> exists ("account-remove-" + acctA) && exists ("account-activate-" + acctB))
+                (label "Settings renders linked accounts")
+            let settingsAllText = textOf window
+            assertUi (settingsAllText.Contains("Alpha " + suffix) && settingsAllText.Contains(t "accounts.activeBadge") &&
+                      settingsAllText.Contains(t "accounts.expiredBadge") && settingsAllText.Contains(t "accounts.lastSynced" |> fun s -> s.Split('{').[0]))
+                (label "Settings displays account names, active/expired badges, and last-synced label")
+            assertUi (window.Bounds.Width = 960. && fits "settings-add-account" && fits "settings-sync-all" && fits "settings-import-local")
+                (label "Settings R8 controls fit at 960px")
+
+            click (buttonByName ("account-activate-" + acctB))
+            settleProfile (fun () -> svc.Auth.ActiveAccountId = acctB)
+                (label "Settings Set Active button switches active account off-UI")
+            svc.Auth.SetActiveAccount(acctA) |> ignore
+            pump ()
+
+            // DownloadsView partial expiry shows accountExpiredPartial (NOT queuePaused) while acctA is still authenticated.
+            window.Content <- Views.DownloadsView.view ()
+            pump ()
+            let dlText = textOf window
+            assertUi (dlText.Contains(t "auth.accountExpiredPartial") && not (dlText.Contains(t "auth.queuePaused")))
+                (label "DownloadsView shows partial-expiry notice instead of global queue-paused while another account is healthy")
+
+            // Return to SettingsView for Sync All partial failure reporting and local import checks.
+            showSettings ()
+            settleProfile (fun () -> exists "settings-sync-all") (label "Settings returns for Sync All check")
+            let prevHttp = offlineHttpOverride
+            offlineHttpOverride <- fun req ->
+                if req.RequestUri.ToString().Contains("/nest/purchases") then
+                    Some (new HttpResponseMessage(HttpStatusCode.InternalServerError))
+                else prevHttp req
+            click (buttonByName "settings-sync-all")
+            settleProfile (fun () -> (textOf window).Contains(t "accounts.syncAllFailed"))
+                (label "Settings Sync All reports failure when all accounts fail")
+            offlineHttpOverride <- prevHttp
+
+            // Local import via folder picker (empty folder first -> noneFound, then scanRoot -> summary + work imported).
+            Views.SettingsView.FolderPickerOverride <- Some (fun _ _ -> Task.FromResult(Some emptyRoot))
+            click (buttonByName "settings-import-local")
+            settleProfile (fun () -> (textOf window).Contains(t "localImport.noneFound"))
+                (label "Settings local import reports noneFound on empty folder")
+
+            Views.SettingsView.FolderPickerOverride <- Some (fun _ _ -> Task.FromResult(Some scanRoot))
+            click (buttonByName "settings-import-local")
+            settleProfile (fun () -> library.GetWork(localWorkno) <> null && (textOf window).Contains(String.Format(t "localImport.summary", 1, 0, 1, 0)))
+                (label "Settings local import scans folder off-UI and shows localized summary")
+
+            // LibraryView: Account/Source filter in Advanced Filters.
+            let libState = Views.LibraryView.createState ()
+            window.Content <- Views.LibraryView.viewWithNavigation libState (ref UiAsync.emptyNavigationFlush) ignore ignore
+            pump ()
+            let advBtn = buttons () |> List.find (fun b -> string b.Content = Fmt.fmt1 (t "library.filters.count") 0)
+            click advBtn
+            settleProfile (fun () -> exists "library-account-filter")
+                (label "Library advanced filters expose account/source ComboBox")
+            let acctCombo = byName "library-account-filter" :?> ComboBox
+            let choices = acctCombo.ItemsSource |> Seq.cast<obj> |> Seq.toList
+            let localIdx = choices |> List.findIndex (fun c -> c.ToString() = t "library.filter.localOnly")
+            acctCombo.SelectedIndex <- localIdx
+            pump ()
+            assertUi (libState.AccountFilter = Some LibraryService.LocalOnlyAccountFilter &&
+                      (textOf window).Contains("Local Sample") && not ((textOf window).Contains("Alpha Owned " + suffix)))
+                (label "Library local-only filter shows unmanaged local work and hides Nest work")
+            let alphaIdx = choices |> List.findIndex (fun c -> c.ToString() = "Alpha " + suffix)
+            acctCombo.SelectedIndex <- alphaIdx
+            pump ()
+            assertUi (libState.AccountFilter = Some acctA &&
+                      (textOf window).Contains("Alpha Owned " + suffix) && not ((textOf window).Contains("Local Sample")))
+                (label "Library account filter shows only works owned by selected account")
+            let resetBtn = buttons () |> List.find (fun b -> string b.Content = t "library.filters.reset")
+            click resetBtn
+            assertUi (libState.AccountFilter.IsNone)
+                (label "Library reset filters clears account/source filter")
+
+            // DetailView: Nest work shows owning account; unmanaged local work hides Download/Update, refreshes metadata, and removes DB-only on confirm.
+            showDetail nestWorkno ignore
+            assertUi ((textOf window).Contains("Alpha " + suffix) && not (exists "detail-remove-local") && not (exists "detail-refresh-metadata"))
+                (label "Detail shows owning account for Nest work and omits unmanaged-local actions")
+
+            let mutable wentBack = false
+            showDetail localWorkno (fun () -> wentBack <- true)
+            let localDetailText = textOf window
+            assertUi (localDetailText.Contains(t "detail.sourceLocal") &&
+                      exists "detail-refresh-metadata" && exists "detail-remove-local" &&
+                      not (buttons () |> List.exists (fun b -> string b.Content = t "detail.download" || string b.Content = t "detail.update")))
+                (label "Detail shows Local source, exposes refresh/remove actions, and hides Download/Update for unmanaged local work")
+            assertUi (fits "detail-refresh-metadata" && fits "detail-remove-local")
+                (label "Detail R8 buttons fit at 960px")
+
+            serveHydrated <- true
+            click (buttonByName "detail-refresh-metadata")
+            settleProfile (fun () ->
+                let w = library.GetWork(localWorkno)
+                w <> null && w.WorkName = "Refreshed Title" && (textOf window).Contains(t "detail.metadataRefreshed"))
+                (label "Detail refresh metadata hydrates unmanaged local work from product.json")
+
+            // Remove from library: cancel preserves work, confirm removes DB row only and leaves disk files intact + navigates back.
+            click (buttonByName "detail-remove-local")
+            let cancelDlg = waitConfirmDialog ()
+            assertUi (cancelDlg.Title = t "detail.confirmRemoveLocalTitle")
+                (label "Detail remove-local opens localized confirmation dialog")
+            clickConfirmDialogButton cancelDlg "confirm-cancel"
+            pump ()
+            assertUi (library.GetWork(localWorkno) <> null && not wentBack && File.Exists(keepFile))
+                (label "Cancelling remove-local keeps DB row and disk files")
+
+            click (buttonByName "detail-remove-local")
+            let acceptDlg = waitConfirmDialog ()
+            clickConfirmDialogButton acceptDlg "confirm-yes"
+            settleProfile (fun () -> wentBack && library.GetWork(localWorkno) = null && File.Exists(keepFile))
+                (label "Confirming remove-local deletes DB entry, keeps files on disk, and navigates back")
+
+            // SettingsView: remove account with confirmation (cancel keeps acctA, confirm removes acctA & acctB cleanly).
+            showSettings ()
+            settleProfile (fun () -> exists ("account-remove-" + acctA)) (label "Settings shows account remove button")
+            click (buttonByName ("account-remove-" + acctA))
+            let acctCancel = waitConfirmDialog ()
+            assertUi (acctCancel.Title = t "accounts.confirmRemoveTitle")
+                (label "Account removal opens localized confirmation dialog")
+            clickConfirmDialogButton acctCancel "confirm-cancel"
+            pump ()
+            assertUi (svc.Auth.Accounts |> Seq.exists (fun a -> a.AccountId = acctA))
+                (label "Cancelling account removal preserves account")
+            click (buttonByName ("account-remove-" + acctA))
+            let acctConfirm = waitConfirmDialog ()
+            clickConfirmDialogButton acctConfirm "confirm-yes"
+            settleProfile (fun () -> not (svc.Auth.Accounts |> Seq.exists (fun a -> a.AccountId = acctA)))
+                (label "Confirming account removal removes account and reloads")
+            svc.Auth.RemoveAccountAsync(acctB).GetAwaiter().GetResult()
+            library.Reload()
+    finally
+        offlineHttpOverride <- originalHttp
+        Views.SettingsView.FolderPickerOverride <- settingsPicker
+        window.Width <- originalWidth
+        Localization.globalI18n.Load(originalLocale, Path.GetFullPath "locales")
+
+checkR8Ui ()
 
 Dialogs.setDefaultOwner None
 Dialogs.pickFolderOverride <- None
