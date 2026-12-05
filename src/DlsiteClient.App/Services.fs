@@ -24,6 +24,9 @@ type AppServices =
       Backups: BackupManagerService
       SaveExport: SaveExportService
       Downloads: DownloadQueueService
+      Revisions: RevisionHistoryService
+      AppUpdates: AppUpdateService
+      Gamepad: IGamepadSource
       Settings: SettingsService
       Launcher: LauncherService
       MediaOpener: MediaOpenerService
@@ -101,6 +104,7 @@ let build (_args: string[]) : AppServices =
         b.AddSerilog(dispose = true) |> ignore) |> ignore
 
 #if WINDOWS
+    sc.AddSingleton<IGamepadSource, WindowsGamepadSource>() |> ignore
     sc.AddSingleton<ICredentialStore, WindowsCredentialStore>() |> ignore
     sc.AddSingleton<INestSettingsImporter, WindowsNestSettingsImporter>() |> ignore
     sc.AddSingleton<IProtocolHandler, WindowsProtocolHandler>() |> ignore
@@ -108,6 +112,7 @@ let build (_args: string[]) : AppServices =
     sc.AddSingleton<IStartupRegistration, WindowsStartupRegistration>() |> ignore
     sc.AddSingleton<IShell, WindowsShell>() |> ignore
 #else
+    sc.AddSingleton<IGamepadSource, LinuxGamepadSource>() |> ignore
     sc.AddSingleton<ICredentialStore, LinuxCredentialStore>() |> ignore
     sc.AddSingleton<IProtocolHandler, LinuxProtocolHandler>() |> ignore
     sc.AddSingleton<IStartupRegistration, LinuxStartupRegistration>() |> ignore
@@ -143,6 +148,9 @@ let build (_args: string[]) : AppServices =
       Backups = sp.GetRequiredService<BackupManagerService>()
       SaveExport = sp.GetRequiredService<SaveExportService>()
       Downloads = sp.GetRequiredService<DownloadQueueService>()
+      Revisions = sp.GetRequiredService<RevisionHistoryService>()
+      AppUpdates = sp.GetRequiredService<AppUpdateService>()
+      Gamepad = sp.GetRequiredService<IGamepadSource>()
       Settings = settings
       Launcher = launcher
       MediaOpener = sp.GetRequiredService<MediaOpenerService>()

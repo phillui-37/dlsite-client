@@ -28,6 +28,7 @@ public sealed class DlsiteApiClient
     public string? SessionId => _sessionId;
     public bool IsLoggedIn => !string.IsNullOrEmpty(_sessionId);
     internal bool AllowLoopbackSessionOriginsForTest { get; set; }
+    internal string? RevisionApiBaseOverrideForTest { get; set; }
 
     public void SetSession(string? sessionId) => _sessionId = sessionId;
 
@@ -237,6 +238,47 @@ public sealed class DlsiteApiClient
         if (!res.IsSuccessStatusCode) return null;
         return await res.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
     }
+
+    public async Task<(bool Ok, string Body)> GetWorkRevisionsRawAsync(
+        string workno, string? siteId, string? locale, CancellationToken ct = default, string? sessionIdOverride = null)
+    {
+        var baseUrl = RevisionApiBaseOverrideForTest ?? ApiBase;
+        var uri = new Uri($"{baseUrl.TrimEnd('/')}/{StoreSection(siteId)}/product/revision/ajax");
+        using var request = new HttpRequestMessage(HttpMethod.Post, uri);
+        var fields = new Dictionary<string, string> { ["workno"] = workno };
+        if (!string.IsNullOrWhiteSpace(locale)) fields["locale"] = locale;
+        request.Content = new FormUrlEncodedContent(fields);
+        request.Headers.UserAgent.ParseAdd(UserAgent);
+        request.Headers.TryAddWithoutValidation("X-Requested-With", "XMLHttpRequest");
+        var sid = sessionIdOverride is null ? _sessionId : sessionIdOverride;
+        if (!string.IsNullOrEmpty(sid) && IsApprovedSessionOrigin(uri, AllowLoopbackSessionOriginsForTest))
+            request.Headers.TryAddWithoutValidation("Cookie", $"__DLsite_SID={sid};");
+        try
+        {
+            using var response = await SendAsync(request, ct).ConfigureAwait(false);
+            if (!response.IsSuccessStatusCode) return (false, "");
+            await using var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+            using var output = new MemoryStream();
+            var buffer = new byte[8192];
+            while (true)
+            {
+                var read = await stream.ReadAsync(buffer, ct).ConfigureAwait(false);
+                if (read == 0) break;
+                if (output.Length + read > MaxRevisionResponseBytes) return (false, "");
+                output.Write(buffer, 0, read);
+            }
+            return (true, System.Text.Encoding.UTF8.GetString(output.GetBuffer(), 0, checked((int)output.Length)));
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex) when (ex is HttpRequestException or IOException
+            || ex is TaskCanceledException && !ct.IsCancellationRequested)
+        {
+            _logger.LogDebug(ex, "Revision request failed for {Workno}", workno);
+            return (false, "");
+        }
+    }
+
+    private const int MaxRevisionResponseBytes = 512 * 1024;
 
     public HttpClient CreateDownloadClient(string? sessionIdOverride = null) =>
         CreateDownloadClient(sessionIdOverride, CreateHandler(allowAutoRedirect: false));

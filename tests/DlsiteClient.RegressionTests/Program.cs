@@ -2668,6 +2668,8 @@ using(var holder=System.Diagnostics.Process.Start(leaseStart)!)
     e2eDb.Dispose();
 }
 
+await CheckR9(root, Check);
+
 Console.WriteLine($"{passed} checks passed. Test data: {root}");
 
 static async Task CheckR8(string root, Action<bool, string> check)
@@ -3236,6 +3238,464 @@ static async Task CheckR8(string root, Action<bool, string> check)
         "R8 judge R4: claimed job unwinding after last-account removal while auth-paused drains into Failed state");
 }
 
+static async Task CheckR9(string root, Action<bool, string> check)
+{
+    var r9Root = Path.Combine(root, "r9");
+    Directory.CreateDirectory(r9Root);
+
+    // 1) RevisionHistoryService.ParseRevisions: JSON shapes, HTML snippets, login/unrelated rejections, caps.
+    var rArray = RevisionHistoryService.ParseRevisions("""[{"date":"2026-04-01","version":"1.2.0","comment":"Fixed crash\u0007"},{"update_date":"2026-03-15","description":"Balance update"}]""");
+    check(rArray.Status == WorkRevisionStatus.Found && rArray.Entries.Count == 2
+        && rArray.Entries[0].Date == "2026-04-01" && rArray.Entries[0].Version == "1.2.0" && rArray.Entries[0].Summary == "Fixed crash"
+        && rArray.Entries[1].Date == "2026-03-15" && rArray.Entries[1].Summary == "Balance update",
+        "R9 ParseRevisions parses JSON array with control-char stripping");
+
+    var rEnvelope = RevisionHistoryService.ParseRevisions("""{"RJ990001":[{"regist_date":"2026-05-01","ver":"2.0","note":"DLC support"}]}""", "RJ990001");
+    check(rEnvelope.Status == WorkRevisionStatus.Found && rEnvelope.Entries.Count == 1 && rEnvelope.Entries[0].Version == "2.0",
+        "R9 ParseRevisions parses workno-keyed JSON envelope");
+
+    var rDateMap = RevisionHistoryService.ParseRevisions("""{"2026-06-01":"Added gallery","2026-05-20":{"version":"1.1","text":"Audio fix"}}""");
+    check(rDateMap.Status == WorkRevisionStatus.Found && rDateMap.Entries.Count == 2 && rDateMap.Entries[0].Date == "2026-06-01" && rDateMap.Entries[1].Version == "1.1",
+        "R9 ParseRevisions parses date-keyed JSON map");
+
+    check(RevisionHistoryService.ParseRevisions("[]").Status == WorkRevisionStatus.Empty
+        && RevisionHistoryService.ParseRevisions("{}").Status == WorkRevisionStatus.Empty
+        && RevisionHistoryService.ParseRevisions("""{"data":[]}""").Status == WorkRevisionStatus.Empty,
+        "R9 ParseRevisions classifies empty JSON payloads as Empty");
+
+    var rHtmlDt = RevisionHistoryService.ParseRevisions("<dl class='work_revision'><dt>2026/04/10</dt><dd>Voice &amp; <b>bug</b> fixes</dd></dl>");
+    check(rHtmlDt.Status == WorkRevisionStatus.Found && rHtmlDt.Entries.Count == 1
+        && rHtmlDt.Entries[0].Date == "2026/04/10" && rHtmlDt.Entries[0].Summary == "Voice & bug fixes",
+        "R9 ParseRevisions parses revision-marked HTML dt/dd entries safely");
+
+    var rHtmlTable = RevisionHistoryService.ParseRevisions("<div class='update_history'><table><tr><td>2026年05月02日</td><td>修正済み</td></tr><tr><td>Header</td><td>Not a date</td></tr></table></div>");
+    check(rHtmlTable.Status == WorkRevisionStatus.Found && rHtmlTable.Entries.Count == 1 && rHtmlTable.Entries[0].Summary == "修正済み",
+        "R9 ParseRevisions parses revision-marked dated HTML table rows and ignores undated rows");
+
+    check(RevisionHistoryService.ParseRevisions("<table><tr><td>2026/04/10</td><td>1,100円</td></tr></table>").Status == WorkRevisionStatus.Unavailable,
+        "R9 judge R1: rejects unrelated dated HTML table without revision markup");
+    check(RevisionHistoryService.ParseRevisions("<a href='/revision'>History</a><table><tr><td>2026/04/10</td><td>1,100円</td></tr></table>").Status == WorkRevisionStatus.Unavailable,
+        "R9 judge R2: rejects unrelated dated table even when a /revision link appears elsewhere in the page");
+    var pathologicalHtml = "<div class='work_revision'>" + string.Concat(Enumerable.Repeat("<dt>2026-01-01 ", 4000)) + "</div>";
+    var pathSw = System.Diagnostics.Stopwatch.StartNew();
+    var pathRes = RevisionHistoryService.ParseRevisions(pathologicalHtml);
+    pathSw.Stop();
+    check(pathRes.Status == WorkRevisionStatus.Unavailable && pathSw.ElapsedMilliseconds < 2000,
+        "R9 judge R2: linear HTML parser handles repeated unclosed <dt> tags without quadratic backtracking");
+    check(RevisionHistoryService.ParseRevisions("<div id='work_revision'></div><table><tr><td>2026/04/10</td><td>Invoice</td></tr></table>").Status == WorkRevisionStatus.Unavailable,
+        "R9 judge R3: empty revision container does not consume trailing unrelated table");
+    check(RevisionHistoryService.ParseRevisions("<table title=\"old class='work_revision'\"><tr><td>2026/04/10</td><td>Fake</td></tr></table>").Status == WorkRevisionStatus.Unavailable,
+        "R9 judge R3: attribute text inside quoted title does not qualify as revision container");
+    check(RevisionHistoryService.ParseRevisions("<table class='never_updated'><tr><td>2026/04/10</td><td>Fake</td></tr></table>").Status == WorkRevisionStatus.Unavailable,
+        "R9 judge R3: substring class token never_updated does not match ver_up");
+    var quotedGt = RevisionHistoryService.ParseRevisions("<div title='old > new' id='work_revision'><dl><dt>2026/04/12</dt><dd>Quoted gt works</dd></dl></div>");
+    check(quotedGt.Status == WorkRevisionStatus.Found && quotedGt.Entries.Count == 1 && quotedGt.Entries[0].Summary == "Quoted gt works",
+        "R9 judge R3: quote-aware tag-end scanner preserves revision container with > inside attribute");
+    check(RevisionHistoryService.ParseRevisions("<!-- <p>old</p><dl class='work_revision'><dt>2026/04/10</dt><dd>Commented</dd></dl> -->").Status == WorkRevisionStatus.Unavailable,
+        "R9 judge R3: HTML comment skipper ignores commented-out revision markup");
+    var paddedIdSkipped = RevisionHistoryService.ParseRevisions("<div id=' work_revision '></div><div id='work_revision'><dl><dt>2026/04/14</dt><dd>Real entry</dd></dl></div>");
+    check(paddedIdSkipped.Status == WorkRevisionStatus.Found && paddedIdSkipped.Entries.Count == 1 && paddedIdSkipped.Entries[0].Summary == "Real entry",
+        "R9 judge R4: padded id attribute does not shadow real revision container");
+    var cleanSpanComment = RevisionHistoryService.ParseRevisions("<dl class='work_revision'><dt>2026/04/15</dt><dd><span title='a > b'>Fixed</span><!-- old > hidden --></dd></dl>");
+    check(cleanSpanComment.Status == WorkRevisionStatus.Found && cleanSpanComment.Entries.Count == 1 && cleanSpanComment.Entries[0].Summary == "Fixed",
+        "R9 judge R4: CleanHtml strips quoted-> attributes and comments without leaking markup");
+    var commentedForm = RevisionHistoryService.ParseRevisions("<!-- <form> --><dl class='work_revision'><dt>2026/04/16</dt><dd>Valid after comment</dd></dl>");
+    check(commentedForm.Status == WorkRevisionStatus.Found && commentedForm.Entries.Count == 1 && commentedForm.Entries[0].Summary == "Valid after comment",
+        "R9 judge R4: commented-out <form> does not trigger login-page rejection");
+    var divCardFollowedByReal = RevisionHistoryService.ParseRevisions("<div-card id='work_revision'></div-card><div id='work_revision'><dl><dt>2026/04/17</dt><dd>Real after div-card</dd></dl></div>");
+    check(divCardFollowedByReal.Status == WorkRevisionStatus.Found && divCardFollowedByReal.Entries.Count == 1 && divCardFollowedByReal.Entries[0].Summary == "Real after div-card",
+        "R9 judge R5: custom element <div-card> is skipped so trailing real revision container parses cleanly");
+    var unquotedSlash = RevisionHistoryService.ParseRevisions("<div id=work_revision data-url=/assets/><div data-url=/nested/></div><dl><dt>2026/04/18</dt><dd>Slash in outer and nested unquoted attr</dd></dl></div>");
+    check(unquotedSlash.Status == WorkRevisionStatus.Found && unquotedSlash.Entries.Count == 1 && unquotedSlash.Entries[0].Summary == "Slash in outer and nested unquoted attr",
+        "R9 judge R5: trailing slash in outer and nested unquoted attributes does not break container depth tracking");
+    check(RevisionHistoryService.ParseRevisions("<div id=work_revision title='<!--'><dt>2026/04/15</dt><dd>Fix</dd></div><form action='/login'></form>").Status == WorkRevisionStatus.Unavailable,
+        "R9 judge R5: quoted <!-- inside attribute does not hide real login <form>");
+    var formatNote = RevisionHistoryService.ParseRevisions("<format-note>v2</format-note><div id='work_revision'><dl><dt>2026/04/19</dt><dd>Valid with format-note</dd></dl></div>");
+    check(formatNote.Status == WorkRevisionStatus.Found && formatNote.Entries.Count == 1 && formatNote.Entries[0].Summary == "Valid with format-note",
+        "R9 judge R5: custom <format-note> element does not false-positive as <form>");
+    var scriptBeforeReal = RevisionHistoryService.ParseRevisions("<script>const ex = '<div id=\"work_revision\"></div>';</script><div id='work_revision'><dl><dt>2026/04/20</dt><dd>Real after script</dd></dl></div>");
+    check(scriptBeforeReal.Status == WorkRevisionStatus.Found && scriptBeforeReal.Entries.Count == 1 && scriptBeforeReal.Entries[0].Summary == "Real after script",
+        "R9 judge R5: <script> contents are skipped before locating real revision container");
+    var scriptInDt = RevisionHistoryService.ParseRevisions("<dl class='work_revision'><dt>2026/04/21<script>const s='</dt>';</script></dt><script></script><dd>Sorry for the crash in 1.2 <span title='login.dlsite.com'></span></dd></dl>");
+    check(scriptInDt.Status == WorkRevisionStatus.Found && scriptInDt.Entries.Count == 1 && scriptInDt.Entries[0].Summary == "Sorry for the crash in 1.2",
+        "R9 judge R6: scripts inside/between dt/dd, title='login.dlsite.com', and 'Sorry' in revision text parse cleanly");
+    check(RevisionHistoryService.ParseRevisions("<html><head><title>SORRY - DLsite</title></head><body><dl class='work_revision'><dt>2026/04/21</dt><dd>Geo-blocked</dd></dl></body></html>").Status == WorkRevisionStatus.Unavailable,
+        "R9 judge R6: SORRY in page title still rejects geo-block error page");
+    check(RevisionHistoryService.ParseRevisions("<script src='https://login.dlsite.com/auth.js'></script><dl class='work_revision'><dt>2026/04/22</dt><dd>Blocked</dd></dl>").Status == WorkRevisionStatus.Unavailable,
+        "R9 judge R7: script tag with login.dlsite.com src triggers login-page rejection");
+    var searchFormAndSorryTitle = RevisionHistoryService.ParseRevisions("<html><head><title>Sorry! We Fixed It</title></head><body><form action='/search?next=/login'></form><dl class='work_revision'><dt>2026/04/22</dt><dd>Actual patch note</dd></dl></body></html>");
+    check(searchFormAndSorryTitle.Status == WorkRevisionStatus.Found && searchFormAndSorryTitle.Entries.Count == 1 && searchFormAndSorryTitle.Entries[0].Summary == "Actual patch note",
+        "R9 judge R8: search form with /login query and 'Sorry! We Fixed It' title do not suppress valid revision history");
+
+    check(RevisionHistoryService.ParseRevisions("<html><body><form action='https://login.dlsite.com/oauth2/auth'><dt>2026-01-01</dt><dd>Login</dd></form></body></html>").Status == WorkRevisionStatus.Unavailable,
+        "R9 ParseRevisions rejects HTTP 200 login HTML pages");
+    check(RevisionHistoryService.ParseRevisions("<html><body><table><tr><td>Info</td><td>Unrelated</td></tr></table></body></html>").Status == WorkRevisionStatus.Unavailable,
+        "R9 ParseRevisions rejects unrelated HTML tables without dates");
+    check(RevisionHistoryService.ParseRevisions("""[{"foo":"bar"}]""").Status == WorkRevisionStatus.Unavailable,
+        "R9 ParseRevisions rejects unrecognized JSON objects");
+
+    var bigEntries = "[" + string.Join(",", Enumerable.Range(1, 70).Select(i => $"{{\"date\":\"2026-01-{(i % 28) + 1:D2}\",\"comment\":\"{new string('a', 2500)}\"}}")) + "]";
+    var rCapped = RevisionHistoryService.ParseRevisions(bigEntries);
+    check(rCapped.Status == WorkRevisionStatus.Found && rCapped.Entries.Count == 50 && rCapped.Entries[0].Summary.Length == 2000,
+        "R9 ParseRevisions caps entries at 50 and summary length at 2000");
+
+    // 2) RevisionHistoryService HTTP soft-fail, single-flight cache, cancellation isolation, and 512 KiB size cap.
+    using var r9Db = new LibraryDatabase(Path.Combine(r9Root, "library.db"), NullLogger<LibraryDatabase>.Instance);
+    r9Db.Initialize();
+    var r9Paths = new TestPaths(Path.Combine(r9Root, "appdata"));
+    Directory.CreateDirectory(r9Paths.AppDataRoot);
+    var r9Settings = new SettingsService(r9Db, r9Paths);
+    var r9Creds = new R8Credentials();
+    var revHits = 0;
+    var revStatus = HttpStatusCode.OK;
+    var revBody = """[{"date":"2026-07-01","version":"1.5","comment":"Live rev"}]""";
+    string? lastRevForm = null;
+    string? lastRevCookie = null;
+    string? lastRevXhr = null;
+    var revGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+    revGate.SetResult(true);
+
+    var revHttpFactory = new R9HttpFactory(async (name, req, ct) =>
+    {
+        if (name == "dlsite" && req.RequestUri!.AbsolutePath.EndsWith("/product/revision/ajax", StringComparison.Ordinal))
+        {
+            Interlocked.Increment(ref revHits);
+            lastRevForm = req.Content is null ? null : await req.Content.ReadAsStringAsync(ct);
+            lastRevCookie = req.Headers.TryGetValues("Cookie", out var c) ? string.Join(";", c) : null;
+            lastRevXhr = req.Headers.TryGetValues("X-Requested-With", out var x) ? string.Join(",", x) : null;
+            await revGate.Task.WaitAsync(ct);
+            return new HttpResponseMessage(revStatus) { Content = new StringContent(revBody, Encoding.UTF8, "application/json") };
+        }
+        return new HttpResponseMessage(HttpStatusCode.NotFound);
+    });
+    var revApi = new DlsiteApiClient(revHttpFactory, NullLogger<DlsiteApiClient>.Instance)
+    {
+        AllowLoopbackSessionOriginsForTest = true,
+        RevisionApiBaseOverrideForTest = "http://127.0.0.1:18999"
+    };
+    var revAuth = new AuthSession(revApi, r9Creds, NullLogger<AuthSession>.Instance, r9Db);
+    await revAuth.ApplyAccountLoginAsync("sid-r9-1", "acctR9", "Account R9");
+    var revSvc = new RevisionHistoryService(revApi, revAuth, r9Settings);
+    var revWork = new WorkItem { Workno = "RJ991001", WorkName = "Rev Game", SiteId = "maniax", AccountIds = ["acctR9"] };
+
+    // HTTP 401 on revision endpoint must soft-fail without expiring AuthSession.
+    var expiredEvents = 0;
+    revAuth.SessionExpired += () => Interlocked.Increment(ref expiredEvents);
+    revStatus = HttpStatusCode.Unauthorized;
+    var unauthRev = await revSvc.GetRevisionsAsync(revWork);
+    check(unauthRev.Status == WorkRevisionStatus.Unavailable && expiredEvents == 0 && !revAuth.NeedsRelogin && revAuth.IsLoggedIn,
+        "R9 revision HTTP 401 soft-fails without expiring login session");
+    check(lastRevForm is not null && lastRevForm.Contains("workno=RJ991001", StringComparison.Ordinal)
+        && lastRevXhr == "XMLHttpRequest" && lastRevCookie == "__DLsite_SID=sid-r9-1;",
+        "R9 revision POST sends workno form body, XHR header, and scoped session cookie");
+
+    // Failed Unavailable result must be evicted so next call retries and caches Found.
+    revStatus = HttpStatusCode.OK;
+    var foundRev = await revSvc.GetRevisionsAsync(revWork);
+    var cachedRev = await revSvc.GetRevisionsAsync(revWork);
+    check(foundRev.Status == WorkRevisionStatus.Found && cachedRev.Status == WorkRevisionStatus.Found && revHits == 2,
+        "R9 revision evicts Unavailable failures and caches Found results per session");
+
+    // Oversized (>512 KiB) response body returns Unavailable cleanly.
+    revSvc.ClearCache();
+    revBody = "[" + new string(' ', 600 * 1024) + "]";
+    var oversizedRev = await revSvc.GetRevisionsAsync(revWork);
+    check(oversizedRev.Status == WorkRevisionStatus.Unavailable, "R9 revision rejects >512 KiB responses cleanly");
+
+    // Cancelling one caller on a single-flight fetch does NOT cancel or poison the other caller.
+    revSvc.ClearCache();
+    revBody = """[{"date":"2026-08-01","comment":"Shared flight"}]""";
+    revGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var hitsBeforeFlight = revHits;
+    using var caller1Cts = new CancellationTokenSource();
+    var call1 = revSvc.GetRevisionsAsync(revWork, caller1Cts.Token);
+    var call2 = revSvc.GetRevisionsAsync(revWork, CancellationToken.None);
+    caller1Cts.Cancel();
+    var call1Canceled = false;
+    try { await call1; } catch (OperationCanceledException) { call1Canceled = true; }
+    revGate.SetResult(true);
+    var call2Res = await call2;
+    check(call1Canceled && call2Res.Status == WorkRevisionStatus.Found && revHits == hitsBeforeFlight + 1,
+        "R9 revision single-flight isolates caller cancellation without aborting shared fetch");
+
+    // 3) ModArtifactDetector: clean installs, known tools, possible conflicts, .dlsite-client skip, link rejection.
+    var cleanDir = Path.Combine(r9Root, "clean-game");
+    Directory.CreateDirectory(Path.Combine(cleanDir, "data"));
+    File.WriteAllText(Path.Combine(cleanDir, "Game.exe"), "bin");
+    Directory.CreateDirectory(Path.Combine(cleanDir, ".dlsite-client", "backups", "BepInEx"));
+    Directory.CreateDirectory(Path.Combine(cleanDir, "game", "tl")); // empty tl folder ignored
+    var cleanScan = ModArtifactDetector.ScanInstallDirectory(cleanDir);
+    check(!cleanScan.HasWarnings && cleanScan.Matches.Count == 0 && !cleanScan.ScanIncomplete,
+        "R9 ModArtifactDetector reports clean install, ignoring .dlsite-client and empty game/tl");
+
+    var moddedDir = Path.Combine(r9Root, "modded-game");
+    Directory.CreateDirectory(Path.Combine(moddedDir, "BepInEx", "plugins"));
+    File.WriteAllText(Path.Combine(moddedDir, "BepInEx", "plugins", "sub.dll"), "sub");
+    File.WriteAllText(Path.Combine(moddedDir, "doorstop_config.ini"), "[UnityDoorstop]");
+    File.WriteAllText(Path.Combine(moddedDir, "winhttp.dll"), "proxy");
+    File.WriteAllText(Path.Combine(moddedDir, "patch2.xp3"), "xp3");
+    Directory.CreateDirectory(Path.Combine(moddedDir, "Mods"));
+    Directory.CreateDirectory(Path.Combine(moddedDir, "game", "tl", "zh"));
+    File.WriteAllText(Path.Combine(moddedDir, "game", "tl", "zh", "script.rpy"), "tl");
+    var moddedScan = ModArtifactDetector.ScanInstallDirectory(moddedDir);
+    check(moddedScan.HasWarnings && !moddedScan.ScanIncomplete
+        && moddedScan.Matches.Any(m => m.RelativePath == "BepInEx" && m.Confidence == ModArtifactConfidence.KnownModTool)
+        && !moddedScan.Matches.Any(m => m.RelativePath.StartsWith("BepInEx/", StringComparison.Ordinal))
+        && moddedScan.Matches.Any(m => m.RelativePath == "doorstop_config.ini" && m.Confidence == ModArtifactConfidence.KnownModTool)
+        && moddedScan.Matches.Any(m => m.RelativePath == "patch2.xp3" && m.Confidence == ModArtifactConfidence.KnownModTool)
+        && moddedScan.Matches.Any(m => m.RelativePath == "winhttp.dll" && m.Confidence == ModArtifactConfidence.PossibleConflict)
+        && moddedScan.Matches.Any(m => m.RelativePath == "Mods" && m.Confidence == ModArtifactConfidence.PossibleConflict)
+        && moddedScan.Matches.Any(m => m.RelativePath == "game/tl" && m.Confidence == ModArtifactConfidence.PossibleConflict),
+        "R9 ModArtifactDetector classifies known mod tools vs possible conflicts without noisy BepInEx recursion");
+
+    // Exceeding MaxDepth marks ScanIncomplete so deep hidden mods are not silently reported clean.
+    var deepDir = Path.Combine(r9Root, "deep-game");
+    var cursor = deepDir;
+    for (var d = 0; d <= ModArtifactDetector.MaxDepth + 1; d++)
+        cursor = Path.Combine(cursor, $"d{d}");
+    Directory.CreateDirectory(cursor);
+    var deepScan = ModArtifactDetector.ScanInstallDirectory(deepDir);
+    check(deepScan.ScanIncomplete && deepScan.HasWarnings,
+        "R9 judge R1: ModArtifactDetector marks ScanIncomplete when MaxDepth truncates directory descent");
+
+    // Junction root / ancestor must mark scan incomplete without throwing.
+    if (OperatingSystem.IsWindows())
+    {
+        var linkRoot = Path.Combine(r9Root, "mod-junction");
+        var psi = new System.Diagnostics.ProcessStartInfo("cmd.exe", $"/d /c mklink /J \"{linkRoot}\" \"{moddedDir}\"")
+        { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true };
+        using var proc = System.Diagnostics.Process.Start(psi);
+        proc?.WaitForExit(5000);
+        if (Directory.Exists(linkRoot))
+        {
+            var linkScan = ModArtifactDetector.ScanInstallDirectory(linkRoot);
+            check(linkScan.ScanIncomplete && linkScan.HasWarnings && linkScan.Matches.Count == 0,
+                "R9 ModArtifactDetector rejects reparse-point install root as ScanIncomplete");
+            Directory.Delete(linkRoot);
+        }
+    }
+
+    // 4) GamepadActionTranslator: deadzone, repeat timing, edge trigger, and neutral-return latch.
+    var fakeTime = new R9FakeTimeProvider();
+    var translator = new GamepadActionTranslator(fakeTime);
+    check(translator.Update(new GamepadSnapshot(true, GamepadButtons.None, 0.3f, -0.4f)).Count == 0,
+        "R9 GamepadActionTranslator ignores stick input inside 0.5 deadzone");
+    var down1 = translator.Update(new GamepadSnapshot(true, GamepadButtons.None, 0f, -0.8f));
+    check(down1.Count == 1 && down1[0] == GamepadAction.Down, "R9 GamepadActionTranslator emits initial direction immediately");
+    fakeTime.Advance(TimeSpan.FromMilliseconds(300));
+    check(translator.Update(new GamepadSnapshot(true, GamepadButtons.None, 0f, -0.8f)).Count == 0,
+        "R9 GamepadActionTranslator holds before 400ms initial repeat delay");
+    fakeTime.Advance(TimeSpan.FromMilliseconds(120));
+    var downRepeat1 = translator.Update(new GamepadSnapshot(true, GamepadButtons.None, 0f, -0.8f));
+    check(downRepeat1.Count == 1 && downRepeat1[0] == GamepadAction.Down, "R9 GamepadActionTranslator repeats after 400ms");
+    fakeTime.Advance(TimeSpan.FromMilliseconds(120));
+    var downRepeat2 = translator.Update(new GamepadSnapshot(true, GamepadButtons.None, 0f, -0.8f));
+    check(downRepeat2.Count == 1 && downRepeat2[0] == GamepadAction.Down, "R9 GamepadActionTranslator repeats every 120ms");
+
+    var edgeA1 = translator.Update(new GamepadSnapshot(true, GamepadButtons.A | GamepadButtons.RightShoulder, 0f, 0f));
+    var edgeA2 = translator.Update(new GamepadSnapshot(true, GamepadButtons.A | GamepadButtons.RightShoulder, 0f, 0f));
+    check(edgeA1.Contains(GamepadAction.Confirm) && edgeA1.Contains(GamepadAction.NextTab) && edgeA2.Count == 0,
+        "R9 GamepadActionTranslator edge-triggers A and RightShoulder");
+
+    translator.Reset(requireNeutral: true);
+    check(translator.Update(new GamepadSnapshot(true, GamepadButtons.A, 0f, 0f)).Count == 0,
+        "R9 GamepadActionTranslator neutral latch suppresses held button after focus loss");
+    check(translator.Update(new GamepadSnapshot(true, GamepadButtons.None, 0f, 0f)).Count == 0,
+        "R9 GamepadActionTranslator clears neutral latch once inputs return to neutral");
+    var afterNeutral = translator.Update(new GamepadSnapshot(true, GamepadButtons.B, 0f, 0f));
+    check(afterNeutral.Count == 1 && afterNeutral[0] == GamepadAction.Cancel,
+        "R9 GamepadActionTranslator accepts new press after neutral return");
+
+    // 5) AppSemVer, ValidateReleaseUrl, legacy AppSettings defaults, and AppUpdateService HTTP behavior.
+    check(AppSemVer.TryParse("v0.1.2", out var v012) && AppSemVer.TryParse("0.1.3+meta", out var v013) && v012.CompareTo(v013) < 0,
+        "R9 AppSemVer parses leading v and compares patch versions");
+    check(AppSemVer.TryParse("1.0.0-alpha.2", out var a2) && AppSemVer.TryParse("1.0.0-alpha.10", out var a10)
+        && AppSemVer.TryParse("1.0.0-beta", out var b1) && AppSemVer.TryParse("1.0.0+abc", out var s1) && AppSemVer.TryParse("1.0.0+xyz", out var s2)
+        && a2.CompareTo(a10) < 0 && a10.CompareTo(b1) < 0 && b1.CompareTo(s1) < 0 && s1.CompareTo(s2) == 0,
+        "R9 AppSemVer enforces SemVer 2.0 numeric prerelease ordering and build-metadata equality");
+    check(AppSemVer.TryParse("v2147483648.0.0", out var hugeVer) && AppSemVer.TryParse("v0.1.2", out var smallVer) && hugeVer.CompareTo(smallVer) > 0,
+        "R9 judge R2: AppSemVer compares >Int32.MaxValue core numeric identifiers without overflow");
+    check(!AppSemVer.TryParse("01.0.0", out _) && !AppSemVer.TryParse("vv1.2.3", out _) && !AppSemVer.TryParse("1.2", out _)
+        && !AppSemVer.TryParse("v2.0.0+", out _) && !AppSemVer.TryParse("v2.0.0+a..b", out _) && !AppSemVer.TryParse("v2.0.0+a_b", out _),
+        "R9 AppSemVer rejects malformed versions and invalid build metadata");
+
+    check(AppUpdateService.ValidateReleaseUrl("https://github.com/phillui-37/dlsite-client/releases/tag/v0.2.0")
+        == "https://github.com/phillui-37/dlsite-client/releases/tag/v0.2.0",
+        "R9 ValidateReleaseUrl accepts canonical GitHub release tag URL");
+    check(AppUpdateService.ValidateReleaseUrl("http://github.com/phillui-37/dlsite-client/releases/tag/v0.2.0") == AppUpdateService.CanonicalReleasesUrl
+        && AppUpdateService.ValidateReleaseUrl("https://github.com.evil.com/phillui-37/dlsite-client/releases/tag/v0.2.0") == AppUpdateService.CanonicalReleasesUrl
+        && AppUpdateService.ValidateReleaseUrl("https://user@github.com/phillui-37/dlsite-client/releases/tag/v0.2.0") == AppUpdateService.CanonicalReleasesUrl
+        && AppUpdateService.ValidateReleaseUrl("https://github.com/other/repo/releases/tag/v0.2.0") == AppUpdateService.CanonicalReleasesUrl
+        && AppUpdateService.ValidateReleaseUrl("https://github.com/phillui-37/dlsite-client/releases/tag/../../evil") == AppUpdateService.CanonicalReleasesUrl,
+        "R9 ValidateReleaseUrl rejects non-HTTPS, spoofing hosts, UserInfo, wrong repos, and traversal");
+
+    var legacySettings = JsonSerializer.Deserialize("""{"UiLocale":"ja"}""", AppJsonContext.Default.AppSettings);
+    check(legacySettings is not null && legacySettings.CheckAppUpdates && !legacySettings.EnableDirectGamepad,
+        "R9 legacy AppSettings JSON defaults CheckAppUpdates=true and EnableDirectGamepad=false");
+
+    var ghStatus = HttpStatusCode.OK;
+    var ghBody = """{"tag_name":"v0.2.0","html_url":"https://github.com/phillui-37/dlsite-client/releases/tag/v0.2.0","name":"v0.2.0","draft":false,"prerelease":false}""";
+    Uri? ghRedirect = null;
+    string? ghSeenCookie = null;
+    string? ghSeenClientName = null;
+    var ghHttpFactory = new R9HttpFactory((name, req, _) =>
+    {
+        ghSeenClientName = name;
+        ghSeenCookie = req.Headers.TryGetValues("Cookie", out var c) ? string.Join(";", c) : null;
+        if (ghRedirect is not null)
+        {
+            var r = new HttpResponseMessage(HttpStatusCode.Found);
+            r.Headers.Location = ghRedirect;
+            ghRedirect = null;
+            return Task.FromResult(r);
+        }
+        return Task.FromResult(new HttpResponseMessage(ghStatus) { Content = new StringContent(ghBody, Encoding.UTF8, "application/json") });
+    });
+    var updateSvc = new AppUpdateService(ghHttpFactory, r9Settings, NullLogger<AppUpdateService>.Instance, currentVersionOverride: "0.1.2")
+    {
+        AllowLoopbackEndpointForTest = true,
+        LatestReleaseEndpointForTest = "http://127.0.0.1:18998/releases/latest"
+    };
+    var up1 = await updateSvc.CheckForUpdatesAsync(manual: false);
+    check(up1.Status == AppUpdateStatus.UpdateAvailable && up1.LatestVersion == "v0.2.0" && updateSvc.ShouldShowBanner
+        && ghSeenClientName == "github-updates" && ghSeenCookie is null,
+        "R9 AppUpdateService detects newer release over dedicated cookie-free github-updates client");
+
+    updateSvc.DismissBanner("v0.2.0");
+    check(!updateSvc.ShouldShowBanner, "R9 AppUpdateService DismissBanner hides banner for dismissed tag");
+    await updateSvc.CheckForUpdatesAsync(manual: true);
+    check(!updateSvc.ShouldShowBanner, "R9 AppUpdateService keeps dismissed banner hidden on repeat check of same tag");
+
+    ghBody = """{"tag_name":"v0.3.0","html_url":"https://github.com/phillui-37/dlsite-client/releases/tag/v0.3.0","draft":false,"prerelease":true}""";
+    var preRes = await updateSvc.CheckForUpdatesAsync(manual: true);
+    check(preRes.Status == AppUpdateStatus.UpToDate, "R9 AppUpdateService ignores prerelease flag");
+
+    ghBody = """{"tag_name":"v2.0.0-rc.1","html_url":"https://github.com/phillui-37/dlsite-client/releases/tag/v2.0.0-rc.1","draft":false,"prerelease":false}""";
+    var preTagRes = await updateSvc.CheckForUpdatesAsync(manual: true);
+    check(preTagRes.Status == AppUpdateStatus.UpToDate, "R9 judge R1: AppUpdateService ignores prerelease SemVer tag even when prerelease flag is false");
+
+    // Stalled body stream must time out under FetchTimeoutForTest instead of wedging shared check forever.
+    var stallFactory = new R9HttpFactory((_, _, _) =>
+    {
+        var resp = new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StreamContent(new R9StallingStream())
+        };
+        return Task.FromResult(resp);
+    });
+    var stallSvc = new AppUpdateService(stallFactory, r9Settings, NullLogger<AppUpdateService>.Instance, currentVersionOverride: "0.1.2")
+    {
+        AllowLoopbackEndpointForTest = true,
+        LatestReleaseEndpointForTest = "http://127.0.0.1:18998/releases/latest",
+        FetchTimeoutForTest = TimeSpan.FromMilliseconds(150)
+    };
+    var stallSw = System.Diagnostics.Stopwatch.StartNew();
+    var stallRes = await stallSvc.CheckForUpdatesAsync(manual: true);
+    stallSw.Stop();
+    check(stallRes.Status == AppUpdateStatus.Unavailable && stallSw.ElapsedMilliseconds < 4000,
+        "R9 judge R1: AppUpdateService enforces overall deadline across stalled response body reads");
+
+    ghStatus = HttpStatusCode.Forbidden;
+    var rlRes = await updateSvc.CheckForUpdatesAsync(manual: true);
+    check(rlRes.Status == AppUpdateStatus.RateLimited, "R9 AppUpdateService reports HTTP 403 as RateLimited");
+
+    ghStatus = HttpStatusCode.OK;
+    ghRedirect = new Uri("https://evil.example/redirect");
+    var redirRes = await updateSvc.CheckForUpdatesAsync(manual: true);
+    check(redirRes.Status == AppUpdateStatus.Unavailable, "R9 AppUpdateService rejects off-origin redirects");
+
+    ghBody = "{\"tag_name\":\"v0.4.0\",\"body\":\"" + new string('x', 300 * 1024) + "\"}";
+    var bigGhRes = await updateSvc.CheckForUpdatesAsync(manual: true);
+    check(bigGhRes.Status == AppUpdateStatus.Unavailable, "R9 AppUpdateService rejects >256 KiB release responses");
+
+    // Passive opt-out skips network and suppresses publish.
+    r9Settings.Update(s => s.CheckAppUpdates = false);
+    var optOutSvc = new AppUpdateService(ghHttpFactory, r9Settings, NullLogger<AppUpdateService>.Instance, currentVersionOverride: "0.1.2")
+    {
+        AllowLoopbackEndpointForTest = true,
+        LatestReleaseEndpointForTest = "http://127.0.0.1:18998/releases/latest"
+    };
+    ghBody = """{"tag_name":"v0.9.0","html_url":"https://github.com/phillui-37/dlsite-client/releases/tag/v0.9.0","draft":false,"prerelease":false}""";
+    var optOutRes = await optOutSvc.CheckForUpdatesAsync(manual: false);
+    check(optOutRes.Status == AppUpdateStatus.UpToDate && !optOutSvc.ShouldShowBanner,
+        "R9 AppUpdateService skips passive check when CheckAppUpdates is false");
+    r9Settings.Update(s => s.CheckAppUpdates = true);
+
+    // Judge R7: check A's Changed callback starts gated check B; A's finally must NOT clear B's in-flight slot,
+    // and passive+manual coalescing must mark _passiveCompleted so a subsequent passive check does not refetch.
+    var reentrantHits = 0;
+    var gateB = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var reentrantFactory = new R9HttpFactory(async (_, _, ct) =>
+    {
+        var hit = Interlocked.Increment(ref reentrantHits);
+        if (hit == 2) await gateB.Task.WaitAsync(ct);
+        var tag = hit == 1 ? "v0.5.0" : "v0.6.0";
+        return new HttpResponseMessage(HttpStatusCode.OK)
+        { Content = new StringContent($"{{\"tag_name\":\"{tag}\",\"html_url\":\"https://github.com/phillui-37/dlsite-client/releases/tag/{tag}\",\"draft\":false,\"prerelease\":false}}", Encoding.UTF8, "application/json") };
+    });
+    var reentrantSvc = new AppUpdateService(reentrantFactory, r9Settings, NullLogger<AppUpdateService>.Instance, currentVersionOverride: "0.1.2")
+    {
+        AllowLoopbackEndpointForTest = true,
+        LatestReleaseEndpointForTest = "http://127.0.0.1:18998/releases/latest"
+    };
+    Task<AppUpdateInfo>? checkB = null;
+    reentrantSvc.Changed += () =>
+    {
+        if (checkB is null)
+            checkB = reentrantSvc.CheckForUpdatesAsync(manual: true);
+    };
+    var checkA = await reentrantSvc.CheckForUpdatesAsync(manual: true);
+    // While checkB is still held open on gateB, a third manual caller must join checkB (no 3rd HTTP request).
+    var checkC = reentrantSvc.CheckForUpdatesAsync(manual: true);
+    gateB.SetResult(true);
+    var resB = await checkB!;
+    var resC = await checkC;
+    check(checkA.LatestVersion == "v0.5.0" && resB.LatestVersion == "v0.6.0" && resC.LatestVersion == "v0.6.0" && reentrantHits == 2,
+        "R9 judge R7: re-entrant check started from Changed keeps its own in-flight slot and coalesces concurrent callers");
+
+    var coalesceHits = 0;
+    var coalesceGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var coalesceFactory = new R9HttpFactory(async (_, _, ct) =>
+    {
+        Interlocked.Increment(ref coalesceHits);
+        await coalesceGate.Task.WaitAsync(ct);
+        return new HttpResponseMessage(HttpStatusCode.OK)
+        { Content = new StringContent("""{"tag_name":"v0.1.2","html_url":"https://github.com/phillui-37/dlsite-client/releases/tag/v0.1.2","draft":false,"prerelease":false}""", Encoding.UTF8, "application/json") };
+    });
+    var coalesceSvc = new AppUpdateService(coalesceFactory, r9Settings, NullLogger<AppUpdateService>.Instance, currentVersionOverride: "0.1.2")
+    {
+        AllowLoopbackEndpointForTest = true,
+        LatestReleaseEndpointForTest = "http://127.0.0.1:18998/releases/latest"
+    };
+    var pTask = coalesceSvc.CheckForUpdatesAsync(manual: false);
+    var mTask = coalesceSvc.CheckForUpdatesAsync(manual: true);
+    coalesceGate.SetResult(true);
+    await Task.WhenAll(pTask, mTask);
+    await coalesceSvc.CheckForUpdatesAsync(manual: false);
+    check(coalesceHits == 1, "R9 judge R7: passive check joined by manual check marks passive completion and does not re-fetch");
+
+    var revCoalesceHits = 0;
+    var revCoalesceGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var revCoalesceFactory = new R9HttpFactory(async (_, _, ct) =>
+    {
+        Interlocked.Increment(ref revCoalesceHits);
+        await revCoalesceGate.Task.WaitAsync(ct);
+        return new HttpResponseMessage(HttpStatusCode.OK)
+        { Content = new StringContent("""{"tag_name":"v0.1.2","html_url":"https://github.com/phillui-37/dlsite-client/releases/tag/v0.1.2","draft":false,"prerelease":false}""", Encoding.UTF8, "application/json") };
+    });
+    var revCoalesceSvc = new AppUpdateService(revCoalesceFactory, r9Settings, NullLogger<AppUpdateService>.Instance, currentVersionOverride: "0.1.2")
+    {
+        AllowLoopbackEndpointForTest = true,
+        LatestReleaseEndpointForTest = "http://127.0.0.1:18998/releases/latest"
+    };
+    var mFirst = revCoalesceSvc.CheckForUpdatesAsync(manual: true);
+    var pJoin = revCoalesceSvc.CheckForUpdatesAsync(manual: false);
+    revCoalesceGate.SetResult(true);
+    await Task.WhenAll(mFirst, pJoin);
+    await revCoalesceSvc.CheckForUpdatesAsync(manual: false);
+    check(revCoalesceHits == 1, "R9 judge R8: manual check joined by passive check marks passive completion and does not re-fetch");
+}
+
 sealed class R8DelegateHandler(Func<HttpRequestMessage, HttpResponseMessage> handler) : HttpMessageHandler
 {
     protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
@@ -3775,4 +4235,41 @@ sealed class ForbiddenSteamEnvironment : ISteamEnvironment
     public bool IsSteamRunning() => throw new InvalidOperationException("Host Steam process detection forbidden in tests.");
     public IReadOnlyList<string> DiscoverUserdataRoots() => throw new InvalidOperationException("Host Steam discovery forbidden in tests.");
     public string? ResolveClientExecutablePath() => throw new InvalidOperationException("Host executable discovery forbidden in tests.");
+}
+
+sealed class R9FakeTimeProvider : TimeProvider
+{
+    private long _ticks;
+    public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+    public override long GetTimestamp() => _ticks;
+    public void Advance(TimeSpan delta) => _ticks += delta.Ticks;
+}
+
+sealed class R9HttpFactory(Func<string, HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> handler) : IHttpClientFactory
+{
+    public HttpClient CreateClient(string name) => new(new Inner(name, handler));
+    private sealed class Inner(string name, Func<string, HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> handler) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            handler(name, request, cancellationToken);
+    }
+}
+
+sealed class R9StallingStream : Stream
+{
+    public override bool CanRead => true;
+    public override bool CanSeek => false;
+    public override bool CanWrite => false;
+    public override long Length => throw new NotSupportedException();
+    public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+    public override void Flush() { }
+    public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+    public override void SetLength(long value) => throw new NotSupportedException();
+    public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken).ConfigureAwait(false);
+        return 0;
+    }
 }

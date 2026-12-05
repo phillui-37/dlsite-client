@@ -179,6 +179,10 @@ let internal viewWithNavigation (navigationFlush: NavigationFlush ref) =
         let proxyMode = ctx.useState s0.ProxyMode
         let proxyUrl = ctx.useState (if isNull s0.ProxyUrl then "" else s0.ProxyUrl)
         let protonPath = ctx.useState (if isNull s0.ProtonPath then "" else s0.ProtonPath)
+        let directGamepad = ctx.useState s0.EnableDirectGamepad
+        let checkAppUpdates = ctx.useState s0.CheckAppUpdates
+        let updateCheckBusy = ctx.useState false
+        let updateCheckInfo = ctx.useState (Option.ofObj svc.AppUpdates.LatestResult)
         let lePath = ctx.useState (Option.ofObj s0.LocaleEmulatorPath |> Option.defaultValue "")
         let leError = ctx.useState ""
         let audioPath = ctx.useState (Option.ofObj s0.AudioPlayerPath |> Option.defaultValue "")
@@ -1301,8 +1305,119 @@ let internal viewWithNavigation (navigationFlush: NavigationFlush ref) =
                 ]
             ]
 
+        let inputCard =
+            sectionCard "settings.input" [
+                CheckBox.create [
+                    CheckBox.name "settings-direct-gamepad"
+                    CheckBox.content (t "settings.directGamepad")
+                    CheckBox.isChecked directGamepad.Current
+                    CheckBox.onIsCheckedChanged (fun e ->
+                        match e.Source with
+                        | :? CheckBox as cb ->
+                            let enabled = cb.IsChecked = Nullable true
+                            if enabled <> directGamepad.Current then
+                                directGamepad.Set enabled
+                                persist (fun st -> st.EnableDirectGamepad <- enabled)
+                        | _ -> ())
+                ] :> IView
+                TextBlock.create [
+                    TextBlock.text (t "settings.directGamepadHint")
+                    TextBlock.foreground colorOnSurfaceVariant
+                    TextBlock.fontSize 12.0
+                    TextBlock.textWrapping TextWrapping.Wrap
+                ] :> IView
+            ]
+
+        let formatUpdateStatus (info: DlsiteClient.Core.Models.AppUpdateInfo) =
+            match info.Status with
+            | DlsiteClient.Core.Models.AppUpdateStatus.UpdateAvailable ->
+                let latest = if String.IsNullOrWhiteSpace info.LatestVersion then "" else info.LatestVersion
+                fmt2 (t "appUpdate.available") latest info.CurrentVersion
+            | DlsiteClient.Core.Models.AppUpdateStatus.UpToDate ->
+                fmt1 (t "appUpdate.upToDate") info.CurrentVersion
+            | DlsiteClient.Core.Models.AppUpdateStatus.RateLimited ->
+                t "appUpdate.rateLimited"
+            | _ ->
+                t "appUpdate.unavailable"
+
+        let appUpdateCard =
+            let releaseUrl =
+                match updateCheckInfo.Current with
+                | Some info when info.Status = DlsiteClient.Core.Models.AppUpdateStatus.UpdateAvailable && not (String.IsNullOrWhiteSpace info.ReleaseUrl) ->
+                    Some info.ReleaseUrl
+                | _ -> None
+            let statusText =
+                if updateCheckBusy.Current then t "settings.checkingUpdates"
+                else
+                    match updateCheckInfo.Current with
+                    | Some info -> formatUpdateStatus info
+                    | None -> ""
+            sectionCard "settings.appUpdates" [
+                settingRow "settings.currentVersion" (
+                    TextBlock.create [
+                        TextBlock.name "settings-app-version"
+                        TextBlock.text ("v" + svc.AppUpdates.CurrentVersion)
+                        TextBlock.verticalAlignment VerticalAlignment.Center
+                    ] :> IView)
+                CheckBox.create [
+                    CheckBox.name "settings-check-app-updates"
+                    CheckBox.content (t "settings.checkAppUpdates")
+                    CheckBox.isChecked checkAppUpdates.Current
+                    CheckBox.onIsCheckedChanged (fun e ->
+                        match e.Source with
+                        | :? CheckBox as cb ->
+                            let enabled = cb.IsChecked = Nullable true
+                            if enabled <> checkAppUpdates.Current then
+                                checkAppUpdates.Set enabled
+                                persist (fun st -> st.CheckAppUpdates <- enabled)
+                        | _ -> ())
+                ] :> IView
+                WrapPanel.create [
+                    WrapPanel.classes [ "actions" ]
+                    WrapPanel.children [
+                        Button.create [
+                            Button.name "settings-check-updates-now"
+                            Button.content (if updateCheckBusy.Current then t "settings.checkingUpdates" else t "settings.checkUpdatesNow")
+                            Button.isEnabled (not updateCheckBusy.Current)
+                            Button.onClick (fun _ ->
+                                if not updateCheckBusy.Current then
+                                    updateCheckBusy.Set true
+                                    runPoolAsync
+                                        (fun () -> svc.AppUpdates.CheckForUpdatesAsync(true))
+                                        (fun info ->
+                                            if not isDisposed.Value then
+                                                updateCheckInfo.Set (Some info)
+                                                updateCheckBusy.Set false)
+                                        (fun _ ->
+                                            if not isDisposed.Value then
+                                                updateCheckInfo.Set (Some (DlsiteClient.Core.Models.AppUpdateInfo(DlsiteClient.Core.Models.AppUpdateStatus.Unavailable, svc.AppUpdates.CurrentVersion, null, null, null, null)))
+                                                updateCheckBusy.Set false))
+                        ] :> IView
+                        match releaseUrl with
+                        | Some _ ->
+                            Button.create [
+                                Button.name "settings-open-release"
+                                Button.content (t "appUpdate.openRelease")
+                                Button.onClick (fun _ ->
+                                    let targetUrl =
+                                        match updateCheckInfo.Current with
+                                        | Some info when not (String.IsNullOrWhiteSpace info.ReleaseUrl) -> info.ReleaseUrl
+                                        | _ -> DlsiteClient.Core.Services.AppUpdateService.CanonicalReleasesUrl
+                                    svc.Shell.OpenUrl targetUrl)
+                            ] |> View.withKey "settings-open-release" :> IView
+                        | None -> ()
+                    ]
+                ] :> IView
+                TextBlock.create [
+                    TextBlock.name "settings-app-update-status"
+                    TextBlock.text statusText
+                    TextBlock.isVisible (statusText <> "")
+                    TextBlock.textWrapping TextWrapping.Wrap
+                ] :> IView
+            ]
+
         let pageCards : IView list =
-            [ accountCard; environmentCard; localImportCard; downloadCard; backupCard; loggingCard; externalOpenCard ] @ linuxCard @ windowsCard
+            [ accountCard; environmentCard; localImportCard; downloadCard; backupCard; loggingCard; externalOpenCard; inputCard; appUpdateCard ] @ linuxCard @ windowsCard
 
         ScrollViewer.create [
             ScrollViewer.background Paper

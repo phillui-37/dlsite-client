@@ -1,5 +1,17 @@
 namespace DlsiteClient.Platform;
 
+[Flags]
+public enum GamepadButtons { None = 0, Up = 1 << 0, Down = 1 << 1, Left = 1 << 2, Right = 1 << 3, A = 1 << 4, B = 1 << 5, LeftShoulder = 1 << 6, RightShoulder = 1 << 7 }
+
+public readonly record struct GamepadSnapshot(bool Connected, GamepadButtons Buttons, float LeftStickX, float LeftStickY);
+
+public enum GamepadAction { Up, Down, Left, Right, Confirm, Cancel, PrevTab, NextTab }
+
+public interface IGamepadSource : IDisposable
+{
+    bool TryPoll(out GamepadSnapshot snapshot);
+}
+
 public interface ICredentialStore
 {
     Task SaveAsync(string key, string value, CancellationToken ct = default);

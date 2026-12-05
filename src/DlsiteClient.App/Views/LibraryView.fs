@@ -16,6 +16,7 @@ open DlsiteClient.Core.Models
 open DlsiteClient.Core.Services
 open DlsiteClient.App.Localization
 open DlsiteClient.App.Dialogs
+open DlsiteClient.App.UpdatePreflight
 open DlsiteClient.App.Services
 open DlsiteClient.App.Fmt
 open DlsiteClient.App.ThumbCache
@@ -459,8 +460,11 @@ let private viewCore (sharedState: LibraryViewState option) (navigationFlush: Na
         let enqueue isUpdate =
             let items = selectedWorks ()
             if items.Length > 0 then
-                svc.Downloads.Enqueue(items, isUpdate)
-                onGoDownloads ()
+                if isUpdate then
+                    enqueueUpdateWithConflictCheck svc None items (fun () -> active.Value) onGoDownloads
+                else
+                    svc.Downloads.Enqueue(items, false)
+                    onGoDownloads ()
 
         let confirmUninstall (source: obj option) =
             if state.Selected.IsEmpty then ()
@@ -601,8 +605,7 @@ let private viewCore (sharedState: LibraryViewState option) (navigationFlush: Na
                                   Button.content (t "library.action.update")
                                   Button.padding (8.0, 2.0)
                                   Button.onClick (fun _ ->
-                                      svc.Downloads.Enqueue([ w ], true)
-                                      onGoDownloads ())
+                                      enqueueUpdateWithConflictCheck svc None [ w ] (fun () -> active.Value) onGoDownloads)
                               ]
                               :> IView)
                       else
@@ -642,8 +645,7 @@ let private viewCore (sharedState: LibraryViewState option) (navigationFlush: Na
                 Button.content (t "library.action.update")
                 Button.horizontalAlignment HorizontalAlignment.Left
                 Button.onClick (fun _ ->
-                    svc.Downloads.Enqueue([ w ], true)
-                    onGoDownloads ())
+                    enqueueUpdateWithConflictCheck svc None [ w ] (fun () -> active.Value) onGoDownloads)
             ] :> IView
 
         let gridCard (w: WorkItem) : IView =
@@ -1544,8 +1546,7 @@ let private viewCore (sharedState: LibraryViewState option) (navigationFlush: Na
                           Button.onClick (fun _ ->
                               let items = queryWorks () |> List.filter (fun w -> w.HasUpdate)
                               if items.Length > 0 then
-                                  svc.Downloads.Enqueue(items, true)
-                                  onGoDownloads ())
+                                  enqueueUpdateWithConflictCheck svc None items (fun () -> active.Value) onGoDownloads)
                       ]
                       TextBox.create [ TextBox.minHeight 40.0; TextBox.watermark (t "library.search"); TextBox.text state.Search; TextBox.onTextChanged (fun value -> if value <> state.Search then updateState (fun s -> s.Search <- value; s.Page <- 0)) ]
                   ]

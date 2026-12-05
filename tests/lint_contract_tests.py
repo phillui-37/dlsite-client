@@ -150,6 +150,8 @@ class LintAndArchitectureContracts(unittest.TestCase):
         banned = re.compile(r"\.GetResult\s*\(|\.Wait\s*\(|\bThread\.Sleep\b")
         targets = list((APP_SRC / "Views").rglob("*.fs")) + [
             APP_SRC / "Dialogs.fs",
+            APP_SRC / "UpdatePreflight.fs",
+            APP_SRC / "GamepadNavigation.fs",
             APP_SRC / "OAuthLogin.fs",
             APP_SRC / "ThumbCache.fs",
         ]
@@ -210,7 +212,7 @@ class LintAndArchitectureContracts(unittest.TestCase):
             re.compile(r'\b(?:t|tf)\s+"([a-zA-Z0-9_.-]+)"'),
             re.compile(r'\b(?:sectionCard|settingRow|cardTitle|metaRow)\s+"([a-zA-Z0-9_.-]+)"'),
             re.compile(r'\btab\s+Page\.\w+\s+"([a-zA-Z0-9_.-]+)"'),
-            re.compile(r'"((?:app|nav|auth|library|detail|downloads|launcher|settings|common|rating)\.[a-zA-Z0-9_.-]+)"'),
+            re.compile(r'"((?:app|nav|auth|library|detail|downloads|launcher|settings|common|rating|update|appUpdate)\.[a-zA-Z0-9_.-]+)"'),
         ]
         # Exclude code-level error identifiers (not locale keys) and format prefixes.
         ignore = {
@@ -294,8 +296,50 @@ class LintAndArchitectureContracts(unittest.TestCase):
             "typeof(List<ProductDetailDto>)",
             "typeof(WorkTypeResponseDto)",
             "typeof(BackupMetadata)",
+            "typeof(GitHubReleaseDto)",
         ):
             self.assertIn(expected, ctx, f"AppJsonContext missing [JsonSerializable({expected})]")
+
+    def test_packaging_icon_and_msi_discoverability_contracts(self):
+        """ADR-035: Real app icon assets and MSI ARP discoverability properties must stay wired."""
+        import struct
+
+        ico_path = ROOT / "packaging" / "assets" / "dlsite-client.ico"
+        png_path = ROOT / "packaging" / "assets" / "dlsite-client.png"
+        self.assertTrue(ico_path.is_file(), "Missing packaging/assets/dlsite-client.ico")
+        self.assertTrue(png_path.is_file(), "Missing packaging/assets/dlsite-client.png")
+
+        ico = ico_path.read_bytes()
+        reserved, ico_type, count = struct.unpack("<HHH", ico[:6])
+        self.assertEqual((0, 1), (reserved, ico_type))
+        self.assertGreaterEqual(count, 4)
+        dims = [(ico[6 + i * 16], ico[6 + i * 16 + 1]) for i in range(count)]
+        self.assertIn((0, 0), dims, "ICO must contain a 256x256 frame (0x00)")
+
+        png = png_path.read_bytes()
+        self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+        w, h = struct.unpack(">II", png[16:24])
+        self.assertEqual((256, 256), (w, h))
+
+        wxs = (ROOT / "packaging" / "windows" / "Product.wxs").read_text(encoding="utf-8")
+        self.assertIn('Manufacturer="Phil Lui"', wxs)
+        self.assertIn('Id="AppIcon.ico"', wxs)
+        self.assertIn('Id="ARPPRODUCTICON" Value="AppIcon.ico"', wxs)
+        self.assertIn('Id="ARPNOMODIFY" Value="1"', wxs)
+        self.assertIn('Id="ARPURLINFOABOUT"', wxs)
+        self.assertGreaterEqual(wxs.count('Icon="AppIcon.ico"'), 2)
+
+        fsproj = (APP_SRC / "DlsiteClient.App.fsproj").read_text(encoding="utf-8")
+        self.assertIn("<ApplicationIcon>", fsproj)
+        self.assertIn("dlsite-client.ico", fsproj)
+
+        appimage = (ROOT / "scripts" / "publish-appimage.sh").read_text(encoding="utf-8")
+        self.assertIn('packaging/assets/dlsite-client.png', appimage)
+        self.assertNotIn("1x1 PNG placeholder", appimage)
+
+        test_msi = (ROOT / "scripts" / "test-msi.ps1").read_text(encoding="utf-8")
+        for prop in ("ARPPRODUCTICON", "ARPNOMODIFY", "Manufacturer", "AppIcon.ico"):
+            self.assertIn(prop, test_msi)
 
 
 if __name__ == "__main__":

@@ -46,8 +46,9 @@ Client: Avalonia `WebAuthenticationBroker` (`Avalonia.Controls.WebView` 12.1.x M
 ## Work types / updates
 
 - `GET /home/api/native-app/nest/all/work/types?locale`
-- Content revisions: `POST /maniax/product/revision/ajax`
-- Nest app update: `GET /home/api/native-app/nest/update/info` (client app, not work updates)
+- Content revisions: `POST /{siteId}/product/revision/ajax` (default `siteId = maniax`; form `workno`, `X-Requested-With: XMLHttpRequest`, optional `__DLsite_SID` strictly on approved `*.dlsite.com` origins; soft-fails without session expiry on 401/403/geo-block/unrecognized body)
+- Nest app update: `GET /home/api/native-app/nest/update/info` (Nest upstream client only; unused)
+- Client app passive update check: `GET https://api.github.com/repos/phillui-37/dlsite-client/releases/latest` (dedicated cookie-free `"github-updates"` HTTP client, `Accept: application/vnd.github+json`, no DLsite cookies, strict `github.com/phillui-37/dlsite-client/releases/` link validation)
 
 ## Tags (probe)
 

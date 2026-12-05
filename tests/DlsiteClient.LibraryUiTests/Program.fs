@@ -120,6 +120,16 @@ db.UpsertWorks works
 let library = provider.GetRequiredService<LibraryService>()
 let launcher = provider.GetRequiredService<LauncherService>()
 launcher.add_PlaytimeUpdated(Action(library.RefreshPlaytimeSnapshot))
+type TestGamepad() =
+    let mutable nextSnapshot = GamepadSnapshot(false, GamepadButtons.None, 0.0f, 0.0f)
+    member _.Snapshot with get() = nextSnapshot and set value = nextSnapshot <- value
+    interface IGamepadSource with
+        member _.TryPoll(snapshot) =
+            snapshot <- nextSnapshot
+            nextSnapshot.Connected
+        member _.Dispose() = ()
+
+let testGamepad = new TestGamepad()
 Services.shared <- Some {
     Provider = provider; Auth = provider.GetRequiredService<AuthSession>(); Library = library
     LocalImport = provider.GetRequiredService<LocalImportService>()
@@ -127,6 +137,9 @@ Services.shared <- Some {
     SaveExport = provider.GetRequiredService<SaveExportService>()
     Downloads = provider.GetRequiredService<DownloadQueueService>(); Settings = settings
     Launcher = launcher; MediaOpener = provider.GetRequiredService<MediaOpenerService>(); Paths = paths
+    Revisions = provider.GetRequiredService<RevisionHistoryService>()
+    AppUpdates = provider.GetRequiredService<AppUpdateService>()
+    Gamepad = testGamepad :> IGamepadSource
     SteamShortcuts = SteamShortcutService(LinuxSteamEnvironment(), steamUserdataRootsOverride = [||])
     Protocol = LinuxProtocolHandler(); Startup = LinuxStartupRegistration(); Shell = provider.GetRequiredService<IShell>(); LocalesDir = Path.GetFullPath "locales" }
 let window = Window(Width = 1600., Height = 1000.)
@@ -2596,6 +2609,235 @@ let checkR8Ui () =
         Localization.globalI18n.Load(originalLocale, Path.GetFullPath "locales")
 
 checkR8Ui ()
+
+let checkR9Ui () =
+    let svc = Services.get ()
+    let originalLocale = settings.Current.UiLocale
+    let originalWidth = window.Width
+    let originalHttp = offlineHttpOverride
+    let shell = svc.Shell :?> RecordingShell
+    let t key = Localization.t key
+    let r9Root = Path.Combine(root, "r9-ui")
+    Directory.CreateDirectory r9Root |> ignore
+
+    let fits name =
+        let ctrl = window.GetLogicalDescendants() |> Seq.choose (function :? Control as c when c.Name = name -> Some c | _ -> None) |> Seq.tryHead
+        match ctrl with
+        | Some c -> c.Bounds.Width > 0.0 && c.Bounds.Width <= 960.0
+        | None -> false
+    let exists name =
+        window.GetLogicalDescendants() |> Seq.exists (function :? Control as c -> c.Name = name | _ -> false)
+    let buttonByName name =
+        buttons () |> List.find (fun b -> b.Name = name)
+    let checkBoxByName name =
+        window.GetLogicalDescendants() |> Seq.choose (function :? CheckBox as c when c.Name = name -> Some c | _ -> None) |> Seq.head
+    let textByName name =
+        window.GetLogicalDescendants() |> Seq.choose (function :? TextBlock as tb when tb.Name = name -> Some tb.Text | _ -> None) |> Seq.tryHead |> Option.defaultValue ""
+    let waitConfirmDialog () =
+        let mutable tries = 0
+        while Dialogs.activeConfirmDialog.IsNone && tries < 40 do
+            pump (); tries <- tries + 1
+        match Dialogs.activeConfirmDialog with
+        | Some d -> d
+        | None -> failwith "Expected active confirm dialog"
+    let clickConfirmDialogButton (dlg: Window) (name: string) =
+        let btn = dlg.GetLogicalDescendants() |> Seq.choose (function :? Button as b when b.Name = name -> Some b | _ -> None) |> Seq.head
+        click btn
+    let settle predicate msg =
+        let mutable tries = 0
+        while not (predicate ()) && tries < 50 do
+            pump (); tries <- tries + 1
+        assertUi (predicate ()) msg
+
+    try
+        window.Width <- 960.0
+        for localeCode in [ "ja"; "zh-TW" ] do
+            let label msg = "R9 " + localeCode + " " + msg
+            Localization.globalI18n.Load(localeCode, Path.GetFullPath "locales")
+            settings.Update(fun s -> s.UiLocale <- localeCode; s.CheckAppUpdates <- true; s.EnableDirectGamepad <- false)
+            svc.Revisions.ClearCache()
+
+            // 1) DetailView changelog (collapsed by default, loads revisions, handles empty & unavailable, hidden for local)
+            let cleanInstall = Path.Combine(r9Root, "clean-" + localeCode)
+            Directory.CreateDirectory cleanInstall |> ignore
+            File.WriteAllText(Path.Combine(cleanInstall, "Game.exe"), "bin")
+            let modInstall = Path.Combine(r9Root, "mod-" + localeCode)
+            Directory.CreateDirectory(Path.Combine(modInstall, "BepInEx")) |> ignore
+            File.WriteAllText(Path.Combine(modInstall, "winhttp.dll"), "proxy")
+
+            let revWorkno = if localeCode = "ja" then "RJ990101" else "RJ990201"
+            let cleanWorkno = if localeCode = "ja" then "RJ990102" else "RJ990202"
+            let localWorkno = if localeCode = "ja" then "RJ990103" else "RJ990203"
+            db.UpsertWorks [
+                WorkItem(Workno = revWorkno, WorkName = "Modded Game " + localeCode, MakerName = "Circle", WorkType = "RPG", SiteId = "maniax",
+                         IsDownloaded = true, InstallPath = modInstall, LocalUpdateDate = "2025-01-01", UpdateDate = "2026-06-01")
+                WorkItem(Workno = cleanWorkno, WorkName = "Clean Game " + localeCode, MakerName = "Circle", WorkType = "RPG", SiteId = "maniax",
+                         IsDownloaded = true, InstallPath = cleanInstall, LocalUpdateDate = "2025-01-01", UpdateDate = "2026-06-01")
+                WorkItem(Workno = localWorkno, WorkName = "Local Game " + localeCode, MakerName = "Circle", WorkType = "RPG", SourceKind = WorkSourceKind.Local,
+                         IsDownloaded = true, InstallPath = cleanInstall)
+            ]
+            library.Reload()
+
+            let mutable revResponse = """[{"date":"2026-06-01","version":"1.4","comment":"Added gallery"},{"date":"2026-05-01","comment":"Bug fixes"}]"""
+            let mutable revCode = HttpStatusCode.OK
+            offlineHttpOverride <- fun req ->
+                if req.RequestUri.AbsolutePath.EndsWith("/product/revision/ajax", StringComparison.Ordinal) then
+                    Some (new HttpResponseMessage(revCode, Content = new StringContent(revResponse, System.Text.Encoding.UTF8, "application/json")))
+                else None
+
+            // Local work omits changelog card
+            window.Content <- Views.DetailView.view localWorkno ignore
+            pump ()
+            assertUi (not (exists "detail-changelog-toggle")) (label "Detail omits changelog card for unmanaged local work")
+
+            // Nest work starts collapsed, loads entries on expand, fits 960px
+            window.Content <- Views.DetailView.view revWorkno ignore
+            pump ()
+            assertUi (exists "detail-changelog-toggle" && not (exists "detail-changelog-list"))
+                (label "Detail changelog starts collapsed")
+            click (buttonByName "detail-changelog-toggle")
+            settle (fun () -> exists "detail-changelog-list" && (textOf window).Contains("Added gallery") && (textOf window).Contains("1.4"))
+                (label "Detail changelog loads and formats revision entries off-UI")
+            assertUi (fits "detail-changelog-toggle" && fits "detail-changelog-list")
+                (label "Detail changelog controls fit at 960px")
+
+            // Refresh with empty history -> Empty label; with 500 -> Unavailable label
+            revResponse <- "[]"
+            click (buttonByName "detail-changelog-refresh")
+            settle (fun () -> textByName "detail-changelog-status" = t "detail.changelogEmpty")
+                (label "Detail changelog shows localized empty state")
+            revCode <- HttpStatusCode.InternalServerError
+            click (buttonByName "detail-changelog-refresh")
+            settle (fun () -> textByName "detail-changelog-status" = t "detail.changelogUnavailable")
+                (label "Detail changelog shows localized unavailable state on error")
+
+            // 2) Patch-conflict preflight on DetailView Update: modded work prompts confirm, cancel skips queue, accept enqueues
+            svc.Downloads.PauseForAuth()
+            let wasQueued before = svc.Downloads.UpNext |> Seq.exists (fun j -> j.Workno = before)
+            click (buttonByName "detail-update")
+            let modDlg = waitConfirmDialog ()
+            let modDlgText = textOf modDlg
+            assertUi (modDlg.Title = t "update.conflictTitle" && modDlgText.Contains("BepInEx") && modDlgText.Contains("winhttp.dll"))
+                (label "Detail Update opens mod-conflict confirmation listing BepInEx and winhttp.dll")
+            assertUi (XYFocus.GetNavigationModes(modDlg) = XYFocusNavigationModes.Enabled)
+                (label "Confirm dialog enables XYFocus navigation")
+            clickConfirmDialogButton modDlg "confirm-cancel"
+            pump ()
+            assertUi (not (wasQueued revWorkno)) (label "Cancelling mod-conflict dialog does not enqueue update")
+
+            click (buttonByName "detail-update")
+            let modDlgAccept = waitConfirmDialog ()
+            clickConfirmDialogButton modDlgAccept "confirm-yes"
+            settle (fun () -> wasQueued revWorkno) (label "Confirming mod-conflict dialog enqueues update")
+
+            // Clean installed work queues immediately with no modal dialog
+            window.Content <- Views.DetailView.view cleanWorkno ignore
+            pump ()
+            click (buttonByName "detail-update")
+            settle (fun () -> wasQueued cleanWorkno && Dialogs.activeConfirmDialog.IsNone)
+                (label "Clean install queues update without mod-conflict modal")
+
+            // 3) SettingsView: Input (Direct Gamepad) + App Updates card (version, toggle, manual check, 960px fit)
+            let mockTag = if localeCode = "ja" then "v9.9.1" else "v9.9.2"
+            let mutable ghPayload = "{\"tag_name\":\"" + mockTag + "\",\"html_url\":\"https://github.com/phillui-37/dlsite-client/releases/tag/" + mockTag + "\",\"name\":\"" + mockTag + "\",\"draft\":false,\"prerelease\":false}"
+            offlineHttpOverride <- fun req ->
+                if req.RequestUri.Host.Contains("github.com") then
+                    Some (new HttpResponseMessage(HttpStatusCode.OK, Content = new StringContent(ghPayload, System.Text.Encoding.UTF8, "application/json")))
+                else None
+
+            window.Content <- Views.SettingsView.view ()
+            pump ()
+            assertUi (exists "settings-direct-gamepad" && exists "settings-check-app-updates" && exists "settings-check-updates-now")
+                (label "Settings renders input and app-update controls")
+            assertUi (fits "settings-direct-gamepad" && fits "settings-check-updates-now")
+                (label "Settings R9 controls fit at 960px")
+            let gpCheck = checkBoxByName "settings-direct-gamepad"
+            assertUi (gpCheck.IsChecked = Nullable false) (label "Direct gamepad defaults to disabled")
+            gpCheck.IsChecked <- Nullable true
+            pump ()
+            settle (fun () -> settings.Current.EnableDirectGamepad) (label "Toggling direct gamepad persists immediately")
+            gpCheck.IsChecked <- Nullable false
+            pump ()
+
+            click (buttonByName "settings-check-updates-now")
+            settle (fun () -> exists "settings-open-release" && (textByName "settings-app-update-status").Contains(mockTag))
+                (label "Manual app update check surfaces available release and Open Release button")
+
+            // 4) MainView: App update banner display + dismiss, plus keyboard/gamepad shell navigation
+            let shellHandlers = ref Views.MainView.emptyShellHandlers
+            let navFlush = ref UiAsync.emptyNavigationFlush
+            window.Content <- Views.MainView.viewWithShell navFlush shellHandlers
+            GamepadNavigation.enableXYFocus window
+            use keySub = GamepadNavigation.attachKeyboardShortcuts window (fun () -> shellHandlers.Value.OnBack ()) (fun d -> shellHandlers.Value.OnSwitchTab d)
+            pump ()
+            assertUi (exists "app-update-banner" && exists "app-update-dismiss" && exists "app-update-open")
+                (label "MainView renders dismissible app-update banner when newer release found")
+            // Judge R2: updating from mockTag -> newerTag refreshes banner text and dismisses the new tag
+            let newerTag = if localeCode = "ja" then "v9.9.3" else "v9.9.4"
+            ghPayload <- "{\"tag_name\":\"" + newerTag + "\",\"html_url\":\"https://github.com/phillui-37/dlsite-client/releases/tag/" + newerTag + "\",\"name\":\"" + newerTag + "\",\"draft\":false,\"prerelease\":false}"
+            let refreshTask = svc.AppUpdates.CheckForUpdatesAsync(true)
+            settle (fun () -> refreshTask.IsCompleted && (textByName "app-update-banner-text").Contains(newerTag))
+                (label "MainView banner refreshes text when newer release supersedes existing banner")
+            click (buttonByName "app-update-dismiss")
+            settle (fun () -> not (exists "app-update-banner") && svc.AppUpdates.DismissedVersion = newerTag)
+                (label "Dismissing refreshed banner records newer tag and hides banner")
+
+            // Gamepad NextTab / PrevTab switches Library -> Downloads -> Settings -> Library
+            assertUi (GamepadNavigation.dispatchAction window GamepadAction.NextTab (fun () -> shellHandlers.Value.OnBack ()) (fun d -> shellHandlers.Value.OnSwitchTab d))
+                (label "Gamepad NextTab action switches page")
+            pump ()
+            assertUi ((textOf window).Contains(t "downloads.resumeAll")) (label "Gamepad NextTab moved from Library to Downloads")
+            assertUi (GamepadNavigation.dispatchAction window GamepadAction.NextTab (fun () -> shellHandlers.Value.OnBack ()) (fun d -> shellHandlers.Value.OnSwitchTab d))
+                (label "Gamepad second NextTab switches to Settings")
+            pump ()
+            assertUi (exists "settings-app-version") (label "Gamepad NextTab moved from Downloads to Settings")
+            // Judge R2: Back while focused on a Settings control moves focus explicitly to nav-settings and reports handled
+            let settingsBtn = buttonByName "settings-check-updates-now"
+            settingsBtn.Focus() |> ignore
+            pump ()
+            assertUi (GamepadNavigation.dispatchAction window GamepadAction.Cancel (fun () -> shellHandlers.Value.OnBack ()) (fun d -> shellHandlers.Value.OnSwitchTab d))
+                (label "Gamepad Cancel from Settings content moves focus to nav rail and marks handled")
+            pump ()
+            assertUi (window.FocusManager.GetFocusedElement() |> function :? Control as c -> c.Name = "nav-settings" | _ -> false)
+                (label "Gamepad Cancel focused nav-settings button explicitly")
+            assertUi (GamepadNavigation.dispatchAction window GamepadAction.NextTab (fun () -> shellHandlers.Value.OnBack ()) (fun d -> shellHandlers.Value.OnSwitchTab d))
+                (label "Gamepad third NextTab wraps back to Library")
+            pump ()
+            assertUi (exists "nav-library") (label "Gamepad NextTab wrapped back to Library")
+
+            // Ctrl+PageDown keyboard shortcut switches tabs; Detail Back via Gamepad Cancel / Escape returns to Library
+            let tabKey = KeyEventArgs(RoutedEvent = InputElement.KeyDownEvent, Key = Key.PageDown, KeyModifiers = KeyModifiers.Control, Source = window)
+            window.RaiseEvent(tabKey)
+            pump ()
+            assertUi (tabKey.Handled && (textOf window).Contains(t "downloads.resumeAll"))
+                (label "Ctrl+PageDown switches from Library to Downloads")
+            let tabBack = KeyEventArgs(RoutedEvent = InputElement.KeyDownEvent, Key = Key.PageUp, KeyModifiers = KeyModifiers.Control, Source = window)
+            window.RaiseEvent(tabBack)
+            pump ()
+
+            // Open Detail via deep-link on a non-downloaded work (no launch monitor lease) and return via Gamepad Cancel
+            let navWorkno = if localeCode = "ja" then "RJ990104" else "RJ990204"
+            db.UpsertWorks [
+                WorkItem(Workno = navWorkno, WorkName = "Nav Detail " + localeCode, MakerName = "Circle", WorkType = "RPG", SiteId = "maniax", IsDownloaded = false)
+            ]
+            library.Reload()
+            Services.pendingPlayWorkno <- Some navWorkno
+            window.Content <- Views.MainView.viewWithShell navFlush shellHandlers
+            pump ()
+            assertUi (exists "detail-back") (label "MainView opened Detail page for gamepad Back test")
+            assertUi (GamepadNavigation.dispatchAction window GamepadAction.Cancel (fun () -> shellHandlers.Value.OnBack ()) (fun d -> shellHandlers.Value.OnSwitchTab d))
+                (label "Gamepad Cancel returns from Detail to Library")
+            pump ()
+            assertUi (not (exists "detail-back")) (label "MainView returned from Detail to Library on Cancel")
+            let _ = shell
+            ()
+    finally
+        offlineHttpOverride <- originalHttp
+        window.Width <- originalWidth
+        Localization.globalI18n.Load(originalLocale, Path.GetFullPath "locales")
+        settings.Update(fun s -> s.UiLocale <- originalLocale; s.EnableDirectGamepad <- false; s.CheckAppUpdates <- true)
+
+checkR9Ui ()
 
 Dialogs.setDefaultOwner None
 Dialogs.pickFolderOverride <- None

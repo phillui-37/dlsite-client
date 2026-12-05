@@ -15,4 +15,5 @@ namespace DlsiteClient.Core.Serialization;
 [JsonSerializable(typeof(ProductDetailEnvelopeDto))]
 [JsonSerializable(typeof(List<ProductDetailDto>))]
 [JsonSerializable(typeof(WorkTypeResponseDto))]
+[JsonSerializable(typeof(GitHubReleaseDto))]
 public partial class AppJsonContext : JsonSerializerContext;
