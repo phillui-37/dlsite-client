@@ -11,10 +11,10 @@ $installer = New-Object -ComObject WindowsInstaller.Installer
 $db = $installer.OpenDatabase($package, 0)
 function Get-MsiProperty([string]$prop) {
     $v = $db.OpenView("SELECT ``Value`` FROM ``Property`` WHERE ``Property``='$prop'")
-    $v.Execute()
+    [void]$v.Execute()
     $rec = $v.Fetch()
     $val = if ($rec) { $rec.StringData(1) } else { $null }
-    $v.Close()
+    [void]$v.Close()
     return $val
 }
 $product = Get-MsiProperty 'ProductCode'
@@ -28,9 +28,9 @@ if ($arpIcon -ne 'AppIcon.ico') { throw "Missing or wrong ARPPRODUCTICON: $arpIc
 if ($arpNoModify -ne '1') { throw "Missing or wrong ARPNOMODIFY: $arpNoModify" }
 if ($arpUrl -ne 'https://github.com/phillui-37/dlsite-client') { throw "Unexpected ARPURLINFOABOUT: $arpUrl" }
 $iconView = $db.OpenView("SELECT ``Name`` FROM ``Icon`` WHERE ``Name``='AppIcon.ico'")
-$iconView.Execute()
+[void]$iconView.Execute()
 $iconRec = $iconView.Fetch()
-$iconView.Close()
+[void]$iconView.Close()
 if (-not $iconRec) { throw "Missing AppIcon.ico entry in MSI Icon table" }
 Write-Output "PASS MSI discoverability metadata (Manufacturer, ARPPRODUCTICON, ARPNOMODIFY, Icon)"
 [void][Runtime.InteropServices.Marshal]::ReleaseComObject($db)

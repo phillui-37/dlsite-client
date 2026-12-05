@@ -15,7 +15,7 @@ public sealed class InstallStaging : IDisposable
 
     public InstallStaging(string destination, string recoveryRoot, BackupMetadata? metadata = null)
     {
-        _destination = Path.GetFullPath(destination);
+        _destination = RecoveryPaths.Normalize(destination);
         _metadata = metadata;
         _recoveryRoot = RecoveryPaths.Normalize(recoveryRoot);
         var id = Guid.NewGuid().ToString("N");

@@ -40,7 +40,7 @@ public sealed class LocalImportService
         if ((File.GetAttributes(rootPath) & FileAttributes.ReparsePoint) != 0) throw new ArgumentException(nameof(rootPath));
         var candidates = new List<(string Workno, string Path, int Depth)>();
         var pending = new Queue<(string Path, int Depth)>();
-        pending.Enqueue((Path.TrimEndingDirectorySeparator(Path.GetFullPath(rootPath)), 0));
+        pending.Enqueue((RecoveryPaths.Normalize(rootPath), 0));
         while (pending.Count > 0)
         {
             ct.ThrowIfCancellationRequested();
@@ -172,12 +172,14 @@ public sealed class LocalImportService
 
     private static bool IsSafePathWithoutReparseOrRecovery(string path)
     {
-        var current = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+        var current = RecoveryPaths.Normalize(path);
         while (!string.IsNullOrEmpty(current))
         {
             if (string.Equals(Path.GetFileName(current), ".dlsite-client", StringComparison.OrdinalIgnoreCase))
                 return false;
-            if (Directory.Exists(current) && (File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
+            if (Directory.Exists(current)
+                && (File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0
+                && !RecoveryPaths.IsMacOsSystemRootLink(current))
                 return false;
             current = Directory.GetParent(current)?.FullName ?? "";
         }

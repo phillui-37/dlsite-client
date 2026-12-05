@@ -17,8 +17,17 @@ public sealed class SaveExportService(LibraryService library, ILogger<SaveExport
         var dataHome = linuxDataHomeOverride ?? Environment.GetEnvironmentVariable("XDG_DATA_HOME");
         if (string.IsNullOrWhiteSpace(dataHome) || !Path.IsPathRooted(dataHome))
             dataHome = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".local", "share");
-        var path = Path.Combine(dataHome, "dlsite-client", "compatdata", RecoveryPaths.Hash(Path.GetFullPath(installPath)));
-        return Directory.Exists(path) ? path : null;
+        var compatRoot = Path.Combine(dataHome, "dlsite-client", "compatdata");
+        var full = Path.GetFullPath(installPath);
+        var primary = Path.Combine(compatRoot, RecoveryPaths.Hash(full));
+        if (Directory.Exists(primary)) return primary;
+        var normalized = RecoveryPaths.Normalize(installPath);
+        if (!string.Equals(normalized, full, StringComparison.Ordinal))
+        {
+            var secondary = Path.Combine(compatRoot, RecoveryPaths.Hash(normalized));
+            if (Directory.Exists(secondary)) return secondary;
+        }
+        return null;
     }
 
     public SaveExportResult ExportSaveSnapshot(string workno, string destinationParentDir, CancellationToken ct = default)
@@ -32,7 +41,7 @@ public sealed class SaveExportService(LibraryService library, ILogger<SaveExport
         var stem = Path.Combine(parent, work.Workno + "-saves-" +
             DateTime.UtcNow.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture));
         var temp = Path.Combine(parent, ".tmp-dlsite-saves-" + Guid.NewGuid().ToString("N"));
-        var prefixHint = GetLinuxPrefixHintPath(install);
+        var prefixHint = GetLinuxPrefixHintPath(work.InstallPath ?? install);
         Directory.CreateDirectory(temp);
         try
         {
@@ -95,7 +104,7 @@ public sealed class SaveExportService(LibraryService library, ILogger<SaveExport
         var target = Path.Combine(folder, work.Workno + "-ludusavi.yaml");
         if (!overwrite && Path.Exists(target)) throw new BackupOperationException("saves.fileExists", target);
         var yaml = BuildLudusaviYaml(work, install, out var count);
-        var prefixHint = GetLinuxPrefixHintPath(install);
+        var prefixHint = GetLinuxPrefixHintPath(work.InstallPath ?? install);
         var temp = Path.Combine(folder, ".tmp-dlsite-saves-" + Guid.NewGuid().ToString("N"));
         try
         {
@@ -127,12 +136,29 @@ public sealed class SaveExportService(LibraryService library, ILogger<SaveExport
         return ValidateDirectory(installPath, "saves.installMissing");
     }
 
+    internal static bool IsOrdinalSameOrChild(string parent, string child) =>
+        string.Equals(child, parent, StringComparison.Ordinal)
+        || (parent == "/"
+            ? child.StartsWith("/", StringComparison.Ordinal)
+            : child.StartsWith(parent + "/", StringComparison.Ordinal));
+
     private static string ValidateDestination(string path, string installPath)
     {
         var normalized = ValidateDirectory(path, "saves.invalidDestination");
-        var relative = Path.GetRelativePath(installPath, normalized);
-        if ((!Path.IsPathRooted(relative) && relative != ".."
-                && !relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal))
+        bool isInside;
+        if (OperatingSystem.IsMacOS())
+        {
+            isInside = IsOrdinalSameOrChild(
+                RecoveryTreeCopy.ResolveMacOsLeasePath(installPath, uppercaseWhenCaseInsensitive: false),
+                RecoveryTreeCopy.ResolveMacOsLeasePath(normalized, uppercaseWhenCaseInsensitive: false));
+        }
+        else
+        {
+            var relative = Path.GetRelativePath(installPath, normalized);
+            isInside = !Path.IsPathRooted(relative) && relative != ".."
+                && !relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal);
+        }
+        if (isInside
             || normalized.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
                 .Contains(RecoveryPaths.DirectoryName, StringComparer.OrdinalIgnoreCase))
             throw new BackupOperationException("saves.invalidDestination");

@@ -325,7 +325,12 @@ class LintAndArchitectureContracts(unittest.TestCase):
         self.assertIn('Manufacturer="Phil Lui"', wxs)
         self.assertIn('Id="AppIcon.ico"', wxs)
         self.assertIn('Id="ARPPRODUCTICON" Value="AppIcon.ico"', wxs)
-        self.assertIn('Id="ARPNOMODIFY" Value="1"', wxs)
+        self.assertIn('Id="WixUI_InstallDir"', wxs)
+        self.assertNotIn(
+            'Id="ARPNOMODIFY"',
+            wxs,
+            "WixUI_InstallDir already defines ARPNOMODIFY=1; duplicating triggers WiX error WIX0091",
+        )
         self.assertIn('Id="ARPURLINFOABOUT"', wxs)
         self.assertGreaterEqual(wxs.count('Icon="AppIcon.ico"'), 2)
 
