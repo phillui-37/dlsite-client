@@ -11,6 +11,13 @@ internal static class RecoveryTreeCopy
     {
         source = RecoveryPaths.Normalize(source);
         RecoveryPaths.RejectLinks(source);
+        if (OperatingSystem.IsMacOS())
+        {
+            var (macRoot, resolvedRoot) = OpenMacOsRoot(source);
+            using (macRoot)
+                CopyMacOsDirectory(macRoot, resolvedRoot, destination, beforeOpen, new byte[81920], ct);
+            return;
+        }
         using var root = Open(source, source, directory: true);
         CopyDirectory(root, source, destination, beforeOpen, new byte[81920], ct);
     }
@@ -18,6 +25,11 @@ internal static class RecoveryTreeCopy
     private static void CopyDirectory(SafeFileHandle handle, string source, string destination,
         Action<string>? beforeOpen, byte[] buffer, CancellationToken ct)
     {
+        if (OperatingSystem.IsMacOS())
+        {
+            CopyMacOsDirectory(handle, source, destination, beforeOpen, buffer, ct);
+            return;
+        }
         var directory = OperatingSystem.IsLinux() ? DescriptorPath(handle) : source;
         var entries = new DirectoryInfo(directory).EnumerateFileSystemInfos();
         if (OperatingSystem.IsWindows())
@@ -42,19 +54,60 @@ internal static class RecoveryTreeCopy
             }
             else
             {
-                using var input = new FileStream(child, FileAccess.Read);
-                using var output = new FileStream(target, FileMode.CreateNew, FileAccess.Write);
-                int count;
-                while ((count = input.Read(buffer)) != 0)
-                {
-                    ct.ThrowIfCancellationRequested();
-                    output.Write(buffer, 0, count);
-                }
-                output.Flush();
-                if (OperatingSystem.IsLinux())
-                    File.SetUnixFileMode(output.SafeFileHandle, File.GetUnixFileMode(child));
-                File.SetLastWriteTimeUtc(output.SafeFileHandle, File.GetLastWriteTimeUtc(child));
+                CopyRegularFile(child, target, buffer, ct);
             }
+        }
+    }
+
+    private static void CopyRegularFile(SafeFileHandle child, string target, byte[] buffer, CancellationToken ct)
+    {
+        using var input = new FileStream(child, FileAccess.Read);
+        using var output = new FileStream(target, FileMode.CreateNew, FileAccess.Write);
+        int count;
+        while ((count = input.Read(buffer)) != 0)
+        {
+            ct.ThrowIfCancellationRequested();
+            output.Write(buffer, 0, count);
+        }
+        output.Flush();
+        if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS())
+            File.SetUnixFileMode(output.SafeFileHandle, File.GetUnixFileMode(child));
+        File.SetLastWriteTimeUtc(output.SafeFileHandle, File.GetLastWriteTimeUtc(child));
+    }
+
+    private static void CopyMacOsDirectory(SafeFileHandle handle, string source, string destination,
+        Action<string>? beforeOpen, byte[] buffer, CancellationToken ct)
+    {
+        var added = false;
+        handle.DangerousAddRef(ref added);
+        try
+        {
+            var dirFd = checked((int)handle.DangerousGetHandle().ToInt64());
+            var names = ReadMacOsDirectoryNames(dirFd, source, ct);
+            foreach (var name in names)
+            {
+                ct.ThrowIfCancellationRequested();
+                var expected = Path.Combine(source, name);
+                var target = Path.Combine(destination, name);
+                beforeOpen?.Invoke(expected);
+                var (child, isDirectory) = OpenMacOsAt(dirFd, name, expected);
+                using (child)
+                {
+                    if (isDirectory)
+                    {
+                        Directory.CreateDirectory(target);
+                        CopyMacOsDirectory(child, expected, target, beforeOpen, buffer, ct);
+                    }
+                    else
+                    {
+                        CopyRegularFile(child, target, buffer, ct);
+                    }
+                }
+            }
+        }
+        finally
+        {
+            if (added) handle.DangerousRelease();
         }
     }
 
@@ -101,6 +154,9 @@ internal static class RecoveryTreeCopy
             }
         }
 
+        if (OperatingSystem.IsMacOS())
+            return OpenMacOs(path, expected, directory);
+
         if (!OperatingSystem.IsLinux()) throw new PlatformNotSupportedException();
         var noFollow = LinuxNoFollowFlag(RuntimeInformation.ProcessArchitecture);
         const int closeOnExec = 0x80000, nonBlock = 0x800;
@@ -129,6 +185,202 @@ internal static class RecoveryTreeCopy
             linuxHandle.Dispose();
             throw;
         }
+    }
+
+    private const int MacNonBlock = 0x4;
+    private const int MacNoFollow = 0x100;
+    private const int MacDirectoryFlag = 0x100000;
+    private const int MacCloseOnExec = 0x1000000;
+    private const int MacDupFdCloExec = 67;
+    private const int MacGetPath = 50;
+    private const int MacPcCaseSensitive = 11;
+    private const int MacEnoent = 2;
+    private const int MacMaxPathLen = 1024;
+    private const ushort MacTypeMask = 0xf000;
+    private const ushort MacDirType = 0x4000;
+    private const ushort MacRegType = 0x8000;
+
+    internal static string ResolveMacOsLeasePath(string normalizedPath, bool uppercaseWhenCaseInsensitive = true)
+    {
+        if (!OperatingSystem.IsMacOS()) return normalizedPath;
+        var trailing = new Stack<string>();
+        for (string? current = normalizedPath; !string.IsNullOrEmpty(current);)
+        {
+            var fd = OpenMac(current, MacCloseOnExec | MacNonBlock);
+            if (fd < 0)
+            {
+                if (Marshal.GetLastPInvokeError() != MacEnoent)
+                    throw new BackupOperationException("backup.unsafePath");
+            }
+            else
+            {
+                try
+                {
+                    var caseSensitive = FpathconfMac(fd, MacPcCaseSensitive);
+                    if (caseSensitive < 0)
+                        throw new BackupOperationException("backup.unsafePath");
+                    var buf = new byte[MacMaxPathLen];
+                    if (FcntlMacPath(fd, MacGetPath, buf) != 0)
+                        throw new BackupOperationException("backup.unsafePath");
+                    var nul = Array.IndexOf(buf, (byte)0);
+                    if (nul <= 0)
+                        throw new BackupOperationException("backup.unsafePath");
+                    var resolved = Encoding.UTF8.GetString(buf, 0, nul);
+                    while (trailing.Count > 0)
+                        resolved = Path.Combine(resolved, trailing.Pop());
+                    resolved = Path.TrimEndingDirectorySeparator(resolved).Normalize(NormalizationForm.FormD);
+                    return uppercaseWhenCaseInsensitive && caseSensitive == 0 ? resolved.ToUpperInvariant() : resolved;
+                }
+                finally { CloseMac(fd); }
+            }
+            var parent = Path.GetDirectoryName(current);
+            if (parent is null || parent == current) break;
+            trailing.Push(Path.GetFileName(current));
+            current = parent;
+        }
+        throw new BackupOperationException("backup.unsafePath");
+    }
+
+    private static (SafeFileHandle Handle, string ResolvedPath) OpenMacOsRoot(string expected)
+    {
+        var flags = MacNoFollow | MacCloseOnExec | MacNonBlock | MacDirectoryFlag;
+        var fd = OpenMac(expected, flags);
+        var (handle, isDir, resolved) = WrapAndVerifyMacOsFd(fd, expected, expectedDirectory: true, allowCaseInsensitiveMatch: true);
+        if (!isDir)
+        {
+            handle.Dispose();
+            throw new BackupOperationException("backup.unsafePath");
+        }
+        return (handle, resolved);
+    }
+
+    private static SafeFileHandle OpenMacOs(string path, string expected, bool directory)
+    {
+        var flags = MacNoFollow | MacCloseOnExec | MacNonBlock | (directory ? MacDirectoryFlag : 0);
+        var fd = OpenMac(path, flags);
+        var (handle, isDir, _) = WrapAndVerifyMacOsFd(fd, expected, expectedDirectory: directory, allowCaseInsensitiveMatch: false);
+        if (isDir != directory)
+        {
+            handle.Dispose();
+            throw new BackupOperationException("backup.unsafePath");
+        }
+        return handle;
+    }
+
+    private static (SafeFileHandle Handle, bool IsDirectory) OpenMacOsAt(int dirFd, string name, string expected)
+    {
+        var fd = OpenAtMac(dirFd, name, MacNoFollow | MacCloseOnExec | MacNonBlock);
+        var (handle, isDir, _) = WrapAndVerifyMacOsFd(fd, expected, expectedDirectory: null, allowCaseInsensitiveMatch: false);
+        return (handle, isDir);
+    }
+
+    private static (SafeFileHandle Handle, bool IsDirectory, string ResolvedPath) WrapAndVerifyMacOsFd(
+        int fd, string expected, bool? expectedDirectory, bool allowCaseInsensitiveMatch)
+    {
+        if (fd < 0) throw new BackupOperationException("backup.unsafePath");
+        if (fd == 0)
+        {
+            fd = FcntlMacLong(fd, MacDupFdCloExec, 1);
+            CloseMac(0);
+            if (fd < 0) throw new BackupOperationException("backup.unsafePath");
+        }
+        var macHandle = new SafeFileHandle(new IntPtr(fd), ownsHandle: true);
+        try
+        {
+            var statRc = RuntimeInformation.ProcessArchitecture switch
+            {
+                Architecture.Arm64 => FstatMacArm64(fd, out var sArm) == 0 ? sArm.Mode : -1,
+                Architecture.X64 => FstatMacX64(fd, out var sX64) == 0 ? sX64.Mode : -1,
+                _ => throw new PlatformNotSupportedException(
+                    $"Unsupported macOS architecture for fstat: {RuntimeInformation.ProcessArchitecture}"),
+            };
+            if (statRc < 0) throw new BackupOperationException("backup.unsafePath");
+            var fileType = (ushort)statRc & MacTypeMask;
+            bool isDirectory;
+            if (fileType == MacDirType) isDirectory = true;
+            else if (fileType == MacRegType) isDirectory = false;
+            else throw new BackupOperationException("backup.unsafePath");
+            if (expectedDirectory is { } wantDir && wantDir != isDirectory)
+                throw new BackupOperationException("backup.unsafePath");
+
+            var buf = new byte[MacMaxPathLen];
+            if (FcntlMacPath(fd, MacGetPath, buf) != 0)
+                throw new BackupOperationException("backup.unsafePath");
+            var nul = Array.IndexOf(buf, (byte)0);
+            if (nul <= 0) throw new BackupOperationException("backup.unsafePath");
+            var resolved = Encoding.UTF8.GetString(buf, 0, nul);
+            var canonicalExpected = RecoveryPaths.CanonicalizeMacOsSystemPrefix(expected);
+            if (allowCaseInsensitiveMatch)
+            {
+                var comparer = FpathconfMac(fd, MacPcCaseSensitive) == 0
+                    ? StringComparer.OrdinalIgnoreCase
+                    : RecoveryPaths.Comparer;
+                if (!comparer.Equals(resolved.Normalize(NormalizationForm.FormD),
+                        canonicalExpected.Normalize(NormalizationForm.FormD)))
+                    throw new BackupOperationException("backup.unsafePath");
+            }
+            else if (!RecoveryPaths.Comparer.Equals(resolved, canonicalExpected))
+            {
+                throw new BackupOperationException("backup.unsafePath");
+            }
+            return (macHandle, isDirectory, resolved);
+        }
+        catch
+        {
+            macHandle.Dispose();
+            throw;
+        }
+    }
+
+    private static List<string> ReadMacOsDirectoryNames(int dirFd, string source, CancellationToken ct)
+    {
+        var dupFd = FcntlMacLong(dirFd, MacDupFdCloExec, 1);
+        if (dupFd < 0) throw new BackupOperationException("backup.unsafePath");
+        var dirPtr = RuntimeInformation.ProcessArchitecture switch
+        {
+            Architecture.Arm64 => FdOpenDirMacArm64(dupFd),
+            Architecture.X64 => FdOpenDirMacX64(dupFd),
+            _ => throw new PlatformNotSupportedException(
+                $"Unsupported macOS architecture for fdopendir: {RuntimeInformation.ProcessArchitecture}"),
+        };
+        if (dirPtr == IntPtr.Zero)
+        {
+            CloseMac(dupFd);
+            throw new BackupOperationException("backup.unsafePath");
+        }
+        var names = new List<string>();
+        try
+        {
+            while (true)
+            {
+                ct.ThrowIfCancellationRequested();
+                Marshal.SetLastPInvokeError(0);
+                var entryPtr = RuntimeInformation.ProcessArchitecture == Architecture.Arm64
+                    ? ReadDirMacArm64(dirPtr)
+                    : ReadDirMacX64(dirPtr);
+                if (entryPtr == IntPtr.Zero)
+                {
+                    var err = Marshal.GetLastPInvokeError();
+                    if (err != 0) throw new IOException(source, new Win32Exception(err));
+                    break;
+                }
+                var namlen = (ushort)Marshal.ReadInt16(entryPtr, 18);
+                if (namlen == 0 || namlen > MacMaxPathLen)
+                    throw new BackupOperationException("backup.unsafePath");
+                var raw = new byte[namlen];
+                Marshal.Copy(IntPtr.Add(entryPtr, 21), raw, 0, namlen);
+                var name = Encoding.UTF8.GetString(raw);
+                if (name is "." or "..") continue;
+                if (name.Contains('/') || name.Contains('\0'))
+                    throw new BackupOperationException("backup.unsafePath");
+                names.Add(name);
+            }
+        }
+        finally
+        {
+            _ = CloseDirMac(dirPtr);
+        }
+        return names;
     }
 
     internal static int LinuxNoFollowFlag(Architecture architecture) => architecture switch
@@ -184,6 +436,51 @@ internal static class RecoveryTreeCopy
     [DllImport("libc", EntryPoint = "fcntl")]
     private static extern int DuplicateLinux(int fd, int command, int minimum);
 
+    [StructLayout(LayoutKind.Explicit, Size = 144)]
+    private struct StatMac
+    {
+        [FieldOffset(4)] public ushort Mode;
+    }
+
     [DllImport("libc", EntryPoint = "close")]
     private static extern int CloseLinux(int fd);
+
+    [DllImport("/usr/lib/libSystem.B.dylib", EntryPoint = "open", SetLastError = true)]
+    private static extern int OpenMac([MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags);
+
+    [DllImport("/usr/lib/libSystem.B.dylib", EntryPoint = "openat")]
+    private static extern int OpenAtMac(int dirFd, [MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags);
+
+    [DllImport("/usr/lib/libSystem.B.dylib", EntryPoint = "fdopendir")]
+    private static extern IntPtr FdOpenDirMacArm64(int fd);
+
+    [DllImport("/usr/lib/libSystem.B.dylib", EntryPoint = "fdopendir$INODE64")]
+    private static extern IntPtr FdOpenDirMacX64(int fd);
+
+    [DllImport("/usr/lib/libSystem.B.dylib", EntryPoint = "readdir", SetLastError = true)]
+    private static extern IntPtr ReadDirMacArm64(IntPtr dir);
+
+    [DllImport("/usr/lib/libSystem.B.dylib", EntryPoint = "readdir$INODE64", SetLastError = true)]
+    private static extern IntPtr ReadDirMacX64(IntPtr dir);
+
+    [DllImport("/usr/lib/libSystem.B.dylib", EntryPoint = "closedir")]
+    private static extern int CloseDirMac(IntPtr dir);
+
+    [DllImport("/usr/lib/libSystem.B.dylib", EntryPoint = "fstat")]
+    private static extern int FstatMacArm64(int fd, out StatMac stat);
+
+    [DllImport("/usr/lib/libSystem.B.dylib", EntryPoint = "fstat$INODE64")]
+    private static extern int FstatMacX64(int fd, out StatMac stat);
+
+    [DllImport("/usr/lib/libSystem.B.dylib", EntryPoint = "__fcntl")]
+    private static extern int FcntlMacLong(int fd, int command, nint arg);
+
+    [DllImport("/usr/lib/libSystem.B.dylib", EntryPoint = "__fcntl")]
+    private static extern int FcntlMacPath(int fd, int command, byte[] buffer);
+
+    [DllImport("/usr/lib/libSystem.B.dylib", EntryPoint = "fpathconf")]
+    private static extern nint FpathconfMac(int fd, int name);
+
+    [DllImport("/usr/lib/libSystem.B.dylib", EntryPoint = "close")]
+    private static extern int CloseMac(int fd);
 }

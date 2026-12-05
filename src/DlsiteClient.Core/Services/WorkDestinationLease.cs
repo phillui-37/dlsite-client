@@ -12,6 +12,7 @@ internal static class WorkDestinationLease
     {
         var canonical = RecoveryPaths.Normalize(destination);
         if (OperatingSystem.IsWindows()) canonical = canonical.ToUpperInvariant();
+        else if (OperatingSystem.IsMacOS()) canonical = RecoveryTreeCopy.ResolveMacOsLeasePath(canonical);
         try
         {
             Directory.CreateDirectory(directory);

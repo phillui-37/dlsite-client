@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
+using DlsiteClient.Platform;
 using Microsoft.Extensions.Logging;
 
 namespace DlsiteClient.Core.Services;
@@ -25,14 +27,23 @@ public sealed class ArchiveExtractor
     public string? ResolveSevenZip()
     {
         if (_sevenZipPath is not null) return _sevenZipPath;
-        if (OperatingSystem.IsLinux())
+        if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS())
         {
+            var searchDirs = (Environment.GetEnvironmentVariable("PATH") ?? "")
+                .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
+                .ToList();
+            if (OperatingSystem.IsMacOS())
+            {
+                foreach (var fallback in new[] { "/opt/homebrew/bin", "/usr/local/bin" })
+                    if (!searchDirs.Contains(fallback, StringComparer.Ordinal))
+                        searchDirs.Add(fallback);
+            }
             foreach (var name in new[] { "7zz", "7z", "7za" })
-                foreach (var dir in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator))
+                foreach (var dir in searchDirs)
                 {
-                    if (string.IsNullOrWhiteSpace(dir)) continue;
                     var candidate = Path.Combine(dir, name);
-                    if (File.Exists(candidate)) return _sevenZipPath = candidate;
+                    if (File.Exists(candidate) && HasUnixExecuteAccess(candidate))
+                        return _sevenZipPath = candidate;
                 }
             return null;
         }
@@ -176,4 +187,14 @@ public sealed class ArchiveExtractor
         }
         return false;
     }
+
+    private static bool HasUnixExecuteAccess(string path)
+    {
+        if (OperatingSystem.IsLinux()) return LaunchProfileParser.HasLinuxExecuteAccess(path);
+        if (OperatingSystem.IsMacOS()) return FaccessAtMac(-2, path, 1, 0x10) == 0;
+        return true;
+    }
+
+    [DllImport("/usr/lib/libSystem.B.dylib", EntryPoint = "faccessat")]
+    private static extern int FaccessAtMac(int directory, [MarshalAs(UnmanagedType.LPUTF8Str)] string path, int mode, int flags);
 }

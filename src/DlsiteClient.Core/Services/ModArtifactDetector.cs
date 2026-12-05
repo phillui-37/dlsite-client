@@ -32,7 +32,9 @@ public static class ModArtifactDetector
             {
                 try
                 {
-                    if (RecoveryPaths.IsLink(File.GetAttributes(ancestor))) return new([], true);
+                    if (RecoveryPaths.IsLink(File.GetAttributes(ancestor))
+                        && !RecoveryPaths.IsMacOsSystemRootLink(ancestor))
+                        return new([], true);
                 }
                 catch (FileNotFoundException) { }
                 catch (DirectoryNotFoundException) { }

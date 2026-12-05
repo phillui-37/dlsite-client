@@ -15,7 +15,7 @@
 
     <Icon Id="AppIcon.ico" SourceFile="$(sys.SOURCEFILEDIR)..\assets\dlsite-client.ico" />
     <Property Id="ARPPRODUCTICON" Value="AppIcon.ico" />
-    <Property Id="ARPNOMODIFY" Value="1" />
+    <!-- ARPNOMODIFY=1 is provided by WixUI_InstallDir; do not redeclare (WIX0091). -->
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/phillui-37/dlsite-client" />
 
     <Property Id="INSTALLFOLDER" Secure="yes" />

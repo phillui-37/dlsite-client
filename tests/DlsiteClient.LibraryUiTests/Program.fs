@@ -2296,17 +2296,27 @@ let checkBackupUi () =
                 detailStatus () = t "backup.deleted" && not (Directory.Exists(sourcePath)) && not (exists (delete sourceId)))
                 (label "delete removes backup and refreshes list")
 
+            let canonicalMac (p: string) =
+                let full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(p))
+                if OperatingSystem.IsMacOS() &&
+                   (full = "/var" || full.StartsWith("/var/", StringComparison.Ordinal) ||
+                    full = "/tmp" || full.StartsWith("/tmp/", StringComparison.Ordinal) ||
+                    full = "/etc" || full.StartsWith("/etc/", StringComparison.Ordinal))
+                then "/private" + full
+                else full
+
             click (buttonByName "detail-export-saves")
             settleProfile (fun () ->
                 Directory.GetDirectories(destination)
                 |> Array.exists (fun snapshot ->
                     let file = Path.Combine(snapshot, "save", "slot.sav")
                     File.Exists(file) && File.ReadAllText(file) = "live save" &&
-                    detailStatus () = Fmt.fmt2 (t "saves.exported") 1 snapshot))
+                    detailStatus () = Fmt.fmt2 (t "saves.exported") 1 (canonicalMac snapshot)))
                 (label "save snapshot exports the live file and reports destination")
             click (buttonByName "detail-export-ludusavi")
             let yaml = Path.Combine(destination, workno + "-ludusavi.yaml")
-            settleProfile (fun () -> File.Exists(yaml) && detailStatus () = Fmt.fmt1 (t "saves.ludusaviExported") yaml)
+            let yamlDisplay = canonicalMac yaml
+            settleProfile (fun () -> File.Exists(yaml) && detailStatus () = Fmt.fmt1 (t "saves.ludusaviExported") yamlDisplay)
                 (label "Ludusavi YAML exports and reports destination")
             let generated = File.ReadAllText(yaml)
             File.WriteAllText(yaml, "customized YAML")
@@ -2314,7 +2324,7 @@ let checkBackupUi () =
                 click (buttonByName "detail-export-ludusavi")
                 let dialog = waitConfirmDialog ()
                 assertUi (dialog.Title = t "saves.confirmOverwriteTitle" &&
-                          (textOf dialog).Contains(Fmt.fmt1 (t "saves.confirmOverwrite") yaml))
+                          (textOf dialog).Contains(Fmt.fmt1 (t "saves.confirmOverwrite") yamlDisplay))
                     (label "Ludusavi overwrite confirmation shows the exact path")
                 dialog
             clickConfirmDialogButton (overwriteDialog ()) "confirm-cancel"
@@ -2322,7 +2332,7 @@ let checkBackupUi () =
                 (label "cancelling YAML overwrite clears busy state")
             assertUi (File.ReadAllText(yaml) = "customized YAML") (label "cancelling YAML overwrite preserves custom content")
             clickConfirmDialogButton (overwriteDialog ()) "confirm-yes"
-            settleProfile (fun () -> File.ReadAllText(yaml) = generated && detailStatus () = Fmt.fmt1 (t "saves.ludusaviExported") yaml)
+            settleProfile (fun () -> File.ReadAllText(yaml) = generated && detailStatus () = Fmt.fmt1 (t "saves.ludusaviExported") yamlDisplay)
                 (label "confirming YAML overwrite replaces customized content")
             let detailControls =
                 [ "detail-backups-toggle"; "detail-backup-summary"; "detail-backups-refresh"; "detail-export-saves"

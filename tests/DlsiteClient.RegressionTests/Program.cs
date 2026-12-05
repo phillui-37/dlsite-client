@@ -148,11 +148,31 @@ static async Task CheckR7(string root, Action<bool, string> check, Action<string
     check(targets.Count == expected.Count() && targets.Contains("saves") && targets.Contains("SaveData")
         && targets.Contains("Save") && !targets.Contains(save), "R7 Ludusavi groups nonempty save directories");
 
+    static string CanonicalMacPath(string p)
+    {
+        var full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(p));
+        if (!OperatingSystem.IsMacOS()) return full;
+        foreach (var sys in new[] { "/var", "/tmp", "/etc" })
+            if (full.Equals(sys, StringComparison.Ordinal) || full.StartsWith(sys + "/", StringComparison.Ordinal))
+                return "/private" + full;
+        return full;
+    }
+
     var dataHome = Path.Combine(root, "r7-xdg");
     static string Hash(string path) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(path)));
-    var prefix = Path.Combine(dataHome, "dlsite-client", "compatdata", Hash(install));
+    var canonicalInstall = CanonicalMacPath(install);
+    var prefix = Path.Combine(dataHome, "dlsite-client", "compatdata", Hash(canonicalInstall));
     var exportWithPrefix = new SaveExportService(library, NullLogger<SaveExportService>.Instance, dataHome);
     check(exportWithPrefix.GetLinuxPrefixHintPath(install) is null, "R7 absent Linux prefix has no hint");
+    var trailingInstall = install + Path.DirectorySeparatorChar;
+    var trailingPrefix = Path.Combine(dataHome, "dlsite-client", "compatdata", Hash(Path.GetFullPath(trailingInstall)));
+    Directory.CreateDirectory(trailingPrefix);
+    try
+    {
+        check(exportWithPrefix.GetLinuxPrefixHintPath(trailingInstall) == trailingPrefix,
+            "R7 Linux prefix hint preserves lookup when install path has trailing separator");
+    }
+    finally { Directory.Delete(trailingPrefix, recursive: true); }
     Directory.CreateDirectory(prefix);
     var snapshot = exportWithPrefix.ExportSaveSnapshot(workno, output);
     check(snapshot.FileCount == expected.Count() && snapshot.TotalBytes == 4 * snapshot.FileCount
@@ -170,7 +190,14 @@ static async Task CheckR7(string root, Action<bool, string> check, Action<string
     foreach (var badChar in new[] { "\u0080", "\ufdd0", "\U0001fffe" })
     {
         var invalidSave = Path.Combine(install, "slot" + badChar + ".sav");
-        write(invalidSave, "save");
+        try { write(invalidSave, "save"); }
+        catch (IOException ex) when (OperatingSystem.IsMacOS() && badChar != "\u0080" && ex.HResult == 92)
+        {
+            check(Error("saves.invalidPath", () => export.BuildLudusaviYaml(
+                new WorkItem { Workno = workno + badChar, IsDownloaded = true, WorkName = "bad" }, install, out _)),
+                $"R7 YAML rejects unsupported scalar U+{(int)Rune.GetRuneAt(badChar, 0).Value:X4} (APFS EILSEQ forbids filename)");
+            continue;
+        }
         try
         {
             check(Error("saves.invalidPath", () => export.BuildLudusaviYaml(unusual, install, out _)),
@@ -183,7 +210,7 @@ static async Task CheckR7(string root, Action<bool, string> check, Action<string
     check(Error("saves.fileExists", () => export.ExportLudusaviYaml(workno, output, overwrite: false))
         && File.ReadAllText(yamlPath) == "previous YAML", "R7 YAML export preserves customized content until overwrite");
     var yaml = exportWithPrefix.ExportLudusaviYaml(workno, output, overwrite: true);
-    check(yaml.FilePath == yamlPath && File.ReadAllText(yamlPath) == yaml.YamlContent
+    check(yaml.FilePath == CanonicalMacPath(yamlPath) && File.ReadAllText(yamlPath) == yaml.YamlContent
         && yaml.YamlContent.StartsWith("customGames:\n  - name: 'DLsite RJR7 - Game''s Title'\n    files:\n", StringComparison.Ordinal)
         && yaml.YamlContent.Contains("[[][{]slot[}][]]" + (OperatingSystem.IsWindows() ? "" : "[*][?]") + "''.sav'")
         && yaml.EntryCount == targets.Count && yaml.LinuxPrefixHintPath == prefix
@@ -217,17 +244,153 @@ static async Task CheckR7(string root, Action<bool, string> check, Action<string
     write(Path.Combine(backups, "not-a-guid", "data"), "ignored");
     var entries = manager.ListAllBackups().ToDictionary(entry => entry.BackupPath);
     var summary = manager.GetStorageSummary();
+    var cMetadata = CanonicalMacPath(metadata);
+    var cLegacy = CanonicalMacPath(legacy);
+    var cOrphan = CanonicalMacPath(orphan);
+    var cMalformed = CanonicalMacPath(malformed);
+    var cForged = CanonicalMacPath(forged);
+    var cAmbiguous = CanonicalMacPath(ambiguous);
     check(entries.Count == 6 && summary is { VerifiedCount: 2, VerifiedTotalBytes: 16, UnverifiedCount: 4, UnverifiedTotalBytes: 32 }
-        && entries[metadata] is { IsVerified: true, IsApproximateDate: false, SizeBytes: 8, RecordedLocalUpdateDate: restoredRevision }
-        && entries[metadata].CreatedAtUtc == timestamp && entries[legacy].CreatedAtUtc == timestamp.AddDays(-1)
-        && entries[legacy] is { IsVerified: true, IsApproximateDate: true, RecordedLocalUpdateDate: null }
-        && new[] { orphan, malformed, forged, ambiguous }.All(path => !entries[path].IsVerified)
-        && manager.ListBackupsForWork(workno).First(entry => entry.IsVerified).BackupPath == metadata,
+        && entries[cMetadata] is { IsVerified: true, IsApproximateDate: false, SizeBytes: 8, RecordedLocalUpdateDate: restoredRevision }
+        && entries[cMetadata].CreatedAtUtc == timestamp && entries[cLegacy].CreatedAtUtc == timestamp.AddDays(-1)
+        && entries[cLegacy] is { IsVerified: true, IsApproximateDate: true, RecordedLocalUpdateDate: null }
+        && new[] { cOrphan, cMalformed, cForged, cAmbiguous }.All(path => !entries[path].IsVerified)
+        && manager.ListBackupsForWork(workno).First(entry => entry.IsVerified).BackupPath == cMetadata,
         "R7 discovery verifies metadata and unique legacy ownership and reports unsafe or unknown entries");
 
     var id = Path.GetFileName(metadata);
     var lockDir = Directory.CreateDirectory(Path.Combine(paths.AppDataRoot, "work-locks")).FullName;
-    var lockFile = Path.Combine(lockDir, Hash(OperatingSystem.IsWindows() ? install.ToUpperInvariant() : install) + ".lock");
+    var lockKey = OperatingSystem.IsWindows()
+        ? canonicalInstall.ToUpperInvariant()
+        : OperatingSystem.IsMacOS()
+            ? RecoveryTreeCopy.ResolveMacOsLeasePath(canonicalInstall)
+            : canonicalInstall;
+    var lockFile = Path.Combine(lockDir, Hash(lockKey) + ".lock");
+    if (OperatingSystem.IsMacOS())
+    {
+        var aliasName = "dlsite-mac-alias-" + Guid.NewGuid().ToString("N");
+        var tmpAliasRoot = Path.Combine("/tmp", aliasName);
+        var privateRoot = Path.Combine("/private/tmp", aliasName);
+        var tmpInstall = Path.Combine(tmpAliasRoot, "game");
+        var privateInstall = Path.Combine(privateRoot, "game");
+        var privateNested = Path.Combine(privateInstall, "nested-export");
+        var aliasWorkno = "RJR7MAC";
+        Directory.CreateDirectory(privateNested);
+        write(Path.Combine(privateInstall, "saves", "slot.dat"), "live");
+        var aliasBackup = Path.Combine(privateRoot, ".dlsite-client", "backups", Guid.NewGuid().ToString("N"));
+        write(Path.Combine(aliasBackup, "game.exe"), "old");
+        write(aliasBackup + ".origin.txt", tmpInstall);
+        db.UpsertWorks([new WorkItem { Workno = aliasWorkno, WorkName = "MacAlias", SourceKind = WorkSourceKind.Local }]);
+        db.SetDownloaded(aliasWorkno, true, tmpInstall, latest);
+        library.Reload();
+        try
+        {
+            check(Error("saves.invalidDestination", () => export.ExportSaveSnapshot(aliasWorkno, privateNested)),
+                "R7 macOS canonicalizes /tmp vs /private/tmp when rejecting export inside install");
+            var aliasLockFile = Path.Combine(lockDir, Hash(RecoveryTreeCopy.ResolveMacOsLeasePath(privateInstall)) + ".lock");
+            var aliasStart = new ProcessStartInfo(Environment.ProcessPath!)
+            {
+                RedirectStandardInput = true, RedirectStandardOutput = true, UseShellExecute = false,
+            };
+            aliasStart.ArgumentList.Add("--hold-launch-lease");
+            aliasStart.ArgumentList.Add(aliasLockFile);
+            using (var aliasHolder = Process.Start(aliasStart)!)
+            {
+                try
+                {
+                    if (await aliasHolder.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(5)) != "LEASE_READY")
+                        throw new Exception("macOS alias lease holder did not start");
+                    check(Error("backup.busy", () => manager.RestoreBackup(aliasWorkno, Path.GetFileName(aliasBackup))),
+                        "R7 macOS canonicalizes /tmp vs /private/tmp for WorkDestinationLease contention");
+                    var mixedInstall = Path.Combine(tmpAliasRoot, "GAME");
+                    if (Directory.Exists(mixedInstall))
+                    {
+                        db.SetDownloaded(aliasWorkno, true, mixedInstall, latest);
+                        write(aliasBackup + ".origin.txt", mixedInstall);
+                        library.Reload();
+                        check(Error("backup.busy", () => manager.RestoreBackup(aliasWorkno, Path.GetFileName(aliasBackup))),
+                            "R7 macOS canonicalizes mixed-case /tmp/GAME vs /private/tmp/game for WorkDestinationLease contention");
+                    }
+                }
+                finally
+                {
+                    await aliasHolder.StandardInput.WriteLineAsync("RELEASE");
+                    await aliasHolder.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
+                }
+            }
+            // Fresh-install NFC vs NFD lease contention runs unconditionally (both case-sensitive and case-insensitive APFS).
+            var freshNfc = Path.Combine(privateRoot, "\u30b2\u30fc\u30e0");
+            var freshNfd = Path.Combine(privateRoot, "\u30b1\u3099\u30fc\u30e0");
+            using (var nfcLease = WorkDestinationLease.Acquire(lockDir, freshNfc))
+            {
+                check(Error("backup.busy", () => { using var _ = WorkDestinationLease.Acquire(lockDir, freshNfd); }),
+                    "R7 macOS fresh-install lease contends across NFC vs NFD Unicode spellings before creation");
+            }
+            // Export containment rejects NFC install vs NFD nested destination unconditionally on APFS.
+            var cafeNfc = Path.Combine(privateRoot, "Caf\u00e9");
+            var cafeNfdExports = Path.Combine(privateRoot, "Cafe\u0301", "exports");
+            Directory.CreateDirectory(cafeNfc);
+            Directory.CreateDirectory(cafeNfdExports);
+            write(Path.Combine(cafeNfc, "saves", "slot.dat"), "live");
+            db.SetDownloaded(aliasWorkno, true, cafeNfc, latest);
+            library.Reload();
+            check(Error("saves.invalidDestination", () => export.ExportSaveSnapshot(aliasWorkno, cafeNfdExports)),
+                "R7 macOS rejects save export into NFD-equivalent subdirectory of NFC install");
+            var upperRoot = Path.Combine("/private/tmp", aliasName.ToUpperInvariant());
+            if (Directory.Exists(upperRoot))
+            {
+                // Fresh-install lease contention before either mixed-case destination exists on disk.
+                var freshLower = Path.Combine(privateRoot, "fresh-install");
+                var freshUpper = Path.Combine(tmpAliasRoot, "FRESH-INSTALL");
+                using (var freshLease = WorkDestinationLease.Acquire(lockDir, freshLower))
+                {
+                    check(Error("backup.busy", () => { using var _ = WorkDestinationLease.Acquire(lockDir, freshUpper); }),
+                        "R7 macOS fresh-install lease contends across /tmp/FRESH-INSTALL vs /private/tmp/fresh-install before creation");
+                }
+                // Restore succeeds when ancestor casing and Unicode normalization differ from on-disk spelling on APFS.
+                var uniRoot = Path.Combine(privateRoot, "\u30b2\u30fc\u30e0");
+                var uniDecomposedRoot = Path.Combine(upperRoot, "\u30b1\u3099\u30fc\u30e0");
+                var uniInstall = Path.Combine(uniRoot, "game");
+                var uniDecomposedInstall = Path.Combine(uniDecomposedRoot, "game");
+                Directory.CreateDirectory(uniInstall);
+                write(Path.Combine(uniInstall, "game.exe"), "current-uni");
+                var uniBackup = Path.Combine(uniRoot, ".dlsite-client", "backups", Guid.NewGuid().ToString("N"));
+                write(Path.Combine(uniBackup, "game.exe"), "old-uni");
+                write(uniBackup + ".origin.txt", uniDecomposedInstall);
+                db.SetDownloaded(aliasWorkno, true, uniDecomposedInstall, latest);
+                library.Reload();
+                var casedRestore = manager.RestoreBackup(aliasWorkno, Path.GetFileName(uniBackup));
+                check(casedRestore.Workno == aliasWorkno && File.ReadAllText(Path.Combine(uniInstall, "game.exe")) == "old-uni",
+                    "R7 macOS restore succeeds through differently cased and NFD-decomposed ancestor root on APFS");
+            }
+        }
+        finally
+        {
+            db.DeleteUnmanagedWork(aliasWorkno);
+            library.Reload();
+            try { Directory.Delete(privateRoot, recursive: true); } catch (IOException) { }
+        }
+    }
+    if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS())
+    {
+        var shadowDir = Directory.CreateDirectory(Path.Combine(root, "r7-7z-shadow")).FullName;
+        var goodDir = Directory.CreateDirectory(Path.Combine(root, "r7-7z-good")).FullName;
+        var nonExec = Path.Combine(shadowDir, "7zz");
+        var execBin = Path.Combine(goodDir, "7zz");
+        write(nonExec, "#!/bin/sh\nexit 1\n");
+        write(execBin, "#!/bin/sh\nexit 0\n");
+        File.SetUnixFileMode(nonExec, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        File.SetUnixFileMode(execBin, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        var originalPath = Environment.GetEnvironmentVariable("PATH");
+        try
+        {
+            Environment.SetEnvironmentVariable("PATH", shadowDir + Path.PathSeparator + goodDir);
+            var probeExtractor = new ArchiveExtractor(NullLogger<ArchiveExtractor>.Instance);
+            check(probeExtractor.ResolveSevenZip() == execBin,
+                "ArchiveExtractor skips non-executable 7zz earlier on Unix PATH");
+        }
+        finally { Environment.SetEnvironmentVariable("PATH", originalPath); }
+    }
     var start = new ProcessStartInfo(Environment.ProcessPath!)
     {
         RedirectStandardInput = true, RedirectStandardOutput = true, UseShellExecute = false,
@@ -395,7 +558,7 @@ static async Task CheckR7(string root, Action<bool, string> check, Action<string
         }
     }
 
-    var backupSubdir = Path.Combine(metadata, "saves");
+    var backupSubdir = Path.Combine(cMetadata, "saves");
     LinkDirectory(Path.Combine(metadata, "outside"), outside);
     try
     {
@@ -435,6 +598,11 @@ static async Task CheckR7(string root, Action<bool, string> check, Action<string
     write(Path.Combine(metadata, "slot01.sav", "data"), "staged directory");
     write(Path.Combine(metadata, "data"), "staged non-save file");
     write(Path.Combine(metadata, "empty-save-holder"), "staged regular file survives empty save dir");
+    check(!SaveExportService.IsOrdinalSameOrChild("/private/tmp/Game", "/private/tmp/game/exports")
+        && SaveExportService.IsOrdinalSameOrChild("/private/tmp/GAME", "/private/tmp/GAME/EXPORTS")
+        && SaveExportService.IsOrdinalSameOrChild("/private/tmp/GAME", "/private/tmp/GAME")
+        && !SaveExportService.IsOrdinalSameOrChild("/private/tmp/Game", "/private/tmp/Game2"),
+        "R7 ordinal containment preserves case-sensitive sibling distinction while rejecting same or child paths");
     check(RecoveryTreeCopy.LinuxNoFollowFlag(System.Runtime.InteropServices.Architecture.X64) == 0x20000
         && RecoveryTreeCopy.LinuxNoFollowFlag(System.Runtime.InteropServices.Architecture.Arm64) == 0x8000,
         "R7 Linux O_NOFOLLOW flag matches x64 and arm64 kernel constants");
@@ -448,7 +616,7 @@ static async Task CheckR7(string root, Action<bool, string> check, Action<string
     var safetyMeta = JsonSerializer.Deserialize(File.ReadAllText(restored.SafetyBackupPath + ".meta.json"),
         AppJsonContext.Default.BackupMetadata);
     check(restored.RestoredLocalUpdateDate == restoredRevision && safetyMeta?.LocalUpdateDate == latest
-        && File.ReadAllText(restored.SafetyBackupPath + ".origin.txt") == install
+        && File.ReadAllText(restored.SafetyBackupPath + ".origin.txt") == canonicalInstall
         && File.ReadAllText(Path.Combine(restored.SafetyBackupPath, "game.exe")) == "current"
         && File.ReadAllText(Path.Combine(install, "game.exe")) == "old"
         && File.ReadAllText(Path.Combine(install, save)) == "live"
@@ -1351,6 +1519,7 @@ static async Task CheckSteamShortcuts(string root, Action<bool, string> check)
         start.ArgumentList.Add(arg);
     foreach (var name in new[] { "TMPDIR", "TEMP", "TMP" })
         start.Environment[name] = otherTemp;
+    start.Environment["DOTNET_EnableDiagnostics"] = "0";
     if (!enteredMove.Wait(TimeSpan.FromSeconds(5)))
         throw new Exception("First Steam writer did not reach the move gate");
     using var overlapping = Process.Start(start)!;
@@ -1767,7 +1936,7 @@ using (var stage = new InstallStaging(install, Path.Combine(root, "recovery")))
     Check(File.ReadAllText(Path.Combine(backup, "conflict.dat")) == "old-conflict", "conflicting old files retained in backup");
 }
 Check(Directory.Exists(backup), "backup survives staging disposal");
-Check(File.ReadAllText(backup + ".origin.txt") == install, "backup records original location");
+Check(File.ReadAllText(backup + ".origin.txt") == RecoveryPaths.Normalize(install), "backup records original location");
 using (var stage = new InstallStaging(install, Path.Combine(root, "recovery")))
 {
     Write(Path.Combine(stage.StagePath, "partial.txt"), "partial");
@@ -2840,15 +3009,15 @@ static async Task CheckR8(string root, Action<bool, string> check)
     var w84 = r8Library.GetWork("RJ810004");
     var w95 = r8Library.GetWork("RJ900005");
     check(w81 is { IsUnmanagedLocal: true, WorkName: "Hydrated RJ Game", MakerName: "Hydrated Maker", Point: 47 } &&
-          w81.InstallPath == rj81 && w81.ThumbUrl == "https://img.dlsite.jp/rj81.jpg" && w81.TagsJson.Contains("RPG"),
+          w81.InstallPath == RecoveryPaths.Normalize(rj81) && w81.ThumbUrl == "https://img.dlsite.jp/rj81.jpg" && w81.TagsJson.Contains("RPG"),
         "R8 hydrates RJ work from maniax product.json with normalized URL, rating, and tags");
-    check(w82 is { IsUnmanagedLocal: true, WorkName: "Hydrated BJ Book", SiteId: "books" } && w82.InstallPath == bj82,
+    check(w82 is { IsUnmanagedLocal: true, WorkName: "Hydrated BJ Book", SiteId: "books" } && w82.InstallPath == RecoveryPaths.Normalize(bj82),
         "R8 hydrates BJ work from books product.json");
-    check(w83 is { IsUnmanagedLocal: true, WorkName: "Hydrated VJ Pro", SiteId: "pro" } && w83.InstallPath == vj83,
+    check(w83 is { IsUnmanagedLocal: true, WorkName: "Hydrated VJ Pro", SiteId: "pro" } && w83.InstallPath == RecoveryPaths.Normalize(vj83),
         "R8 hydrates VJ work from pro product.json");
-    check(w84 is { IsUnmanagedLocal: true, WorkName: "Offline Title" } && w84.InstallPath == rj84,
+    check(w84 is { IsUnmanagedLocal: true, WorkName: "Offline Title" } && w84.InstallPath == RecoveryPaths.Normalize(rj84),
         "R8 imports offline/404 work with folder fallback title");
-    check(w95 is { SourceKind: WorkSourceKind.Nest, IsDownloaded: true } && w95.InstallPath == existingNestDir,
+    check(w95 is { SourceKind: WorkSourceKind.Nest, IsDownloaded: true } && w95.InstallPath == RecoveryPaths.Normalize(existingNestDir),
         "R8 links missing install path for existing Nest work without overwriting Nest ownership");
 
     // Re-importing the same folder skips already-installed works cleanly.
@@ -2859,7 +3028,7 @@ static async Task CheckR8(string root, Action<bool, string> check)
     // Single-work root folder with trailing separator works.
     var singleDir = Directory.CreateDirectory(Path.Combine(r8Root, "RJ810005")).FullName;
     var singleRes = await r8Importer.ImportFolderAsync(singleDir + Path.DirectorySeparatorChar);
-    check(singleRes.ImportedCount == 1 && r8Library.GetWork("RJ810005")?.InstallPath == singleDir,
+    check(singleRes.ImportedCount == 1 && r8Library.GetWork("RJ810005")?.InstallPath == RecoveryPaths.Normalize(singleDir),
         "R8 single-work root folder with trailing separator imports cleanly");
 
     // Local-only library filter returns unmanaged local works only.
@@ -2873,7 +3042,7 @@ static async Task CheckR8(string root, Action<bool, string> check)
     var refreshed = await r8Importer.RefreshUnmanagedMetadataAsync("RJ810004");
     var w84Refreshed = r8Library.GetWork("RJ810004");
     check(refreshed && w84Refreshed is { WorkName: "Recovered Online Title", MakerName: "Recovered Circle" } &&
-          w84Refreshed.InstallPath == rj84 && w84Refreshed.Notes == "my offline note",
+          w84Refreshed.InstallPath == RecoveryPaths.Normalize(rj84) && w84Refreshed.Notes == "my offline note",
         "R8 RefreshUnmanagedMetadataAsync updates metadata while preserving install path and notes");
 
     // RemoveUnmanagedWork deletes DB row only (keeps files on disk) and refuses Nest works.
@@ -2976,7 +3145,7 @@ static async Task CheckR8(string root, Action<bool, string> check)
         "R8 judge: RefreshUnmanagedMetadataAsync and UpdateLocalWorkMetadata refuse Nest works");
 
     // 8. ReconcileLocalInstallsAsync preserves external install_path when unmanaged local folder is temporarily offline.
-    var extDir = Path.Combine(r8Root, "external-drive", "RJ830020");
+    var extDir = RecoveryPaths.Normalize(Path.Combine(r8Root, "external-drive", "RJ830020"));
     Directory.CreateDirectory(extDir);
     await r8Importer.ImportFolderAsync(extDir);
     Directory.Delete(extDir, true);
