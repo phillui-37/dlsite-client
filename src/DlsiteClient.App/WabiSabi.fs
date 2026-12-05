@@ -61,8 +61,12 @@ module WabiSabi =
           style (Selectors.OfType<Button>(Selectors.Child(classSelector (ofType<WrapPanel> ()) "actions"))) [ Setter(margin, box (Thickness(0.0, 0.0, 8.0, 8.0))) ]
           style (ofType<TextBox> ()) [ Setter(background, box (brush Palette.Surface)); Setter(foreground, box (brush Palette.Ink)); Setter(borderBrush, box (brush Palette.OutlineStrong)); Setter(cornerRadius, box (CornerRadius(3.0))); Setter(padding, box (Thickness(10.0, 8.0))); Setter(minHeight, box 38.0); Setter(TextBox.SelectionBrushProperty, box (brush Palette.ClayContainer)); Setter(TextBox.SelectionForegroundBrushProperty, box (brush Palette.Ink)) ]
           style (controlState<TextBox> None ":focus") [ Setter(borderBrush, box (brush Palette.Focus)) ]
+          style (controlState<TextBox> None ":focus-visible") [ Setter(borderBrush, box (brush Palette.Focus)); Setter(borderThickness, box (Thickness(2.0))) ]
           style (ofType<ComboBox> ()) [ Setter(background, box (brush Palette.Surface)); Setter(foreground, box (brush Palette.Ink)); Setter(borderBrush, box (brush Palette.OutlineStrong)); Setter(cornerRadius, box (CornerRadius(3.0))); Setter(padding, box (Thickness(10.0, 7.0))); Setter(minHeight, box 36.0) ]
+          style (controlState<ComboBox> None ":focus-visible") [ Setter(borderBrush, box (brush Palette.Focus)); Setter(borderThickness, box (Thickness(2.0))) ]
           style (ofType<CheckBox> ()) [ Setter(foreground, box (brush Palette.Ink)); Setter(minHeight, box 36.0); Setter(margin, box (Thickness(0.0, 0.0, 12.0, 4.0))) ]
+          style (controlState<CheckBox> None ":focus-visible") [ Setter(borderBrush, box (brush Palette.Focus)); Setter(borderThickness, box (Thickness(2.0))); Setter(background, box (brush Palette.ClayContainer)); Setter(cornerRadius, box (CornerRadius(3.0))) ]
+          style (controlState<MenuItem> None ":focus-visible") [ Setter(background, box (brush Palette.ClayContainer)); Setter(borderBrush, box (brush Palette.Focus)); Setter(borderThickness, box (Thickness(1.0))) ]
           style (ofType<ProgressBar> ()) [ Setter(foreground, box (brush Palette.Moss)); Setter(background, box (brush Palette.MossContainer)) ]
           style (controlState<Border> (Some "work") ":focus-visible") [ Setter(Border.BorderBrushProperty, box (brush Palette.Focus)); Setter(Border.BoxShadowProperty, box (BoxShadows.Parse("0 0 0 2 #65472F"))) ] ]
         |> List.iter result.Add

@@ -62,9 +62,7 @@ cp "${ROOT}/packaging/linux/AppRun" "${APPDIR}/AppRun"
 chmod +x "${APPDIR}/AppRun"
 cp "${ROOT}/packaging/linux/dlsite-client.desktop" "${APPDIR}/dlsite-client.desktop"
 cp "${ROOT}/packaging/linux/dlsite-client.desktop" "${APPDIR}/usr/share/applications/"
-# 1x1 PNG placeholder icon
-echo 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO5W+9kAAAAASUVORK5CYII=' \
-  | base64 -d > "${APPDIR}/dlsite-client.png"
+cp "${ROOT}/packaging/assets/dlsite-client.png" "${APPDIR}/dlsite-client.png"
 cp "${APPDIR}/dlsite-client.png" "${APPDIR}/usr/share/icons/hicolor/256x256/apps/dlsite-client.png"
 
 echo "==> AppDir ready: ${APPDIR}"

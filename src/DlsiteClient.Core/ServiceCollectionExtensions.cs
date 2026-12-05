@@ -34,6 +34,8 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<BackupManagerService>();
         services.AddSingleton<SaveExportService>();
         services.AddSingleton<MediaOpenerService>();
+        services.AddSingleton<RevisionHistoryService>();
+        services.AddSingleton<AppUpdateService>();
 
         services.AddHttpClient("dlsite", (sp, client) =>
             {
@@ -42,6 +44,10 @@ public static class ServiceCollectionExtensions
             })
             .ConfigurePrimaryHttpMessageHandler(sp =>
                 new SettingsAwareProxyHandler(sp.GetRequiredService<SettingsService>()));
+
+        services.AddHttpClient("github-updates", client => client.Timeout = TimeSpan.FromSeconds(10))
+            .ConfigurePrimaryHttpMessageHandler(sp =>
+                new SettingsAwareProxyHandler(sp.GetRequiredService<SettingsService>(), allowRedirects: false));
 
         return services;
     }

@@ -3,7 +3,7 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs" xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
   <Package
     Name="DLsite Client"
-    Manufacturer="DlsiteClient"
+    Manufacturer="Phil Lui"
     Version="0.1.2"
     UpgradeCode="A7C3E2B1-5D4F-4A8E-9C21-0F6B8D3E1A42"
     Scope="perUserOrMachine"
@@ -12,6 +12,11 @@
 
     <MajorUpgrade Schedule="afterInstallInitialize" DowngradeErrorMessage="A newer version is already installed." />
     <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="AppIcon.ico" SourceFile="$(sys.SOURCEFILEDIR)..\assets\dlsite-client.ico" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon.ico" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/phillui-37/dlsite-client" />
 
     <Property Id="INSTALLFOLDER" Secure="yes" />
     <Property Id="INSTALLSCOPE" Value="user" />
@@ -78,6 +83,7 @@
       <Shortcut
         Id="StartMenuShortcut"
         Name="DLsite Client"
+        Icon="AppIcon.ico"
         Target="[INSTALLFOLDER]DlsiteClient.App.exe"
         WorkingDirectory="INSTALLFOLDER" />
       <RemoveFolder Id="RemoveProgramMenuDir" On="uninstall" />
@@ -88,6 +94,7 @@
       <Shortcut
         Id="DesktopShortcut"
         Name="DLsite Client"
+        Icon="AppIcon.ico"
         Target="[INSTALLFOLDER]DlsiteClient.App.exe"
         WorkingDirectory="INSTALLFOLDER" />
       <RegistryValue Root="HKMU" Key="Software\DlsiteClient" Name="DesktopShortcut" Type="integer" Value="1" KeyPath="yes" />

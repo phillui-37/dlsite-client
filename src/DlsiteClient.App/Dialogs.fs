@@ -6,14 +6,19 @@ open System.Threading.Tasks
 open Avalonia
 open Avalonia.Controls
 open Avalonia.Controls.ApplicationLifetimes
+open Avalonia.Input
+open Avalonia.Interactivity
 open Avalonia.Layout
 open Avalonia.Media
 open Avalonia.Platform.Storage
+open Avalonia.Threading
+open Avalonia.VisualTree
 open DlsiteClient.App.Localization
 open DlsiteClient.App.Palette
 
 let mutable private defaultOwner: Window option = None
 let mutable activeConfirmDialog: Window option = None
+let internal activeConfirmDialogChanged = Event<Window option>()
 
 /// Optional test seam for folder selection when running under Avalonia Headless (which has no OS file dialog).
 let mutable pickFolderOverride: (string -> string -> Task<string option>) option = None
@@ -101,6 +106,13 @@ let private buildConfirmWindow (message: string) (details: string list) (title: 
     frame.Child <- stack
 
     dialog.Content <- frame
+    XYFocus.SetNavigationModes(dialog, XYFocusNavigationModes.Enabled)
+    dialog.AddHandler(InputElement.KeyDownEvent, EventHandler<KeyEventArgs>(fun _ args ->
+        if not args.Handled && args.Key = Key.BrowserBack then
+            args.Handled <- true
+            dialog.Close(false)), RoutingStrategies.Bubble)
+    dialog.Opened.Add(fun _ ->
+        Dispatcher.UIThread.Post(fun () -> cancelBtn.Focus(NavigationMethod.Directional) |> ignore))
     dialog
 
 /// In-app modal confirmation dialog usable on both Windows and Linux/SteamOS.
@@ -109,13 +121,26 @@ let confirmWithDetailsAsync (source: obj option) (message: string) (details: str
         match resolveOwner source with
         | None -> return false
         | Some owner ->
+            let previousFocus =
+                owner.FocusManager
+                |> Option.ofObj
+                |> Option.bind (fun fm -> Option.ofObj (fm.GetFocusedElement()))
             let dialog = buildConfirmWindow message details title
             activeConfirmDialog <- Some dialog
+            activeConfirmDialogChanged.Trigger(Some dialog)
             try
                 return! dialog.ShowDialog<bool>(owner)
             finally
                 match activeConfirmDialog with
-                | Some current when obj.ReferenceEquals(current, dialog) -> activeConfirmDialog <- None
+                | Some current when obj.ReferenceEquals(current, dialog) ->
+                    activeConfirmDialog <- None
+                    activeConfirmDialogChanged.Trigger(None)
+                | _ -> ()
+                match previousFocus with
+                | Some (:? Control as ctrl) ->
+                    Dispatcher.UIThread.Post((fun () ->
+                        if ctrl.IsAttachedToVisualTree() && ctrl.IsVisible && ctrl.IsEffectivelyEnabled && ctrl.Focusable then
+                            ctrl.Focus(NavigationMethod.Directional) |> ignore), DispatcherPriority.Loaded)
                 | _ -> ()
     }
 

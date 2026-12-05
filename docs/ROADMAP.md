@@ -77,8 +77,9 @@ Post-M6 enhancement backlog. Each item is scoped as an independent slice to upda
 - **Scope:** Support linking multiple DLsite accounts into one deduplicated catalog, and scanning unmanaged local `RJ*`/`BJ*`/`VJ*` folders hydrated from public `product.json` metadata.
 - **Verified:** [R8 milestone](MILESTONES.md#r8-multi-account-merging-and-unmanaged-local-folder-import--2026-12-05) records both managed builds, multi-account ownership/sync/session/import/security regression checks, and Japanese and Traditional Chinese headless checks at 960 px.
 
-### R9. Update changelogs, patch-conflict warnings, gamepad nav & MSI polish — `planned`
+### R9. Update changelogs, patch-conflict warnings, gamepad nav & MSI polish — `done`
 - **Scope:**
-  - Fetch revision history via `POST /maniax/product/revision/ajax` (`docs/API.md`) and warn before updating when mod/translation artifacts (`BepInEx`, `MelonLoader`, `patch.xp3`, etc.) exist in the install folder.
+  - Fetch revision history via `POST /{siteId}/product/revision/ajax` (`docs/API.md`) and warn before updating when mod/translation artifacts (`BepInEx`, `MelonLoader`, `patch.xp3`, etc.) exist in the install folder.
   - Full controller/gamepad focus navigation for Steam Deck Gaming Mode.
   - Windows MSI discoverability (`ARPPRODUCTICON` + `.ico`, `ARPNOMODIFY`, proper `Manufacturer` — see `ui-review/2026-10-22-pending.md`) and passive GitHub Releases app update check.
+- **Verified:** [R9 milestone](MILESTONES.md#r9-update-changelogs-patch-conflict-warnings-gamepad-navigation-msi-discoverability--app-updates--2026-12-05) records 24/24 contract checks, both managed Release builds, 514/514 Core regression checks, and 589/589 headless UI checks across `ja` and `zh-TW` at 960 px.

@@ -6,6 +6,7 @@ open System.Runtime.InteropServices
 open System.Threading.Tasks
 open DlsiteClient.Platform
 open DlsiteClient.App.Dialogs
+open DlsiteClient.App.UpdatePreflight
 open Avalonia.Controls
 open Avalonia.Layout
 open Avalonia.Media
@@ -193,6 +194,10 @@ let private detail (workno: string) (onBack: unit -> unit) (navigationFlush: Nav
         let backupStatus = ctx.useState ""
         let prefixHint = ctx.useState (None: string option)
         let backupGeneration = (ctx.useState (ref 0)).Current
+        let changelogOpen = ctx.useState false
+        let changelogLoading = ctx.useState false
+        let changelogResult = ctx.useState (None: WorkRevisionResult option)
+        let changelogGeneration = (ctx.useState (ref 0)).Current
         let pending = (ctx.useState (ref Map.empty<string, unit -> unit>)).Current
         let queue = (ctx.useState (ref Task.CompletedTask)).Current
         let submitted = (ctx.useState (ref Map.empty<string, (unit -> unit) * Task>)).Current
@@ -748,10 +753,11 @@ let private detail (workno: string) (onBack: unit -> unit) (navigationFlush: Nav
                       ]
                   if w.HasUpdate && not w.IsUnmanagedLocal then
                       Button.create [
+                          Button.name "detail-update"
                           Button.content (t "library.action.update")
                           Button.minHeight 40.0
-                          Button.onClick (fun _ ->
-                              svc.Downloads.Enqueue([ w ], true))
+                          Button.onClick (fun e ->
+                              enqueueUpdateWithConflictCheck svc (Some (box e.Source)) [ w ] (fun () -> active.Value) ignore)
                       ]
                   if w.IsDownloaded && not isExternalMedia then
                       Button.create [
@@ -1175,11 +1181,109 @@ let private detail (workno: string) (onBack: unit -> unit) (navigationFlush: Nav
                     ]
                 ]
 
+            let loadChangelog (targetWork: WorkItem) (clearCacheFirst: bool) =
+                changelogGeneration.Value <- changelogGeneration.Value + 1
+                let gen = changelogGeneration.Value
+                let targetWorkno = targetWork.Workno
+                changelogLoading.Set true
+                runPoolAsync
+                    (fun () ->
+                        if clearCacheFirst then svc.Revisions.ClearCache()
+                        svc.Revisions.GetRevisionsAsync targetWork)
+                    (fun res ->
+                        if active.Value && changelogGeneration.Value = gen && workno = targetWorkno then
+                            changelogResult.Set (Some res)
+                            changelogLoading.Set false)
+                    (fun _ ->
+                        if active.Value && changelogGeneration.Value = gen && workno = targetWorkno then
+                            changelogResult.Set (Some (WorkRevisionResult(WorkRevisionStatus.Unavailable, [||])))
+                            changelogLoading.Set false)
+
+            let changelogCard (targetWork: WorkItem) : IView =
+                card [
+                    DockPanel.create [
+                        DockPanel.children [
+                            if changelogOpen.Current then
+                                Button.create [
+                                    DockPanel.dock Dock.Right
+                                    Button.name "detail-changelog-refresh"
+                                    Button.content (t "detail.changelogRefresh")
+                                    Button.isEnabled (not changelogLoading.Current)
+                                    Button.onClick (fun _ -> loadChangelog targetWork true)
+                                ] |> View.withKey "detail-changelog-refresh"
+                            Button.create [
+                                Button.name "detail-changelog-toggle"
+                                Button.horizontalAlignment HorizontalAlignment.Left
+                                Button.content ((if changelogOpen.Current then "▼ " else "▶ ") + t "detail.changelog")
+                                Button.onClick (fun _ ->
+                                    let next = not changelogOpen.Current
+                                    changelogOpen.Set next
+                                    if next && changelogResult.Current.IsNone && not changelogLoading.Current then
+                                        loadChangelog targetWork false)
+                            ] |> View.withKey "detail-changelog-toggle"
+                        ]
+                    ] :> IView
+                    if changelogOpen.Current then
+                        if changelogLoading.Current then
+                            TextBlock.create [
+                                TextBlock.name "detail-changelog-status"
+                                TextBlock.text (t "detail.changelogLoading")
+                                TextBlock.foreground colorOnSurfaceVariant
+                                TextBlock.textWrapping TextWrapping.Wrap
+                            ] |> View.withKey "detail-changelog-loading" :> IView
+                        else
+                            match changelogResult.Current with
+                            | Some res when res.Status = WorkRevisionStatus.Found && res.Entries.Count > 0 ->
+                                ScrollViewer.create [
+                                    ScrollViewer.name "detail-changelog-list"
+                                    ScrollViewer.maxHeight 220.0
+                                    ScrollViewer.horizontalScrollBarVisibility Primitives.ScrollBarVisibility.Disabled
+                                    ScrollViewer.content (
+                                        StackPanel.create [
+                                            StackPanel.spacing 6.0
+                                            StackPanel.children [
+                                                for entry in res.Entries do
+                                                    let line =
+                                                        if String.IsNullOrWhiteSpace entry.Version then
+                                                            fmt2 (t "detail.changelogEntry") entry.Date entry.Summary
+                                                        else
+                                                            fmt3 (t "detail.changelogEntryVersion") entry.Date entry.Version entry.Summary
+                                                    TextBlock.create [
+                                                        TextBlock.text line
+                                                        TextBlock.textWrapping TextWrapping.Wrap
+                                                    ] :> IView
+                                            ]
+                                        ])
+                                ] |> View.withKey "detail-changelog-list" :> IView
+                            | Some res when res.Status = WorkRevisionStatus.Empty ->
+                                TextBlock.create [
+                                    TextBlock.name "detail-changelog-status"
+                                    TextBlock.text (t "detail.changelogEmpty")
+                                    TextBlock.foreground colorOnSurfaceVariant
+                                    TextBlock.textWrapping TextWrapping.Wrap
+                                ] |> View.withKey "detail-changelog-empty" :> IView
+                            | Some _ ->
+                                TextBlock.create [
+                                    TextBlock.name "detail-changelog-status"
+                                    TextBlock.text (t "detail.changelogUnavailable")
+                                    TextBlock.foreground Error
+                                    TextBlock.textWrapping TextWrapping.Wrap
+                                ] |> View.withKey "detail-changelog-unavail" :> IView
+                            | None ->
+                                Button.create [
+                                    Button.name "detail-changelog-load"
+                                    Button.horizontalAlignment HorizontalAlignment.Left
+                                    Button.content (t "detail.changelogLoad")
+                                    Button.onClick (fun _ -> loadChangelog targetWork false)
+                                ] |> View.withKey "detail-changelog-load" :> IView
+                ]
+
             DockPanel.create [
                 DockPanel.background Paper
                 DockPanel.children [
                     Button.create [
                         DockPanel.dock Dock.Top
+                        Button.name "detail-back"
                         Button.horizontalAlignment HorizontalAlignment.Left
                         Button.margin (12.0, 8.0)
                         Button.content (t "common.back")
@@ -1209,6 +1313,7 @@ let private detail (workno: string) (onBack: unit -> unit) (navigationFlush: Nav
                                         TextBlock.textWrapping TextWrapping.Wrap
                                     ]
                                     infoCard
+                                    if not w.IsUnmanagedLocal then changelogCard w
                                     collectionsCard
                                     notesCard
                                     if w.IsDownloaded then backupsCard w.InstallPath

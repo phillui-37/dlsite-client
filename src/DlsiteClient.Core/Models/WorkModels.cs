@@ -154,10 +154,24 @@ public sealed class AppSettings
     public string? AudioPlayerPath { get; set; }
     public string? ImageViewerPath { get; set; }
     public string? VideoPlayerPath { get; set; }
+    public bool CheckAppUpdates { get; set; } = true;
+    public bool EnableDirectGamepad { get; set; }
 
     /// <summary>Optional absolute path to a Proton build (Linux). Empty = auto-detect.</summary>
     public string? ProtonPath { get; set; }
 }
+
+public enum WorkRevisionStatus { Found, Empty, Unavailable }
+public sealed record WorkRevisionEntry(string Date, string? Version, string Summary);
+public sealed record WorkRevisionResult(WorkRevisionStatus Status, IReadOnlyList<WorkRevisionEntry> Entries);
+public enum ModArtifactConfidence { KnownModTool, PossibleConflict }
+public sealed record ModArtifactMatch(string RelativePath, string MarkerName, ModArtifactConfidence Confidence);
+public sealed record ModScanResult(IReadOnlyList<ModArtifactMatch> Matches, bool ScanIncomplete)
+{
+    public bool HasWarnings => Matches.Count > 0 || ScanIncomplete;
+}
+public enum AppUpdateStatus { UpToDate, UpdateAvailable, Unavailable, RateLimited }
+public sealed record AppUpdateInfo(AppUpdateStatus Status, string CurrentVersion, string? LatestVersion, string? ReleaseUrl, string? ReleaseName, string? ErrorMessage);
 
 public enum DownloadJobState
 {

@@ -52,14 +52,16 @@ internal sealed class SettingsAwareProxyHandler : HttpMessageHandler
     }
 
     private readonly SettingsService _settings;
+    private readonly bool _allowRedirects;
     private readonly object _gate = new();
     private string _key;
     private TransportSlot _slot;
     private bool _disposed;
 
-    public SettingsAwareProxyHandler(SettingsService settings)
+    public SettingsAwareProxyHandler(SettingsService settings, bool allowRedirects = true)
     {
         _settings = settings;
+        _allowRedirects = allowRedirects;
         _key = KeyOf(settings.Current);
         _slot = new TransportSlot(new HttpMessageInvoker(BuildHandler(settings.Current), disposeHandler: true));
         _settings.Changed += OnSettingsChanged;
@@ -111,6 +113,11 @@ internal sealed class SettingsAwareProxyHandler : HttpMessageHandler
                     or HttpStatusCode.SeeOther
                     or HttpStatusCode.TemporaryRedirect
                     or HttpStatusCode.PermanentRedirect;
+                if (!_allowRedirects)
+                {
+                    ownedCurrentRequest = false;
+                    return response;
+                }
                 if (!isRedirect || response.Headers.Location is null || hop >= maxRedirects)
                 {
                     ownedCurrentRequest = false;

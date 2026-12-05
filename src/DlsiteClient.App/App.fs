@@ -6,6 +6,8 @@ open Avalonia.FuncUI.Hosts
 open Avalonia.Themes.Simple
 open Avalonia.Media
 open System
+open System.IO
+open DlsiteClient.App.GamepadNavigation
 open DlsiteClient.App.Localization
 #if WINDOWS
 open DlsiteClient.App.NestImportPrompt
@@ -22,12 +24,24 @@ type MainWindow() as this =
         base.MinWidth <- 960.0
         base.MinHeight <- 640.0
         base.Height <- 800.0
+        enableXYFocus this
+        let focusScrollSub = attachFocusScrollTracking this
+        try
+            let iconCandidates =
+                [ Path.Combine(AppContext.BaseDirectory, "packaging", "assets", "dlsite-client.ico")
+                  Path.Combine(AppContext.BaseDirectory, "dlsite-client.png")
+                  Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "packaging", "assets", "dlsite-client.ico")) ]
+            match iconCandidates |> List.tryFind File.Exists with
+            | Some iconPath -> base.Icon <- Avalonia.Controls.WindowIcon(iconPath)
+            | None -> ()
+        with _ -> ()
         match steamLaunchPicker with
         | Some (decision, choose) ->
             base.MinWidth <- 420.0
             base.MinHeight <- 200.0
             base.Width <- 520.0
             base.Height <- 240.0
+            this.Closed.Add(fun _ -> focusScrollSub.Dispose())
             this.Content <- MainView.steamPicker decision
                 (fun exe remember ->
                     choose exe remember
@@ -35,7 +49,14 @@ type MainWindow() as this =
                 (fun () -> this.Close())
         | None ->
             let navigationFlush = ref emptyNavigationFlush
+            let shellHandlers = ref MainView.emptyShellHandlers
             let mutable waitingForFlush = false
+            let keySub = attachKeyboardShortcuts this (fun () -> shellHandlers.Value.OnBack ()) (fun delta -> shellHandlers.Value.OnSwitchTab delta)
+            let gamepadSub = startNativeGamepadLoop this (get ()) (fun () -> shellHandlers.Value.OnBack ()) (fun delta -> shellHandlers.Value.OnSwitchTab delta)
+            this.Closed.Add(fun _ ->
+                gamepadSub.Dispose()
+                keySub.Dispose()
+                focusScrollSub.Dispose())
             this.Closing.Add(fun e ->
                 if waitingForFlush then
                     e.Cancel <- true
@@ -50,7 +71,7 @@ type MainWindow() as this =
                         e.Cancel <- true
                     else
                         waitingForFlush <- false)
-            this.Content <- MainView.viewWithNavigation navigationFlush
+            this.Content <- MainView.viewWithShell navigationFlush shellHandlers
 
 type App() =
     inherit Application()

@@ -33,7 +33,8 @@ Double-click with “no window” was **not** a hang — Native AOT crashed on F
 
 ## Installer and update checks (2026-10-16)
 
-- The MSI uses the standard WiX InstallDir wizard with a scope page. Welcome, license, destination, confirmation, progress, completion, cancellation, repair, and removal use WiX dialogs.
+- MSI uses the standard WiX InstallDir wizard with a scope page. Welcome, license, destination, confirmation, progress, completion, cancellation, repair, and removal use WiX dialogs.
+- MSI sets `Manufacturer="Phil Lui"`, `ARPPRODUCTICON="AppIcon.ico"` (from `packaging/assets/dlsite-client.ico`), `ARPNOMODIFY="1"`, `ARPURLINFOABOUT="https://github.com/phillui-37/dlsite-client"`, and links `AppIcon.ico` to Start Menu and Desktop shortcuts. The Windows executable embeds `packaging/assets/dlsite-client.ico` via `<ApplicationIcon>`, and the Linux AppImage copies `packaging/assets/dlsite-client.png` (256×256) as `dlsite-client.png`.
 - MSI upgrades use transactional removal (`afterInstallInitialize`). The build no longer modifies MSI SummaryInformation. The previous UAC flag patch caused Windows Installer to ignore `MSIINSTALLPERUSER`.
 - MSI publishing rebuilds the AOT payload by default. `-SkipPublish` reuses an already verified payload.
 - MSI includes `tools/7z.exe`, `tools/7z.dll`, and the 7-Zip license. Building requires a local 7-Zip install. The AppImage script bundles the official static Linux decoder (26.06) with its published SHA-256 and license.
