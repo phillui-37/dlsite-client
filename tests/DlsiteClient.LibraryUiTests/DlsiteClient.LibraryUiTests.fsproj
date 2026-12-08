@@ -3,6 +3,6 @@
   <ItemGroup><Compile Include="Program.fs" /></ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/DlsiteClient.App/DlsiteClient.App.fsproj" />
-    <PackageReference Include="Avalonia.Headless" Version="12.2.0" />
+    <PackageReference Include="Avalonia.Headless" Version="12.2.1" />
   </ItemGroup>
 </Project>
