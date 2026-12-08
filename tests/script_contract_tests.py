@@ -13,13 +13,12 @@ SCRIPTS = ROOT / "scripts"
 
 
 class ScriptContracts(unittest.TestCase):
-    def test_inventory_is_exactly_eight_scripts(self):
-        self.assertEqual(8, len(list(SCRIPTS.iterdir())))
+    def test_inventory_is_exactly_six_scripts(self):
+        self.assertEqual(6, len(list(SCRIPTS.iterdir())))
         self.assertEqual(
             {
                 "build.ps1", "publish-aot.ps1", "publish-msi.ps1", "test-msi.ps1",
-                "start-build-vm.ps1", "bundle-webkit.py", "publish-appimage.sh",
-                "start-linux-runner.sh",
+                "bundle-webkit.py", "publish-appimage.sh",
             },
             {p.name for p in SCRIPTS.iterdir()},
         )
@@ -49,7 +48,7 @@ class ScriptContracts(unittest.TestCase):
         bash = str(pathlib.Path(git_core).parents[2] / "bin" / "bash.exe")
         if not pathlib.Path(bash).is_file():
             self.skipTest("Git Bash unavailable; no shell syntax claim")
-        for name in ("publish-appimage.sh", "start-linux-runner.sh"):
+        for name in ("publish-appimage.sh",):
             with self.subTest(script=name):
                 win_path = str(SCRIPTS / name)
                 if len(win_path) > 1 and win_path[1] == ":":
@@ -72,7 +71,7 @@ class ScriptContracts(unittest.TestCase):
                 self.assertEqual(0, result.returncode, result.stderr)
 
     def test_powershell_publishers_have_process_failure_guards(self):
-        for name in ("build.ps1", "publish-aot.ps1", "publish-msi.ps1", "start-build-vm.ps1", "test-msi.ps1"):
+        for name in ("build.ps1", "publish-aot.ps1", "publish-msi.ps1", "test-msi.ps1"):
             source = (SCRIPTS / name).read_text(encoding="utf-8")
             with self.subTest(script=name):
                 self.assertIn("ErrorActionPreference", source)
@@ -80,13 +79,6 @@ class ScriptContracts(unittest.TestCase):
                     self.assertIn("$LASTEXITCODE", source)
                 else:
                     self.assertIn("$process.ExitCode", source)
-
-    def test_runner_shell_uses_lock_before_chroot_and_guards_host_mounts(self):
-        source = (SCRIPTS / "start-linux-runner.sh").read_text(encoding="utf-8")
-        self.assertIn("flock -n 9", source)
-        self.assertIn("mountpoint -q", source)
-        self.assertIn("exec chroot", source)
-        self.assertLess(source.index("flock -n 9"), source.index("exec chroot"))
 
     def test_appimage_script_requires_existing_payload_for_skip_publish(self):
         source = (SCRIPTS / "publish-appimage.sh").read_text(encoding="utf-8")

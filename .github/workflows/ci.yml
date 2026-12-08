@@ -5,6 +5,12 @@ on:
     branches: [main, 'codex/release-*']
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      skip_macos:
+        description: "Skip macOS ARM64 self-hosted job"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -15,6 +21,7 @@ concurrency:
 
 jobs:
   windows:
+    if: github.repository == 'phillui-37/dlsite-client' && github.event_name != 'pull_request'
     runs-on: [self-hosted, Windows, X64, dlsite-build]
     timeout-minutes: 45
     defaults:
@@ -42,8 +49,8 @@ jobs:
           "MSBuildSDKsPath=$sdksPath" >> $env:GITHUB_ENV
       - name: Static lint and contract checks
         run: |
-          python -m unittest tests/lint_contract_tests.py tests/sdk_contract_tests.py -v
-          if ($LASTEXITCODE -ne 0) { throw 'Lint/SDK contract checks failed' }
+          python -m unittest tests/lint_contract_tests.py tests/sdk_contract_tests.py tests/script_contract_tests.py -v
+          if ($LASTEXITCODE -ne 0) { throw 'Lint/SDK/script contract checks failed' }
       - name: Core regression checks
         run: |
           dotnet run --project tests/DlsiteClient.RegressionTests -c Release
@@ -56,25 +63,76 @@ jobs:
         run: ./scripts/publish-msi.ps1
       - name: Check MSI installation and maintenance
         run: ./scripts/test-msi.ps1 -SkipIfInstalled
-      - name: Start local Linux build VM
-        env:
-          DLSITE_BUILD_VM: ${{ vars.DLSITE_BUILD_VM }}
-        run: ./scripts/start-build-vm.ps1
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: windows-msi
           path: artifacts/msi/*.msi
           if-no-files-found: error
           compression-level: 0
+          retention-days: 14
       - uses: actions/upload-artifact@v7.0.2
         if: always()
         with:
           name: installer-check-logs
           path: artifacts/msi-test-logs/
+          retention-days: 14
 
   linux:
-    needs: windows
-    runs-on: [self-hosted, Linux, X64, dlsite-appimage]
+    if: github.repository == 'phillui-37/dlsite-client' && github.event_name != 'pull_request'
+    runs-on: [self-hosted, Linux, X64, xps, linux-x64, dlsite-appimage]
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-dotnet@v6.1.0
+        env:
+          DOTNET_INSTALL_DIR: ${{ runner.temp }}/dotnet
+        with:
+          global-json-file: global.json
+      - name: Run checks and package AppImage in Ubuntu 24.04 Podman
+        run: |
+          CID="dlsite-ci-linux-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          trap 'podman rm -f "$CID" >/dev/null 2>&1 || true' EXIT
+          podman run --rm --name "$CID" --userns=keep-id \
+            --volume "$GITHUB_WORKSPACE:/workspace" \
+            --volume "$RUNNER_TEMP/dotnet:/opt/dotnet:ro" \
+            --volume dlsite-nuget-cache:/nuget-cache \
+            --workdir /workspace \
+            -e DOTNET_ROOT=/opt/dotnet \
+            -e PATH=/opt/dotnet:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            -e NUGET_PACKAGES=/nuget-cache \
+            -e HOME=/tmp \
+            -e DOTNET_CLI_TELEMETRY_OPTOUT=1 \
+            -e AVALONIA_TELEMETRY_OPTOUT=1 \
+            -e DOTNET_EnableDiagnostics=0 \
+            localhost/ci-dlsite-ubuntu2404:latest \
+            bash -lc '
+              set -euo pipefail
+              dotnet --version
+              python3 -m unittest tests/lint_contract_tests.py tests/sdk_contract_tests.py tests/script_contract_tests.py -v
+              dotnet run --project tests/DlsiteClient.RegressionTests -c Release
+              dotnet run --project tests/DlsiteClient.LibraryUiTests -c Release
+              bash scripts/publish-appimage.sh
+              mkdir -p /tmp/appimage-check
+              cd /tmp/appimage-check
+              chmod +x /workspace/artifacts/appimage/DlsiteClient-linux-x64.AppImage
+              /workspace/artifacts/appimage/DlsiteClient-linux-x64.AppImage --appimage-extract >/dev/null
+              test -x squashfs-root/AppRun
+              test -x squashfs-root/usr/bin/7zz
+              test -f squashfs-root/usr/bin/DlsiteClient.App
+              test -f squashfs-root/dlsite-client.png
+              find squashfs-root -name "libwebkit2gtk-4.1.so*" -print -quit | grep .
+            '
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: linux-appimage
+          path: artifacts/appimage/*.AppImage
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  macos:
+    if: github.repository == 'phillui-37/dlsite-client' && github.event_name != 'pull_request' && !(github.event_name == 'workflow_dispatch' && inputs.skip_macos == true)
+    runs-on: [self-hosted, macOS, ARM64, mbp, macos-arm64]
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7.0.1
@@ -84,33 +142,23 @@ jobs:
         with:
           global-json-file: global.json
       - name: Check SDK
-        run: dotnet --version
-      - name: Static lint and contract checks on Linux
-        run: python3 -m unittest tests/lint_contract_tests.py tests/sdk_contract_tests.py -v
-      - name: Core regression checks on Linux
-        run: dotnet run --project tests/DlsiteClient.RegressionTests -c Release
-      - name: Library UI checks on Linux
-        run: dotnet run --project tests/DlsiteClient.LibraryUiTests -c Release
-      - name: Build AppImage with private WebKit
-        run: bash scripts/publish-appimage.sh
-      - name: Check packaged runtime
         run: |
-          cd artifacts/appimage
-          chmod +x DlsiteClient-linux-x64.AppImage
-          ./DlsiteClient-linux-x64.AppImage --appimage-extract >/dev/null
-          test -x squashfs-root/AppRun
-          test -x squashfs-root/usr/bin/7zz
-          test -f squashfs-root/usr/bin/DlsiteClient.App
-          find squashfs-root -name 'libwebkit2gtk-4.1.so*' -print -quit | grep .
-      - uses: actions/upload-artifact@v7.0.2
-        with:
-          name: linux-appimage
-          path: artifacts/appimage/*.AppImage
-          if-no-files-found: error
-          compression-level: 0
+          export PATH="/opt/homebrew/bin:$PATH"
+          dotnet --version
+          7zz i | head -n 2
+      - name: Static lint and contract checks on macOS
+        run: python3 -m unittest tests/lint_contract_tests.py tests/sdk_contract_tests.py tests/script_contract_tests.py -v
+      - name: Core regression checks on macOS
+        run: |
+          export PATH="/opt/homebrew/bin:$PATH"
+          dotnet run --project tests/DlsiteClient.RegressionTests -c Release
+      - name: Library UI checks on macOS
+        run: |
+          export PATH="/opt/homebrew/bin:$PATH"
+          dotnet run --project tests/DlsiteClient.LibraryUiTests -c Release
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.repository == 'phillui-37/dlsite-client' && startsWith(github.ref, 'refs/tags/v')
     needs: [windows, linux]
     runs-on: [self-hosted, Windows, X64, dlsite-build]
     permissions:
