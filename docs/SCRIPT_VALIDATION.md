@@ -24,3 +24,7 @@ These follow-up results are from `D:\projects\dlsite-client` after merging the w
 - Script contract suite: **9 checks passed**, covering the exact eight-script inventory and their guards/parser contracts.
 - An unoverridden main-checkout `publish-aot.ps1` run inherited `DOTNET_ROOT` and `MSBuildSDKsPath` from `dotnet-sdk-lts`, then completed Native AOT using its selected `dotnet-sdk`. The generated exe was 43,865,088 bytes. The 257-file pre-existing output bundle was restored after its file paths, sizes and SHA-256 hashes all matched the pre-run manifest. Existing nullability and FSharp.Core/Avalonia.FuncUI trim/AOT warnings remain.
 - This does not claim that all deployment scripts ran end to end. MSI publishing still requires WiX OSMF EULA acceptance; full Linux VM/AppImage and runner validation remain blocked by the saved VM's CPU mismatch. No license was accepted and no VM state was altered.
+
+## Retirement of VMware Linux build VM scripts — 2026-12-09
+
+`scripts/start-build-vm.ps1` and `scripts/start-linux-runner.sh` were removed after migrating Linux CI from the local VMware build VM to the XPS 15 self-hosted runner running rootless Podman (`localhost/ci-dlsite-ubuntu2404:latest`). The `scripts/` inventory is now 6 scripts (`build.ps1`, `publish-aot.ps1`, `publish-msi.ps1`, `test-msi.ps1`, `bundle-webkit.py`, `publish-appimage.sh`), enforced by [script_contract_tests.py](../tests/script_contract_tests.py).
