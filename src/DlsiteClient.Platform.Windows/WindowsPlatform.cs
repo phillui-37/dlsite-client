@@ -253,6 +253,13 @@ public sealed class WindowsStartupRegistration : IStartupRegistration
 [SupportedOSPlatform("windows")]
 public sealed class WindowsShell : IShell
 {
+    private const uint SEM_FAILCRITICALERRORS = 0x0001;
+    private const uint SEM_NOGPFAULTERRORBOX = 0x0002;
+    private const uint SEM_NOOPENFILEERRORBOX = 0x8000;
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetThreadErrorMode(uint dwNewMode, out uint lpOldMode);
+
     public static ProcessStartInfo BuildOpenPathStartInfo(string path) =>
         new() { UseShellExecute = true, FileName = path };
 
@@ -283,8 +290,18 @@ public sealed class WindowsShell : IShell
 
     private static void Start(ProcessStartInfo info)
     {
-        using var process = Process.Start(info);
-        if (process is null) throw new InvalidOperationException("External process could not be started");
+        var changed = SetThreadErrorMode(
+            SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX,
+            out var previousMode);
+        try
+        {
+            using var process = Process.Start(info);
+            if (process is null) throw new InvalidOperationException("External process could not be started");
+        }
+        finally
+        {
+            if (changed) SetThreadErrorMode(previousMode, out _);
+        }
     }
 
     public void OpenFolder(string path)
