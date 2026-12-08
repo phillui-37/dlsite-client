@@ -942,8 +942,25 @@ static async Task CheckExternalMedia(string root, Action<bool, string> check, Ac
             "R6 Round 1 Windows reports a document configured as the app");
         write(app, "This is not a Windows executable.");
         settingsService.Update(s => s.AudioPlayerPath = app);
-        check(MediaFailure(() => windowsOpener.Open("RJ_MEDIA"), "mediaOpen.appInvalid"),
-            "R6 Round 1 real Windows process startup rejects a malformed executable");
+        if (NativeLock.SetThreadErrorMode(0, out var savedThreadErrorMode))
+        {
+            try
+            {
+                check(MediaFailure(() => windowsOpener.Open("RJ_MEDIA"), "mediaOpen.appInvalid"),
+                    "R6 Round 1 real Windows process startup rejects a malformed executable");
+                check(NativeLock.GetThreadErrorMode() == 0,
+                    "WindowsShell.OpenWithApp restores caller thread error mode on failure");
+            }
+            finally
+            {
+                NativeLock.SetThreadErrorMode(savedThreadErrorMode, out _);
+            }
+        }
+        else
+        {
+            check(MediaFailure(() => windowsOpener.Open("RJ_MEDIA"), "mediaOpen.appInvalid"),
+                "R6 Round 1 real Windows process startup rejects a malformed executable");
+        }
     }
     if (OperatingSystem.IsLinux())
     {
@@ -4068,6 +4085,12 @@ static class NativeLock
     [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
     public static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(string name, uint access, uint share,
         IntPtr security, uint creation, uint flags, IntPtr template);
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool SetThreadErrorMode(uint dwNewMode, out uint lpOldMode);
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+    public static extern uint GetThreadErrorMode();
 }
 
 sealed class TagHttpFactory : IHttpClientFactory
