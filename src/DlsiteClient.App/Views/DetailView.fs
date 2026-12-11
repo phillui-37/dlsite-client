@@ -186,6 +186,7 @@ let private detail (workno: string) (onBack: unit -> unit) (navigationFlush: Nav
         let customRunner = ctx.useState false
         let useLe = ctx.useState (work |> Option.exists (fun w -> w.UseLocaleEmulator))
         let tools = ctx.useState ([]: CompatibilityTool list)
+        let gpuInfo = ctx.useState (None: DiscreteGpuInfo option)
         let argsError = ctx.useState (None: LaunchProfileError option)
         let envError = ctx.useState (None: LaunchProfileError option)
         let debouncer = (ctx.useState (lazy (new FieldDebouncer(400)))).Current.Value
@@ -604,6 +605,11 @@ let private detail (workno: string) (onBack: unit -> unit) (navigationFlush: Nav
                         (fun () -> svc.Launcher.DiscoverCompatibilityTools() |> Seq.toList)
                         (fun found -> if active.Value then tools.Set found)
                         (fun ex -> if active.Value then status.Set (errorText ex))
+                if showLinux && not isExternalMedia then
+                    run
+                        (fun () -> svc.Launcher.DetectDiscreteGpu())
+                        (fun info -> if active.Value then gpuInfo.Set (Some info))
+                        (fun _ -> ())
                 let thumbSub =
                     subscribe (Action(fun () -> tick.Set(tick.Current + 1)))
                 let changed = Action(fun () ->
@@ -1120,6 +1126,26 @@ let private detail (workno: string) (onBack: unit -> unit) (navigationFlush: Nav
                                     ]
                                 ]
                             ]
+                    if showLinux then
+                        match gpuInfo.Current with
+                        | Some gpu when gpu.Status = DiscreteGpuStatus.DriverMissing ->
+                            let msg, _ = gpuStatusMessage gpu
+                            TextBlock.create [
+                                TextBlock.name "detail-gpu-driver-warning"
+                                TextBlock.text msg
+                                TextBlock.foreground Error
+                                TextBlock.textWrapping TextWrapping.Wrap
+                            ]
+                        | Some gpu when (gpu.Status = DiscreteGpuStatus.ReadyNvidia || gpu.Status = DiscreteGpuStatus.ReadyMesaPrime) && svc.Settings.Current.UseDiscreteGpu ->
+                            let msg, _ = gpuStatusMessage gpu
+                            TextBlock.create [
+                                TextBlock.name "detail-gpu-status"
+                                TextBlock.text msg
+                                TextBlock.foreground colorOnSurfaceVariant
+                                TextBlock.fontSize 12.0
+                                TextBlock.textWrapping TextWrapping.Wrap
+                            ]
+                        | _ -> ()
                     if showWindows then
                         CheckBox.create [
                             CheckBox.name "detail-use-le"

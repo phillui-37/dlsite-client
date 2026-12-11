@@ -68,7 +68,7 @@ Clean-room Nest replacement for library management only. Windows, Linux (SteamOS
 - Download concurrency, rate limit, proxy
 - Log level + log path; rotation fixed in app (not user-configurable)
 - Nest path import confirm-only (no credentials) — Windows Nest `settings.xml` only
-- Optional Linux **Proton path** override for launching Windows EXEs
+- Optional Linux **Proton path** override for launching Windows EXEs, plus a **Use discrete GPU** toggle (default on) with detected GPU / missing-driver status
 - **Apply changes immediately** (no separate Confirm / OK); network/IO from settings must not block the UI thread
 
 ## Auth
@@ -80,7 +80,8 @@ Clean-room Nest replacement for library management only. Windows, Linux (SteamOS
 
 - XDG dirs for app data / library / cache / logs
 - Protocol handler + autostart via `.desktop`
-- Launch Windows game EXEs via Proton or Wine; native binaries run directly
+- Launch Windows game EXEs via Proton (auto-detecting Steam libraries, user/system `compatibilitytools.d`, and `STEAM_EXTRA_COMPAT_TOOLS_PATHS`) when available, falling back to Wine when no Proton is installed; native binaries run directly
+- Prefer discrete GPU offload on hybrid-GPU Linux systems when driver support is active (NVIDIA PRIME + `MESA_VK_DEVICE_SELECT`, or Mesa `DRI_PRIME` + `MESA_VK_DEVICE_SELECT`); when a discrete GPU lacks working driver support, surface distro-specific installation guidance based on `/etc/os-release`
 - Ship as **AppImage**
 
 ## i18n
@@ -117,7 +118,7 @@ Clean-room Nest replacement for library management only. Windows, Linux (SteamOS
 - Keep Wine prefixes per installation outside the game directory. Prefer umu-run when available for Proton outside Steam; discover custom Proton tools and external Steam libraries.
 - Validate the produced AppImage in the isolated VM, including extraction fallback and login page rendering. Use credentials explicitly supplied for the test; keep values out of logs and remove temporary credential text files after testing. Record untested hardware and account checks explicitly.
 - Linux session storage must use Secret Service. Bundle secret-tool, report a failed store operation, and do not silently write session secrets to a file.
-- Direct Proton launch must use the Steam Linux Runtime required by toolmanifest.vdf. Missing runtimes must return a localized error. Run launch preparation and prefix creation off the UI thread.
+- Direct Proton launch uses the Steam Linux Runtime required by `toolmanifest.vdf` when installed, and falls back to launching Proton directly on the host (logging a warning) when neither `umu-run` nor that Steam Linux Runtime is installed (see ADR-037). Run launch preparation and prefix creation off the UI thread.
 - Use WebKit software rendering when no DRM render node exists. This must not alter the rendering environment of launched games.
 - Protocol registration must create a new XDG config directory before calling xdg-mime.
 - Include a private Mesa software renderer for WebKit when no DRM render device is available; use host GPU drivers when a render device exists.

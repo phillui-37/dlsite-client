@@ -2889,6 +2889,49 @@ let checkLiveLoggingSwitch () =
 
 checkLiveLoggingSwitch ()
 
+let checkDiscreteGpuUi () =
+    let localeDir = Path.GetFullPath "locales"
+    let originalLocale = Localization.globalI18n.Locale
+    try
+        for locale in [ "ja"; "zh-TW" ] do
+            Localization.globalI18n.Load(locale, localeDir)
+            let readyNv = DiscreteGpuInfo(DiscreteGpuStatus.ReadyNvidia, GpuVendor.Nvidia, "0000:01:00.0", "10de", "25a0", "nvidia", "endeavouros", "EndeavourOS", null, false)
+            let readyMsg, readyWarn = Localization.gpuStatusMessage readyNv
+            assertUi (not readyWarn && readyMsg.Contains("nvidia")) ("ADR-037 " + locale + " ready NVIDIA message formats driver")
+
+            let missingCmd = DiscreteGpuInfo(DiscreteGpuStatus.DriverMissing, GpuVendor.Nvidia, "0000:01:00.0", "10de", "25a0", "nouveau", "endeavouros", "EndeavourOS", "nvidia-inst", false)
+            let cmdMsg, cmdWarn = Localization.gpuStatusMessage missingCmd
+            assertUi (cmdWarn && cmdMsg.Contains("NVIDIA") && cmdMsg.Contains("EndeavourOS") && cmdMsg.Contains("nvidia-inst"))
+                ("ADR-037 " + locale + " missing driver message includes vendor, distro, and command")
+
+            let missingImm = DiscreteGpuInfo(DiscreteGpuStatus.DriverMissing, GpuVendor.Amd, "0000:03:00.0", "1002", "744c", null, "steamos", "SteamOS", null, true)
+            let immMsg, immWarn = Localization.gpuStatusMessage missingImm
+            assertUi (immWarn && immMsg.Contains("AMD") && immMsg.Contains("SteamOS"))
+                ("ADR-037 " + locale + " immutable OS missing driver message omits package command")
+
+        Views.SettingsView.PlatformOverride <- Some (false, true)
+        window.Content <- Views.SettingsView.view ()
+        pump ()
+        let gpuToggle =
+            descendants () |> List.pick (function :? CheckBox as cb when cb.Name = "settings-use-discrete-gpu" -> Some cb | _ -> None)
+        let gpuStatus =
+            descendants () |> List.pick (function :? TextBlock as tb when tb.Name = "settings-gpu-status" -> Some tb | _ -> None)
+        assertUi (gpuToggle.IsChecked = Nullable true && not (String.IsNullOrWhiteSpace gpuStatus.Text))
+            "ADR-037 Settings Linux card renders discrete GPU toggle (default on) and GPU status"
+        gpuToggle.IsChecked <- Nullable false
+        pump ()
+        settleProfile (fun () -> not settings.Current.UseDiscreteGpu)
+            "ADR-037 toggling UseDiscreteGpu in Settings persists immediately"
+        gpuToggle.IsChecked <- Nullable true
+        pump ()
+        settleProfile (fun () -> settings.Current.UseDiscreteGpu)
+            "ADR-037 re-enabling UseDiscreteGpu in Settings persists immediately"
+    finally
+        Views.SettingsView.PlatformOverride <- None
+        Localization.globalI18n.Load(originalLocale, localeDir)
+
+checkDiscreteGpuUi ()
+
 Dialogs.setDefaultOwner None
 Dialogs.pickFolderOverride <- None
 window.Close()

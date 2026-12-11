@@ -179,6 +179,8 @@ let internal viewWithNavigation (navigationFlush: NavigationFlush ref) =
         let proxyMode = ctx.useState s0.ProxyMode
         let proxyUrl = ctx.useState (if isNull s0.ProxyUrl then "" else s0.ProxyUrl)
         let protonPath = ctx.useState (if isNull s0.ProtonPath then "" else s0.ProtonPath)
+        let useDiscreteGpu = ctx.useState s0.UseDiscreteGpu
+        let gpuInfo = ctx.useState (None: DiscreteGpuInfo option)
         let directGamepad = ctx.useState s0.EnableDirectGamepad
         let checkAppUpdates = ctx.useState s0.CheckAppUpdates
         let updateCheckBusy = ctx.useState false
@@ -313,6 +315,15 @@ let internal viewWithNavigation (navigationFlush: NavigationFlush ref) =
         let onMacOS = RuntimeInformation.IsOSPlatform OSPlatform.OSX
         let showWindows, showLinux = defaultArg PlatformOverride (onWindows, onLinux)
         let showMacOS = PlatformOverride.IsNone && onMacOS
+
+        ctx.useEffect (
+            (fun () ->
+                if showLinux then
+                    run
+                        (fun () -> svc.Launcher.DetectDiscreteGpu())
+                        (fun info -> if not isDisposed.Value then gpuInfo.Set (Some info))
+                        (fun _ -> ())),
+            [ EffectTrigger.AfterInit ])
 
         let persist (mutate: DlsiteClient.Core.Models.AppSettings -> unit) =
             runAsyncUnit
@@ -1154,6 +1165,10 @@ let internal viewWithNavigation (navigationFlush: NavigationFlush ref) =
 
         let linuxCard =
             if showLinux then
+                let gpuText, gpuWarn =
+                    match gpuInfo.Current with
+                    | Some info -> gpuStatusMessage info
+                    | None -> t "gpu.defaultOnly", false
                 [ sectionCard "settings.linux" [
                       settingRow "settings.protonPath" (
                           TextBox.create [
@@ -1167,6 +1182,27 @@ let internal viewWithNavigation (navigationFlush: NavigationFlush ref) =
                                               st.ProtonPath <-
                                                   if String.IsNullOrWhiteSpace s then null
                                                   else s.Trim())))
+                          ] :> IView)
+                      CheckBox.create [
+                          CheckBox.name "settings-use-discrete-gpu"
+                          CheckBox.content (t "settings.useDiscreteGpu")
+                          CheckBox.isChecked useDiscreteGpu.Current
+                          CheckBox.onIsCheckedChanged (fun e ->
+                              match e.Source with
+                              | :? CheckBox as cb ->
+                                  let enabled = cb.IsChecked = Nullable true
+                                  if enabled <> useDiscreteGpu.Current then
+                                      useDiscreteGpu.Set enabled
+                                      persist (fun st -> st.UseDiscreteGpu <- enabled)
+                              | _ -> ())
+                      ] :> IView
+                      settingRow "settings.gpuStatus" (
+                          TextBlock.create [
+                              TextBlock.name "settings-gpu-status"
+                              TextBlock.text gpuText
+                              TextBlock.foreground (if gpuWarn then Error else colorOnSurfaceVariant)
+                              TextBlock.textWrapping TextWrapping.Wrap
+                              TextBlock.verticalAlignment VerticalAlignment.Center
                           ] :> IView)
                   ] ]
             else []

@@ -44,6 +44,32 @@ public enum CompatibilityToolKind { Proton, Wine }
 
 public sealed record CompatibilityTool(string Name, string Path, CompatibilityToolKind Kind);
 
+public enum DiscreteGpuStatus
+{
+    NotApplicable,
+    ReadyNvidia,
+    ReadyMesaPrime,
+    DriverMissing
+}
+
+public enum GpuVendor { Unknown, Nvidia, Amd, Intel }
+
+public sealed record DiscreteGpuInfo(
+    DiscreteGpuStatus Status,
+    GpuVendor Vendor,
+    string? PciSlot,
+    string? VendorHex,
+    string? DeviceHex,
+    string? DriverName,
+    string? DistroId,
+    string? DistroName,
+    string? InstallCommand,
+    bool IsImmutableOs = false)
+{
+    public static DiscreteGpuInfo None { get; } = new(
+        DiscreteGpuStatus.NotApplicable, GpuVendor.Unknown, null, null, null, null, null, null, null, false);
+}
+
 public sealed record GameLaunchOptions
 {
     public string? WorkProtonPath { get; init; }
@@ -53,12 +79,14 @@ public sealed record GameLaunchOptions
     public bool JapanLocale { get; init; }
     public bool UseLocaleEmulator { get; init; }
     public string? LocaleEmulatorPath { get; init; }
+    public bool UseDiscreteGpu { get; init; } = true;
 }
 
 public interface IProcessLocale
 {
     System.Diagnostics.Process? StartWithLocale(string exePath, string workingDirectory, GameLaunchOptions options);
     IReadOnlyList<CompatibilityTool> DiscoverCompatibilityTools();
+    DiscreteGpuInfo DetectDiscreteGpu() => DiscreteGpuInfo.None;
 }
 
 public interface IStartupRegistration

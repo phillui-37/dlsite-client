@@ -1878,7 +1878,11 @@ static async Task CheckLaunchProfiles(string root, Action<bool, string> check, A
         roots, mixedPath, profileRoot, selectiveExecutable), "launcher.runnerInvalid"),
         "R3 Linux rejects non-executable explicit runner");
     write(Path.Combine(Path.GetDirectoryName(stable)!, "toolmanifest.vdf"), "\"require_tool_appid\" \"12345\"");
-    check(Fails(() => Plan(linuxOptions), "launcher.steamRuntimeMissing"), "R3 preserves missing Steam Runtime error");
+    var directFallbackPlan = Plan(linuxOptions);
+    check(directFallbackPlan.FileName == stable
+        && directFallbackPlan.ArgumentList.SequenceEqual(new[] { "run", game }.Concat(tokens))
+        && !string.IsNullOrWhiteSpace(directFallbackPlan.Environment["STEAM_COMPAT_CLIENT_INSTALL_PATH"]),
+        "R3 / ADR-037 falls back to direct host Proton when required Steam Runtime is absent");
     write(Path.Combine(external, "steamapps", "appmanifest_12345.acf"), "\"installdir\" \"SteamLinuxRuntime\"");
     var envNames = new[] { "DLSITE_BUNDLED_RUNTIME", "LD_LIBRARY_PATH", "DLSITE_HOST_LD_LIBRARY_PATH", "STEAM_COMPAT_MOUNTS" };
     var saved = envNames.ToDictionary(key => key, Environment.GetEnvironmentVariable);
@@ -2131,9 +2135,11 @@ if (OperatingSystem.IsLinux())
         File.Delete(Path.Combine(probeDir, "umu-run"));
         File.Delete(probeResult);
         Write(Path.Combine(Path.GetDirectoryName(externalProton)!, "toolmanifest.vdf"), "\"require_tool_appid\" \"1234\"\n");
-        try { processLocale.StartWithLocale("GAME.EXE", probeDir, new()); throw new Exception("Expected missing runtime"); }
-        catch (LaunchConfigurationException ex) when (ex.ErrorKey == "launcher.steamRuntimeMissing") { }
-        Check(!File.Exists(probeResult), "missing required Steam runtime prevents an invalid direct Proton launch");
+        processLocale.StartWithLocale("GAME.EXE", probeDir, new());
+        for (var i=0; i<100 && !File.Exists(probeResult); i++) await Task.Delay(20);
+        Check(File.Exists(probeResult) && File.ReadAllLines(probeResult)[1] == "run",
+            "ADR-037 missing Steam runtime falls back to direct Proton launch");
+        File.Delete(probeResult);
         Write(Path.Combine(external, "steamapps", "appmanifest_1234.acf"), "\"installdir\" \"SteamLinuxRuntime_test\"\n");
         var runtime = Path.Combine(external, "steamapps", "common", "SteamLinuxRuntime_test", "_v2-entry-point");
         Write(runtime, "#!/bin/sh\nprintf '%s\\n' \"$1\" \"$2\" \"$3\" \"$4\" \"$5\" \"$STEAM_COMPAT_INSTALL_PATH\" \"$STEAM_COMPAT_MOUNTS\" > '" + probeResult + "'\n");
@@ -2857,6 +2863,7 @@ using(var holder=System.Diagnostics.Process.Start(leaseStart)!)
 
 await CheckR9(root, Check);
 await CheckMacOSPlatform(root, Check, Write);
+CheckLinuxProtonAndDiscreteGpu(root, Check, Write);
 
 Console.WriteLine($"{passed} checks passed. Test data: {root}");
 
@@ -4207,6 +4214,183 @@ static async Task CheckMacOSPlatform(string root, Action<bool, string> check, Ac
     using var macPad = new MacGamepadSource();
     check(macRoots.All(Directory.Exists) && !macPad.TryPoll(out _),
         "macOS MacSteamEnvironment and MacGamepadSource behave safely without native desktop dependencies");
+}
+
+static void CheckLinuxProtonAndDiscreteGpu(string root, Action<bool, string> check, Action<string, string> write)
+{
+    var gpuRoot = Path.Combine(root, "linux-proton-gpu");
+    var linux = new LinuxProcessLocale();
+
+    // 1) System compatibilitytools.d (e.g. Arch/EndeavourOS AUR proton-ge-bin) discovery & direct fallback over Wine.
+    var sysCompat = Path.Combine(gpuRoot, "usr-share-compat");
+    var aurProtonDir = Path.Combine(sysCompat, "proton-ge-bin");
+    var aurProton = Path.Combine(aurProtonDir, "proton");
+    write(aurProton, "#!/bin/sh\n");
+    write(Path.Combine(aurProtonDir, "toolmanifest.vdf"), "\"require_tool_appid\" \"4183110\"\n");
+    var wineBinDir = Path.Combine(gpuRoot, "bin");
+    var wineBin = Path.Combine(wineBinDir, "wine");
+    write(wineBin, "#!/bin/sh\n");
+    var gameDir = Path.Combine(gpuRoot, "game");
+    var gameExe = Path.Combine(gameDir, "Game.exe");
+    write(gameExe, "mz");
+    var nativeExe = Path.Combine(gameDir, "game.x86_64");
+    write(nativeExe, "elf");
+    Func<string, bool> fakeExec = File.Exists;
+
+    var tools = linux.DiscoverCompatibilityTools([], wineBinDir, fakeExec, [sysCompat]);
+    check(tools.Count == 2
+        && tools[0].Kind == CompatibilityToolKind.Proton
+        && tools[0].Name == "proton-ge-bin"
+        && tools[0].Path == Path.GetFullPath(aurProton)
+        && tools[1].Kind == CompatibilityToolKind.Wine
+        && tools[1].Path == Path.GetFullPath(wineBin),
+        "ADR-037 discovers system compatibilitytools.d Proton (proton-ge-bin) ahead of Wine");
+
+    var autoProtonPsi = linux.BuildStartInfo(
+        gameExe, gameDir, new GameLaunchOptions(),
+        steamRootsOverride: [],
+        pathEnvOverride: wineBinDir,
+        dataHomeOverride: gpuRoot,
+        isExecutable: fakeExec,
+        extraCompatDirsOverride: [sysCompat],
+        gpuOverride: DiscreteGpuInfo.None);
+    check(autoProtonPsi.FileName == Path.GetFullPath(aurProton)
+        && autoProtonPsi.ArgumentList.SequenceEqual(["run", gameExe])
+        && !string.IsNullOrWhiteSpace(autoProtonPsi.Environment["STEAM_COMPAT_CLIENT_INSTALL_PATH"]),
+        "ADR-037 auto-launch prefers system Proton over Wine and launches directly when Steam Linux Runtime is absent");
+
+    var wineFallbackPsi = linux.BuildStartInfo(
+        gameExe, gameDir, new GameLaunchOptions(),
+        steamRootsOverride: [],
+        pathEnvOverride: wineBinDir,
+        dataHomeOverride: gpuRoot,
+        isExecutable: fakeExec,
+        extraCompatDirsOverride: [],
+        gpuOverride: DiscreteGpuInfo.None);
+    check(wineFallbackPsi.FileName == Path.GetFullPath(wineBin)
+        && wineFallbackPsi.ArgumentList.SequenceEqual([gameExe]),
+        "ADR-037 falls back cleanly to Wine when no Proton is installed");
+
+    // 2) Hybrid Intel + NVIDIA RTX (driver=nvidia + nvidia_icd.json) -> ReadyNvidia + PRIME + MESA_VK_DEVICE_SELECT.
+    void MakePciDevice(string pciDir, string slot, string cls, string vendor, string device, string? bootVga)
+    {
+        var dev = Path.Combine(pciDir, slot);
+        write(Path.Combine(dev, "class"), cls + "\n");
+        write(Path.Combine(dev, "vendor"), vendor + "\n");
+        write(Path.Combine(dev, "device"), device + "\n");
+        if (bootVga is not null) write(Path.Combine(dev, "boot_vga"), bootVga + "\n");
+    }
+
+    var pciHybridNv = Path.Combine(gpuRoot, "pci-hybrid-nv");
+    MakePciDevice(pciHybridNv, "0000_00_02.0", "0x030000", "0x8086", "0x46a6", "1");
+    MakePciDevice(pciHybridNv, "0000_01_00.0", "0x030200", "0x10de", "0x25a0", null);
+    var vkNvDir = Path.Combine(gpuRoot, "vk-nv");
+    write(Path.Combine(vkNvDir, "nvidia_icd.json"), "{}");
+    var osEndeavour = Path.Combine(gpuRoot, "os-endeavour");
+    write(osEndeavour, "PRETTY_NAME=\"EndeavourOS\"\nID=\"endeavouros\"\nID_LIKE=\"arch\"\n");
+
+    var nvReady = LinuxGpuOffload.Detect(
+        pciHybridNv, [vkNvDir], [], [], osEndeavour,
+        d => Path.GetFileName(d) == "0000_01_00.0" ? "nvidia" : "i915");
+    check(nvReady.Status == DiscreteGpuStatus.ReadyNvidia
+        && nvReady.Vendor == GpuVendor.Nvidia
+        && nvReady.VendorHex == "10de"
+        && nvReady.DeviceHex == "25a0"
+        && nvReady.DriverName == "nvidia",
+        "ADR-037 detects hybrid Intel + NVIDIA 3D controller with active driver and Vulkan ICD");
+
+    var nvLaunchPsi = linux.BuildStartInfo(
+        nativeExe, gameDir, new GameLaunchOptions { UseDiscreteGpu = true },
+        steamRootsOverride: [], pathEnvOverride: "", dataHomeOverride: gpuRoot,
+        isExecutable: fakeExec, extraCompatDirsOverride: [], gpuOverride: nvReady);
+    check(nvLaunchPsi.Environment["__NV_PRIME_RENDER_OFFLOAD"] == "1"
+        && nvLaunchPsi.Environment["__GLX_VENDOR_LIBRARY_NAME"] == "nvidia"
+        && nvLaunchPsi.Environment["__VK_LAYER_NV_optimus"] == "NVIDIA_only"
+        && nvLaunchPsi.Environment["MESA_VK_DEVICE_SELECT"] == "10de:25a0!",
+        "ADR-037 applies NVIDIA PRIME offload and MESA_VK_DEVICE_SELECT on game launch");
+
+    var nvDisabledPsi = linux.BuildStartInfo(
+        nativeExe, gameDir, new GameLaunchOptions { UseDiscreteGpu = false },
+        steamRootsOverride: [], pathEnvOverride: "", dataHomeOverride: gpuRoot,
+        isExecutable: fakeExec, extraCompatDirsOverride: [], gpuOverride: nvReady);
+    check(!nvDisabledPsi.Environment.ContainsKey("__NV_PRIME_RENDER_OFFLOAD")
+        && !nvDisabledPsi.Environment.ContainsKey("MESA_VK_DEVICE_SELECT"),
+        "ADR-037 omits discrete GPU offload variables when UseDiscreteGpu is disabled");
+
+    var nvOverridePsi = linux.BuildStartInfo(
+        nativeExe, gameDir, new GameLaunchOptions
+        {
+            UseDiscreteGpu = true,
+            EnvOverrides = [new KeyValuePair<string, string>("__NV_PRIME_RENDER_OFFLOAD", "0")]
+        },
+        steamRootsOverride: [], pathEnvOverride: "", dataHomeOverride: gpuRoot,
+        isExecutable: fakeExec, extraCompatDirsOverride: [], gpuOverride: nvReady);
+    check(nvOverridePsi.Environment["__NV_PRIME_RENDER_OFFLOAD"] == "0",
+        "ADR-037 lets per-work LaunchEnv overrides take precedence over default GPU offload");
+
+    // 3) Hybrid Intel + AMD dGPU -> ReadyMesaPrime + DRI_PRIME=pci-... + MESA_VK_DEVICE_SELECT.
+    var pciHybridAmd = Path.Combine(gpuRoot, "pci-hybrid-amd");
+    MakePciDevice(pciHybridAmd, "0000_00_02.0", "0x030000", "0x8086", "0x46a6", "1");
+    MakePciDevice(pciHybridAmd, "0000_03_00.0", "0x030000", "0x1002", "0x744c", "0");
+    var vkAmdDir = Path.Combine(gpuRoot, "vk-amd");
+    write(Path.Combine(vkAmdDir, "radeon_icd.x86_64.json"), "{}");
+    var amdReady = LinuxGpuOffload.Detect(
+        pciHybridAmd, [vkAmdDir], [], [], osEndeavour,
+        d => Path.GetFileName(d) == "0000_03_00.0" ? "amdgpu" : "i915");
+    var amdColonSlot = amdReady with { PciSlot = "0000:03:00.0" };
+    var amdPsi = linux.BuildStartInfo(
+        nativeExe, gameDir, new GameLaunchOptions { UseDiscreteGpu = true },
+        steamRootsOverride: [], pathEnvOverride: "", dataHomeOverride: gpuRoot,
+        isExecutable: fakeExec, extraCompatDirsOverride: [], gpuOverride: amdColonSlot);
+    check(amdReady.Status == DiscreteGpuStatus.ReadyMesaPrime
+        && amdPsi.Environment["DRI_PRIME"] == "pci-0000_03_00_0"
+        && amdPsi.Environment["MESA_VK_DEVICE_SELECT"] == "1002:744c!",
+        "ADR-037 applies DRI_PRIME PCI slot and MESA_VK_DEVICE_SELECT for hybrid AMD discrete GPU");
+
+    // 4) Missing NVIDIA driver (nouveau / missing userspace) produces distro-specific install recommendations.
+    var nvMissingEndeavour = LinuxGpuOffload.Detect(
+        pciHybridNv, [], [], [], osEndeavour,
+        d => Path.GetFileName(d) == "0000_01_00.0" ? "nouveau" : "i915");
+    check(nvMissingEndeavour.Status == DiscreteGpuStatus.DriverMissing
+        && nvMissingEndeavour.Vendor == GpuVendor.Nvidia
+        && nvMissingEndeavour.InstallCommand is not null
+        && nvMissingEndeavour.InstallCommand.Contains("nvidia-inst", StringComparison.Ordinal),
+        "ADR-037 flags missing NVIDIA driver on EndeavourOS with nvidia-inst / pacman recommendation");
+
+    var distroCases = new (string OsContent, string ExpectedSnippet, bool ExpectedImmutable)[]
+    {
+        ("ID=arch\nPRETTY_NAME=\"Arch Linux\"\n", "pacman -S nvidia-open", false),
+        ("ID=ubuntu\nPRETTY_NAME=\"Ubuntu 24.04 LTS\"\n", "ubuntu-drivers install", false),
+        ("ID=debian\nPRETTY_NAME=\"Debian GNU/Linux 12\"\n", "apt install nvidia-driver", false),
+        ("ID=fedora\nPRETTY_NAME=\"Fedora Linux 41\"\n", "dnf install akmod-nvidia", false),
+        ("ID=opensuse-tumbleweed\nPRETTY_NAME=\"openSUSE Tumbleweed\"\n", "zypper install-new-recommends", false),
+        ("ID=steamos\nPRETTY_NAME=\"SteamOS\"\n", "", true)
+    };
+    for (var i = 0; i < distroCases.Length; i++)
+    {
+        var osFile = Path.Combine(gpuRoot, $"os-{i}");
+        write(osFile, distroCases[i].OsContent);
+        var info = LinuxGpuOffload.Detect(pciHybridNv, [], [], [], osFile, d => Path.GetFileName(d) == "0000_01_00.0" ? null : "i915");
+        var ok = info.Status == DiscreteGpuStatus.DriverMissing
+            && info.IsImmutableOs == distroCases[i].ExpectedImmutable
+            && (distroCases[i].ExpectedImmutable
+                ? info.InstallCommand is null
+                : info.InstallCommand is not null && info.InstallCommand.Contains(distroCases[i].ExpectedSnippet, StringComparison.Ordinal));
+        check(ok, $"ADR-037 recommends distro-specific NVIDIA driver guidance for case {i}");
+    }
+
+    // 5) vfio-pci passthrough dGPU is ignored; single working GPU is NotApplicable; legacy AppSettings defaults UseDiscreteGpu=true.
+    var vfioInfo = LinuxGpuOffload.Detect(
+        pciHybridNv, [], [], [], osEndeavour,
+        d => Path.GetFileName(d) == "0000_01_00.0" ? "vfio-pci" : "i915");
+    var pciSingleIntel = Path.Combine(gpuRoot, "pci-single-intel");
+    MakePciDevice(pciSingleIntel, "0000_00_02.0", "0x030000", "0x8086", "0x46a6", "1");
+    var singleInfo = LinuxGpuOffload.Detect(pciSingleIntel, [], [], [], osEndeavour, _ => "i915");
+    var legacyAppSettings = JsonSerializer.Deserialize("{\"UiLocale\":\"ja\"}", AppJsonContext.Default.AppSettings);
+    check(vfioInfo.Status == DiscreteGpuStatus.NotApplicable
+        && singleInfo.Status == DiscreteGpuStatus.NotApplicable
+        && legacyAppSettings is not null && legacyAppSettings.UseDiscreteGpu,
+        "ADR-037 ignores vfio-pci passthrough and single non-NVIDIA GPUs, and defaults AppSettings.UseDiscreteGpu to true");
 }
 
 sealed class R8DelegateHandler(Func<HttpRequestMessage, HttpResponseMessage> handler) : HttpMessageHandler
