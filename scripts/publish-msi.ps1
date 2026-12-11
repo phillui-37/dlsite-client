@@ -11,7 +11,20 @@ $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 $AotDir = Join-Path $Root "artifacts\aot-win-x64"
 $MsiOut = Join-Path $Root "artifacts\msi"
+$Fsproj = Join-Path $Root "src\DlsiteClient.App\DlsiteClient.App.fsproj"
 $Wxs = Join-Path $Root "packaging\windows\Product.wxs"
+
+[xml]$fsprojXml = Get-Content -LiteralPath $Fsproj -Raw
+$appVersion = ([string]($fsprojXml.Project.PropertyGroup.Version | Where-Object { $_ } | Select-Object -First 1)).Trim()
+if ($appVersion -notmatch '^((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?$') {
+    throw "Invalid <Version> '$appVersion' in $Fsproj"
+}
+$expectedMsiVersion = $Matches[1]
+[xml]$wxsXml = Get-Content -LiteralPath $Wxs -Raw
+$wxsVersion = ([string]$wxsXml.Wix.Package.Version).Trim()
+if ($wxsVersion -ne $expectedMsiVersion) {
+    throw "Product.wxs Version '$wxsVersion' does not match $Fsproj numeric core '$expectedMsiVersion'."
+}
 
 if (-not $SkipPublish -or -not (Test-Path (Join-Path $AotDir "DlsiteClient.App.exe"))) {
     Write-Host "Publishing current AOT payload ..."
@@ -43,7 +56,9 @@ if (-not $wix) {
 }
 
 New-Item -ItemType Directory -Force -Path $MsiOut | Out-Null
-$msi = Join-Path $MsiOut "DlsiteClient-0.1.2-win-x64.msi"
+Get-ChildItem -LiteralPath $MsiOut -Filter "DlsiteClient-*-win-x64.msi" -File -ErrorAction SilentlyContinue | Remove-Item -Force
+Get-ChildItem -LiteralPath $MsiOut -Filter "DlsiteClient-*-win-x64.wixpdb" -File -ErrorAction SilentlyContinue | Remove-Item -Force
+$msi = Join-Path $MsiOut "DlsiteClient-$appVersion-win-x64.msi"
 
 # Use native Windows Installer dual-purpose scope. Do not patch SummaryInformation:
 # the UAC-compliant bit makes Windows Installer ignore MSIINSTALLPERUSER.

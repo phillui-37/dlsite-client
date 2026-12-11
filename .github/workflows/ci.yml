@@ -20,7 +20,29 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  verify-version:
+    if: github.repository == 'phillui-37/dlsite-client' && github.event_name != 'pull_request'
+    runs-on: [self-hosted, Linux, X64, xps, linux-x64, dlsite-appimage]
+    timeout-minutes: 5
+    outputs:
+      app_version: ${{ steps.version.outputs.app_version }}
+      msi_version: ${{ steps.version.outputs.msi_version }}
+      is_prerelease: ${{ steps.version.outputs.is_prerelease }}
+      msi_filename: ${{ steps.version.outputs.msi_filename }}
+      appimage_filename: ${{ steps.version.outputs.appimage_filename }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Validate manifest versions and release tag
+        id: version
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            python3 scripts/check-release-version.py --tag "${GITHUB_REF_NAME}" --github-output "${GITHUB_OUTPUT}"
+          else
+            python3 scripts/check-release-version.py --github-output "${GITHUB_OUTPUT}"
+          fi
+
   windows:
+    needs: [verify-version]
     if: github.repository == 'phillui-37/dlsite-client' && github.event_name != 'pull_request'
     runs-on: [self-hosted, Windows, X64, dlsite-build]
     timeout-minutes: 45
@@ -66,7 +88,7 @@ jobs:
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: windows-msi
-          path: artifacts/msi/*.msi
+          path: artifacts/msi/${{ needs.verify-version.outputs.msi_filename }}
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
@@ -78,6 +100,7 @@ jobs:
           retention-days: 14
 
   linux:
+    needs: [verify-version]
     if: github.repository == 'phillui-37/dlsite-client' && github.event_name != 'pull_request'
     runs-on: [self-hosted, Linux, X64, xps, linux-x64, dlsite-appimage]
     timeout-minutes: 45
@@ -89,6 +112,8 @@ jobs:
         with:
           global-json-file: global.json
       - name: Run checks and package AppImage in Ubuntu 24.04 Podman
+        env:
+          APPIMAGE_NAME: ${{ needs.verify-version.outputs.appimage_filename }}
         run: |
           CID="dlsite-ci-linux-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           trap 'podman rm -f "$CID" >/dev/null 2>&1 || true' EXIT
@@ -104,6 +129,7 @@ jobs:
             -e DOTNET_CLI_TELEMETRY_OPTOUT=1 \
             -e AVALONIA_TELEMETRY_OPTOUT=1 \
             -e DOTNET_EnableDiagnostics=0 \
+            -e APPIMAGE_NAME="$APPIMAGE_NAME" \
             localhost/ci-dlsite-ubuntu2404:latest \
             bash -lc '
               set -euo pipefail
@@ -114,23 +140,26 @@ jobs:
               bash scripts/publish-appimage.sh
               mkdir -p /tmp/appimage-check
               cd /tmp/appimage-check
-              chmod +x /workspace/artifacts/appimage/DlsiteClient-linux-x64.AppImage
-              /workspace/artifacts/appimage/DlsiteClient-linux-x64.AppImage --appimage-extract >/dev/null
+              chmod +x "/workspace/artifacts/appimage/${APPIMAGE_NAME}"
+              "/workspace/artifacts/appimage/${APPIMAGE_NAME}" --appimage-extract >/dev/null
               test -x squashfs-root/AppRun
               test -x squashfs-root/usr/bin/7zz
               test -f squashfs-root/usr/bin/DlsiteClient.App
+              test -f squashfs-root/usr/bin/locales/ja.json
+              test -f squashfs-root/usr/bin/locales/zh-TW.json
               test -f squashfs-root/dlsite-client.png
               find squashfs-root -name "libwebkit2gtk-4.1.so*" -print -quit | grep .
             '
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: linux-appimage
-          path: artifacts/appimage/*.AppImage
+          path: artifacts/appimage/${{ needs.verify-version.outputs.appimage_filename }}
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
 
   macos:
+    needs: [verify-version]
     if: github.repository == 'phillui-37/dlsite-client' && github.event_name != 'pull_request' && !(github.event_name == 'workflow_dispatch' && inputs.skip_macos == true)
     runs-on: [self-hosted, macOS, ARM64, mbp, macos-arm64]
     timeout-minutes: 45
@@ -159,14 +188,21 @@ jobs:
 
   release:
     if: github.repository == 'phillui-37/dlsite-client' && startsWith(github.ref, 'refs/tags/v')
-    needs: [windows, linux]
+    needs: [verify-version, windows, linux]
     runs-on: [self-hosted, Windows, X64, dlsite-build]
+    timeout-minutes: 15
     permissions:
       contents: write
     defaults:
       run:
         shell: pwsh
     steps:
+      - name: Clean release staging directory
+        run: |
+          if (Test-Path -LiteralPath release-assets) {
+            Remove-Item -LiteralPath release-assets -Recurse -Force
+          }
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
       - uses: actions/download-artifact@v8.0.2
         with:
           name: windows-msi
@@ -175,13 +211,70 @@ jobs:
         with:
           name: linux-appimage
           path: release-assets
-      - name: Publish release and checksums
+      - name: Verify release assets, generate checksums, and publish
         env:
           GH_TOKEN: ${{ github.token }}
+          EXPECTED_MSI: ${{ needs.verify-version.outputs.msi_filename }}
+          EXPECTED_APPIMAGE: ${{ needs.verify-version.outputs.appimage_filename }}
+          IS_PRERELEASE: ${{ needs.verify-version.outputs.is_prerelease }}
         run: |
-          $assets = Get-ChildItem release-assets -File
-          $checksums = $assets | ForEach-Object { (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant() + '  ' + $_.Name }
-          $checksums | Set-Content release-assets/SHA256SUMS.txt -Encoding utf8NoBOM
-          $releaseFiles = (Get-ChildItem release-assets -File).FullName
-          gh release create $env:GITHUB_REF_NAME --repo $env:GITHUB_REPOSITORY --verify-tag --generate-notes @releaseFiles
-          if ($LASTEXITCODE -ne 0) { throw 'Release publication failed' }
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:EXPECTED_MSI -or -not $env:EXPECTED_APPIMAGE) {
+            throw 'Missing expected release artifact filenames from verify-version.'
+          }
+          [string[]]$expectedNames = @($env:EXPECTED_MSI, $env:EXPECTED_APPIMAGE)
+          [System.Array]::Sort($expectedNames, [System.StringComparer]::Ordinal)
+          [string[]]$actualNames = @(Get-ChildItem -LiteralPath release-assets -File | ForEach-Object { $_.Name })
+          [System.Array]::Sort($actualNames, [System.StringComparer]::Ordinal)
+          if ($actualNames.Count -ne $expectedNames.Count -or ($actualNames -join '|') -ne ($expectedNames -join '|')) {
+            throw "Unexpected release asset set. Expected: $($expectedNames -join ', '); Actual: $($actualNames -join ', ')"
+          }
+          $actualFiles = @($expectedNames | ForEach-Object { Get-Item -LiteralPath (Join-Path release-assets $_) })
+          foreach ($file in $actualFiles) {
+            if ($file.Length -le 0) { throw "Release asset is empty: $($file.Name)" }
+          }
+          $checksumLines = $actualFiles | ForEach-Object {
+            (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant() + '  ' + $_.Name
+          }
+          $sumsPath = [System.IO.Path]::GetFullPath((Join-Path release-assets 'SHA256SUMS.txt'))
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          [System.IO.File]::WriteAllText($sumsPath, (($checksumLines -join "`n") + "`n"), $utf8NoBom)
+          $rawBytes = [System.IO.File]::ReadAllBytes($sumsPath)
+          if ($rawBytes.Length -ge 3 -and $rawBytes[0] -eq 0xEF -and $rawBytes[1] -eq 0xBB -and $rawBytes[2] -eq 0xBF) {
+            throw 'SHA256SUMS.txt must not contain a UTF-8 BOM'
+          }
+          if ($rawBytes -contains 0x0D) {
+            throw 'SHA256SUMS.txt must use LF line endings'
+          }
+          $releaseFiles = @($actualFiles | ForEach-Object { $_.FullName }) + @($sumsPath)
+          $tag = $env:GITHUB_REF_NAME
+          $repo = $env:GITHUB_REPOSITORY
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          $viewOutput = & gh release view $tag --repo $repo --json isDraft 2>&1
+          $viewExit = $LASTEXITCODE
+          $ErrorActionPreference = $prevEap
+          $viewText = ($viewOutput | ForEach-Object { "$_" }) -join "`n"
+          if ($viewExit -eq 0) {
+            $existing = $viewText | ConvertFrom-Json
+            if (-not $existing.isDraft) {
+              throw "Release $tag is already published; refusing to overwrite published release assets."
+            }
+            & gh release upload $tag --repo $repo --clobber @releaseFiles
+            if ($LASTEXITCODE -ne 0) { throw 'Draft release asset upload failed' }
+          } elseif ($viewText -match 'release not found') {
+            $createArgs = @('release', 'create', $tag, '--repo', $repo, '--verify-tag', '--generate-notes')
+            if ($env:IS_PRERELEASE -eq 'true') {
+              $createArgs += '--prerelease'
+            }
+            & gh @createArgs @releaseFiles
+            if ($LASTEXITCODE -ne 0) { throw 'Release publication failed' }
+          } else {
+            throw "Failed to inspect existing release state for ${tag}: $viewText"
+          }
+      - name: Cleanup release staging directory
+        if: always()
+        run: |
+          if (Test-Path -LiteralPath release-assets) {
+            Remove-Item -LiteralPath release-assets -Recurse -Force
+          }

@@ -159,9 +159,9 @@ Clean-room Nest replacement for library management only. Windows and Linux suppo
 - Ship the approved library, platform, installer, filter, tag and launch changes as v0.1.2. Produce a fresh Windows Native AOT MSI and Linux AppImage; publish release assets and SHA-256 checksums to the existing repository.
 - Run core/UI tests and package checks before publishing. Remove obsolete images, duplicate payloads and test output; retain local conversation records, final validation logs and the reusable VM.
 
-## Local GitHub Actions runner
+## Local GitHub Actions runners and release pipeline
 
-Run trusted CI and release workflows on this PC. Build Windows MSI on the host and AppImage in the local Linux VM. Hold release publication until the workflows pass.
+Run trusted CI and release workflows exclusively on the self-hosted `ai-infra` runners (Windows workstation for MSI + release publication, XPS Podman Ubuntu 24.04 for Linux tests + AppImage, MacBook Pro ARM64 for cross-platform checks). Validate manifest version parity (`DlsiteClient.App.fsproj` SemVer, `Product.wxs` numeric MSI core, and `v*` git tag on tag builds) before building. Emit versioned Windows MSI and Linux AppImage artifacts, verify MSI `ProductVersion` during installer checks, clean self-hosted staging directories before download and after publish, generate UTF-8 no-BOM LF `SHA256SUMS.txt`, mark SemVer prerelease tags with `--prerelease`, support uploading assets to an existing draft release, and refuse to overwrite an already-published release. Hold release publication until `verify-version`, `windows`, and `linux` pass.
 
 ## Credential helper early exit
 

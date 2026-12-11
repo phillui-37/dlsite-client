@@ -13,6 +13,8 @@ SKIP_PUBLISH=false
 for arg in "$@"; do
   case "$arg" in --aot) AOT=true;; --skip-publish) SKIP_PUBLISH=true;; *) echo "Unknown argument: $arg" >&2; exit 2;; esac
 done
+APP_VERSION="$(python3 "${ROOT}/scripts/check-release-version.py" --print-version)"
+OUT_IMAGE="${ROOT}/artifacts/appimage/DlsiteClient-${APP_VERSION}-linux-x64.AppImage"
 
 echo "==> Publish ${RID} (${TFM}, AOT=${AOT})"
 rm -rf "${APPDIR}"
@@ -67,7 +69,7 @@ cp "${APPDIR}/dlsite-client.png" "${APPDIR}/usr/share/icons/hicolor/256x256/apps
 
 echo "==> AppDir ready: ${APPDIR}"
 echo "    To wrap with appimagetool (if installed):"
-echo "    appimagetool \"${APPDIR}\" \"${ROOT}/artifacts/appimage/DlsiteClient-linux-x64.AppImage\""
+echo "    appimagetool \"${APPDIR}\" \"${OUT_IMAGE}\""
 
 if ! command -v appimagetool >/dev/null 2>&1; then
   APPIMAGETOOL_VERSION="1.9.1"
@@ -86,11 +88,12 @@ else
 fi
 if [[ -x "$APPIMAGE_TOOL" ]]; then
   mkdir -p "${ROOT}/artifacts/appimage"
-  TEMP_IMAGE="${ROOT}/artifacts/appimage/DlsiteClient-linux-x64.AppImage.new"
+  TEMP_IMAGE="${OUT_IMAGE}.new"
   trap 'rm -f "$TEMP_IMAGE"' EXIT
   ARCH=x86_64 "$APPIMAGE_TOOL" "${APPDIR}" "$TEMP_IMAGE"
-  mv -f "$TEMP_IMAGE" "${ROOT}/artifacts/appimage/DlsiteClient-linux-x64.AppImage"
-  echo "==> AppImage: ${ROOT}/artifacts/appimage/DlsiteClient-linux-x64.AppImage"
+  mv -f "$TEMP_IMAGE" "$OUT_IMAGE"
+  find "${ROOT}/artifacts/appimage" -maxdepth 1 -type f -name 'DlsiteClient-*.AppImage' ! -name "$(basename "$OUT_IMAGE")" -delete
+  echo "==> AppImage: ${OUT_IMAGE}"
 else
   echo "appimagetool is required; AppDir is available for diagnosis." >&2
   exit 1

@@ -27,4 +27,8 @@ These follow-up results are from `D:\projects\dlsite-client` after merging the w
 
 ## Retirement of VMware Linux build VM scripts — 2026-12-09
 
-`scripts/start-build-vm.ps1` and `scripts/start-linux-runner.sh` were removed after migrating Linux CI from the local VMware build VM to the XPS 15 self-hosted runner running rootless Podman (`localhost/ci-dlsite-ubuntu2404:latest`). The `scripts/` inventory is now 6 scripts (`build.ps1`, `publish-aot.ps1`, `publish-msi.ps1`, `test-msi.ps1`, `bundle-webkit.py`, `publish-appimage.sh`), enforced by [script_contract_tests.py](../tests/script_contract_tests.py).
+`scripts/start-build-vm.ps1` and `scripts/start-linux-runner.sh` were removed after migrating Linux CI from the local VMware build VM to the XPS 15 self-hosted runner running rootless Podman (`localhost/ci-dlsite-ubuntu2404:latest`).
+
+## Release pipeline version gate — 2026-12-11
+
+Added `scripts/check-release-version.py` and removed hardcoded `0.1.2` filenames from `publish-msi.ps1`, `test-msi.ps1`, and `publish-appimage.sh` (all derive the version dynamically from `src/DlsiteClient.App/DlsiteClient.App.fsproj`). The `scripts/` inventory is now 7 scripts (`build.ps1`, `publish-aot.ps1`, `publish-msi.ps1`, `test-msi.ps1`, `bundle-webkit.py`, `publish-appimage.sh`, `check-release-version.py`), enforced by [script_contract_tests.py](../tests/script_contract_tests.py).
