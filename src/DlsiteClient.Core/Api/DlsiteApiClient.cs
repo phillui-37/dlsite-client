@@ -350,7 +350,7 @@ public sealed class DlsiteApiClient
     internal HttpClient CreateDownloadClient(string? sessionIdOverride, HttpMessageHandler innerHandler)
     {
         var sid = ResolveAuthedSession(sessionIdOverride);
-        var handler = new ScopedSessionDownloadHandler(innerHandler, sid, AllowLoopbackSessionOriginsForTest);
+        var handler = new ScopedSessionDownloadHandler(innerHandler, sid, _logger, AllowLoopbackSessionOriginsForTest);
         var client = new HttpClient(handler, disposeHandler: true)
         {
             Timeout = TimeSpan.FromHours(6)
@@ -373,6 +373,7 @@ public sealed class DlsiteApiClient
     private sealed class ScopedSessionDownloadHandler(
         HttpMessageHandler innerHandler,
         string sessionId,
+        ILogger logger,
         bool allowLoopback = false,
         int maxRedirects = 10)
         : DelegatingHandler(innerHandler)
@@ -386,6 +387,11 @@ public sealed class DlsiteApiClient
                 throw new InvalidOperationException("Unsupported download URL scheme");
             }
             var method = request.Method;
+            var cookies = new CookieContainer
+            {
+                PerDomainCapacity = 50,
+                MaxCookieSize = 8192
+            };
             for (var hop = 0; ; hop++)
             {
                 var hopReq = new HttpRequestMessage(method, currentUri);
@@ -399,8 +405,29 @@ public sealed class DlsiteApiClient
                         continue;
                     hopReq.Headers.TryAddWithoutValidation(header.Key, header.Value);
                 }
+
+                var sentCookieNames = new List<string>();
+                var cookieParts = new List<string>();
                 if (approvedHop)
-                    hopReq.Headers.TryAddWithoutValidation("Cookie", $"__DLsite_SID={sessionId};");
+                {
+                    cookieParts.Add($"__DLsite_SID={sessionId}");
+                    sentCookieNames.Add("__DLsite_SID");
+                }
+                var jarHeader = cookies.GetCookieHeader(currentUri);
+                if (!string.IsNullOrWhiteSpace(jarHeader))
+                {
+                    foreach (var pair in jarHeader.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                    {
+                        var eq = pair.IndexOf('=');
+                        var name = eq > 0 ? pair[..eq].Trim() : pair;
+                        if (name.Equals("__DLsite_SID", StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        cookieParts.Add(pair);
+                        sentCookieNames.Add(name);
+                    }
+                }
+                if (cookieParts.Count > 0)
+                    hopReq.Headers.TryAddWithoutValidation("Cookie", string.Join("; ", cookieParts));
 
                 HttpResponseMessage response;
                 try
@@ -413,13 +440,64 @@ public sealed class DlsiteApiClient
                     throw;
                 }
                 response.RequestMessage ??= hopReq;
+
+                var setCookieCount = 0;
+                if (response.Headers.TryGetValues("Set-Cookie", out var setCookies))
+                {
+                    foreach (var setCookie in setCookies)
+                    {
+                        setCookieCount++;
+                        var eq = setCookie.IndexOf('=');
+                        var semi = setCookie.IndexOf(';');
+                        if (eq > 0 && (semi < 0 || eq < semi))
+                        {
+                            var name = setCookie[..eq].Trim();
+                            if (name.Equals("__DLsite_SID", StringComparison.OrdinalIgnoreCase))
+                                continue;
+                        }
+                        try
+                        {
+                            cookies.SetCookies(currentUri, setCookie);
+                        }
+                        catch (CookieException ex)
+                        {
+                            logger.LogDebug(ex, "Download hop {Hop} ignored invalid Set-Cookie from {Host}", hop, currentUri.Host);
+                        }
+                    }
+                }
+
                 var isRedirect = response.StatusCode is HttpStatusCode.MovedPermanently
                     or HttpStatusCode.Found
                     or HttpStatusCode.SeeOther
                     or HttpStatusCode.TemporaryRedirect
                     or HttpStatusCode.PermanentRedirect;
                 if (!isRedirect || response.Headers.Location is null || hop >= maxRedirects)
+                {
+                    if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+                    {
+                        logger.LogWarning(
+                            "Download hop {Hop} rejected ({Status}) at {Host}{Path} (approvedOrigin={Approved}, sentCookies={CookieNames}, setCookies={SetCookieCount})",
+                            hop,
+                            (int)response.StatusCode,
+                            currentUri.Host,
+                            currentUri.AbsolutePath,
+                            approvedHop,
+                            string.Join(",", sentCookieNames),
+                            setCookieCount);
+                    }
+                    else
+                    {
+                        logger.LogDebug(
+                            "Download hop {Hop} completed ({Status}) at {Host}{Path} (sentCookies={CookieNames}, setCookies={SetCookieCount})",
+                            hop,
+                            (int)response.StatusCode,
+                            currentUri.Host,
+                            currentUri.AbsolutePath,
+                            string.Join(",", sentCookieNames),
+                            setCookieCount);
+                    }
                     return response;
+                }
 
                 var location = response.Headers.Location;
                 var nextUri = location.IsAbsoluteUri ? location : new Uri(currentUri, location);
@@ -429,6 +507,15 @@ public sealed class DlsiteApiClient
                     hopReq.Dispose();
                     throw new InvalidOperationException("Unsupported redirect URL scheme");
                 }
+                logger.LogDebug(
+                    "Download hop {Hop} redirect ({Status}) {Host}{Path} -> {NextHost}{NextPath} (setCookies={SetCookieCount})",
+                    hop,
+                    (int)response.StatusCode,
+                    currentUri.Host,
+                    currentUri.AbsolutePath,
+                    nextUri.Host,
+                    nextUri.AbsolutePath,
+                    setCookieCount);
                 if (response.StatusCode == HttpStatusCode.SeeOther)
                     method = HttpMethod.Get;
                 response.Dispose();
