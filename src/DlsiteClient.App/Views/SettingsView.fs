@@ -310,7 +310,9 @@ let internal viewWithNavigation (navigationFlush: NavigationFlush ref) =
 
         let onLinux = RuntimeInformation.IsOSPlatform OSPlatform.Linux
         let onWindows = RuntimeInformation.IsOSPlatform OSPlatform.Windows
+        let onMacOS = RuntimeInformation.IsOSPlatform OSPlatform.OSX
         let showWindows, showLinux = defaultArg PlatformOverride (onWindows, onLinux)
+        let showMacOS = PlatformOverride.IsNone && onMacOS
 
         let persist (mutate: DlsiteClient.Core.Models.AppSettings -> unit) =
             runAsyncUnit
@@ -1169,6 +1171,26 @@ let internal viewWithNavigation (navigationFlush: NavigationFlush ref) =
                   ] ]
             else []
 
+        let macOSCard =
+            if showMacOS then
+                [ sectionCard "settings.macos" [
+                      settingRow "settings.winePath" (
+                          TextBox.create [
+                              TextBox.name "settings-wine-path"
+                              TextBox.watermark "/opt/homebrew/bin/wine64"
+                              TextBox.text protonPath.Current
+                              TextBox.onTextChanged (fun s ->
+                                  if s <> protonPath.Current then
+                                      protonPath.Set s
+                                      debouncer.Schedule("protonPath", fun () ->
+                                          persist (fun st ->
+                                              st.ProtonPath <-
+                                                  if String.IsNullOrWhiteSpace s then null
+                                                  else s.Trim())))
+                          ] :> IView)
+                  ] ]
+            else []
+
         let storageSummary = ctx.useState (None: BackupStorageSummary option)
         let storageLoading = ctx.useState false
         let storageGeneration = (ctx.useState (ref 0)).Current
@@ -1417,7 +1439,7 @@ let internal viewWithNavigation (navigationFlush: NavigationFlush ref) =
             ]
 
         let pageCards : IView list =
-            [ accountCard; environmentCard; localImportCard; downloadCard; backupCard; loggingCard; externalOpenCard; inputCard; appUpdateCard ] @ linuxCard @ windowsCard
+            [ accountCard; environmentCard; localImportCard; downloadCard; backupCard; loggingCard; externalOpenCard; inputCard; appUpdateCard ] @ linuxCard @ macOSCard @ windowsCard
 
         ScrollViewer.create [
             ScrollViewer.background Paper

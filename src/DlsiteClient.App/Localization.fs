@@ -62,6 +62,7 @@ let errorText (ex: exn) =
     | _ ->
         match ex.Message with
         | "secret-service-unavailable" -> t "auth.secretServiceUnavailable"
+        | "keychain-unavailable" -> t "auth.keychainUnavailable"
         | "steam-runtime-missing" -> t "launcher.steamRuntimeMissing"
         | message -> message
 

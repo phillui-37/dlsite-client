@@ -13,6 +13,7 @@ open DlsiteClient.Platform
 open DlsiteClient.Platform.Windows
 #else
 open DlsiteClient.Platform.Linux
+open DlsiteClient.Platform.MacOS
 #endif
 open DlsiteClient.App.Localization
 
@@ -154,14 +155,16 @@ let build (_args: string[]) : AppServices =
 #if WINDOWS
         WindowsPathConfig() :> IPathConfig
 #else
-        LinuxPathConfig() :> IPathConfig
+        if OperatingSystem.IsMacOS() then MacPathConfig() :> IPathConfig
+        else LinuxPathConfig() :> IPathConfig
 #endif
 
     let steam: ISteamEnvironment =
 #if WINDOWS
         WindowsSteamEnvironment() :> ISteamEnvironment
 #else
-        LinuxSteamEnvironment() :> ISteamEnvironment
+        if OperatingSystem.IsMacOS() then MacSteamEnvironment() :> ISteamEnvironment
+        else LinuxSteamEnvironment() :> ISteamEnvironment
 #endif
 
     Directory.CreateDirectory paths.AppDataRoot |> ignore
@@ -189,12 +192,20 @@ let build (_args: string[]) : AppServices =
     sc.AddSingleton<IStartupRegistration, WindowsStartupRegistration>() |> ignore
     sc.AddSingleton<IShell, WindowsShell>() |> ignore
 #else
-    sc.AddSingleton<IGamepadSource, LinuxGamepadSource>() |> ignore
-    sc.AddSingleton<ICredentialStore, LinuxCredentialStore>() |> ignore
-    sc.AddSingleton<IProtocolHandler, LinuxProtocolHandler>() |> ignore
-    sc.AddSingleton<IStartupRegistration, LinuxStartupRegistration>() |> ignore
-    sc.AddSingleton<IShell, LinuxShell>() |> ignore
-    sc.AddSingleton<IProcessLocale, LinuxProcessLocale>() |> ignore
+    if OperatingSystem.IsMacOS() then
+        sc.AddSingleton<IGamepadSource>(fun _ -> new MacGamepadSource() :> IGamepadSource) |> ignore
+        sc.AddSingleton<ICredentialStore>(fun _ -> MacCredentialStore() :> ICredentialStore) |> ignore
+        sc.AddSingleton<IProtocolHandler>(fun _ -> MacProtocolHandler() :> IProtocolHandler) |> ignore
+        sc.AddSingleton<IStartupRegistration>(fun _ -> MacStartupRegistration() :> IStartupRegistration) |> ignore
+        sc.AddSingleton<IShell>(fun _ -> MacShell() :> IShell) |> ignore
+        sc.AddSingleton<IProcessLocale>(fun _ -> MacProcessLocale(paths.AppDataRoot) :> IProcessLocale) |> ignore
+    else
+        sc.AddSingleton<IGamepadSource, LinuxGamepadSource>() |> ignore
+        sc.AddSingleton<ICredentialStore, LinuxCredentialStore>() |> ignore
+        sc.AddSingleton<IProtocolHandler, LinuxProtocolHandler>() |> ignore
+        sc.AddSingleton<IStartupRegistration, LinuxStartupRegistration>() |> ignore
+        sc.AddSingleton<IShell, LinuxShell>() |> ignore
+        sc.AddSingleton<IProcessLocale, LinuxProcessLocale>() |> ignore
 #endif
 
     sc.AddDlsiteCore(paths) |> ignore

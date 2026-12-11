@@ -95,6 +95,7 @@ def validate_versions(
         "is_prerelease": "true" if prerelease else "false",
         "msi_filename": f"DlsiteClient-{app_version}-win-x64.msi",
         "appimage_filename": f"DlsiteClient-{app_version}-linux-x64.AppImage",
+        "dmg_filename": f"DlsiteClient-{app_version}-macos-arm64.dmg",
     }
     return metadata, errors
 
@@ -105,6 +106,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--tag", help="Release tag or ref (e.g. v1.0.0 or refs/tags/v1.0.0)")
     parser.add_argument("--github-output", type=pathlib.Path, help="Append step outputs to GITHUB_OUTPUT file")
     parser.add_argument("--print-version", action="store_true", help="Print only app_version to stdout")
+    parser.add_argument("--print-core-version", action="store_true", help="Print only numeric core version (Major.Minor.Patch) to stdout")
     args = parser.parse_args(argv)
 
     try:
@@ -126,6 +128,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.print_version:
         print(metadata["app_version"])
+    elif args.print_core_version:
+        print(metadata["msi_version"])
     else:
         tag_note = f" matches tag {args.tag}" if args.tag else ""
         print(

@@ -126,5 +126,5 @@ public sealed class MediaOpenerService(
 
     private static bool IsInvalidApplication(int code) =>
         OperatingSystem.IsWindows() ? code is 2 or 3 or 5 or 191 or 192 or 193 or 216
-        : OperatingSystem.IsLinux() && code is 2 or 8 or 13;
+        : (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS()) && code is 2 or 8 or 13;
 }

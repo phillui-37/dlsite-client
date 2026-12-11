@@ -24,6 +24,9 @@ class SdkContracts(unittest.TestCase):
         self.assertIn(f'TFM="{TFM}"', appimage)
         self.assertRegex(appimage, r'APPIMAGETOOL_VERSION="\d+\.\d+\.\d+"')
         self.assertIn('releases/download/${APPIMAGETOOL_VERSION}/', appimage)
+        macos = (ROOT / "scripts/publish-macos.sh").read_text(encoding="utf-8")
+        self.assertIn(f'TFM="{TFM}"', macos)
+        self.assertIn('RID="osx-arm64"', macos)
 
     def test_ci_jobs_select_repo_sdk_before_running_dotnet(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")

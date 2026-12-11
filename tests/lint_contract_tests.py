@@ -253,12 +253,19 @@ class LintAndArchitectureContracts(unittest.TestCase):
         self.assertEqual(1, len(win_refs))
         self.assertIn("net11.0-windows", win_refs[0].attrib.get("Condition", ""))
 
-        linux_dir = SRC / "DlsiteClient.Platform.Linux"
-        for path in sorted(linux_dir.rglob("*.cs")):
-            source = path.read_text(encoding="utf-8")
-            self.assertNotIn("DlsiteClient.Platform.Windows", source, path.name)
-            self.assertNotIn("INestSettingsImporter", source, path.name)
-            self.assertNotIn("settings.xml", source, path.name)
+        for platform_dir in (SRC / "DlsiteClient.Platform.Linux", SRC / "DlsiteClient.Platform.MacOS"):
+            for path in sorted(platform_dir.rglob("*.cs")):
+                source = path.read_text(encoding="utf-8")
+                self.assertNotIn("DlsiteClient.Platform.Windows", source, path.name)
+                self.assertNotIn("INestSettingsImporter", source, path.name)
+                self.assertNotIn("settings.xml", source, path.name)
+
+        mac_refs = [
+            el for el in fsproj.iter("ProjectReference")
+            if "DlsiteClient.Platform.MacOS" in el.attrib.get("Include", "")
+        ]
+        self.assertEqual(1, len(mac_refs))
+        self.assertIn("'net11.0'", mac_refs[0].attrib.get("Condition", ""))
 
     def test_nest_importer_never_reads_credentials(self):
         """ADR-004: Nest settings.xml import reads libraryDirectory/cacheDirectory only, never credentials."""
@@ -341,6 +348,10 @@ class LintAndArchitectureContracts(unittest.TestCase):
         appimage = (ROOT / "scripts" / "publish-appimage.sh").read_text(encoding="utf-8")
         self.assertIn('packaging/assets/dlsite-client.png', appimage)
         self.assertNotIn("1x1 PNG placeholder", appimage)
+
+        macos = (ROOT / "scripts" / "publish-macos.sh").read_text(encoding="utf-8")
+        self.assertIn('packaging/assets/dlsite-client.png', macos)
+        self.assertIn('iconutil', macos)
 
         test_msi = (ROOT / "scripts" / "test-msi.ps1").read_text(encoding="utf-8")
         for prop in ("ARPPRODUCTICON", "ARPNOMODIFY", "Manufacturer", "AppIcon.ico"):

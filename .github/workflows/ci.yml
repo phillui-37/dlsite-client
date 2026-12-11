@@ -30,6 +30,7 @@ jobs:
       is_prerelease: ${{ steps.version.outputs.is_prerelease }}
       msi_filename: ${{ steps.version.outputs.msi_filename }}
       appimage_filename: ${{ steps.version.outputs.appimage_filename }}
+      dmg_filename: ${{ steps.version.outputs.dmg_filename }}
     steps:
       - uses: actions/checkout@v7.0.1
       - name: Validate manifest versions and release tag
@@ -185,10 +186,40 @@ jobs:
         run: |
           export PATH="/opt/homebrew/bin:$PATH"
           dotnet run --project tests/DlsiteClient.LibraryUiTests -c Release
+      - name: Package macOS app bundle and DMG
+        env:
+          DMG_NAME: ${{ needs.verify-version.outputs.dmg_filename }}
+        run: |
+          export PATH="$PATH:/opt/homebrew/bin"
+          bash scripts/publish-macos.sh
+          DMG_PATH="artifacts/macos/${DMG_NAME}"
+          test -s "${DMG_PATH}"
+          MOUNT_DIR="$(mktemp -d)"
+          trap 'hdiutil detach "${MOUNT_DIR}" -force >/dev/null 2>&1 || true; rm -rf "${MOUNT_DIR}"' EXIT
+          hdiutil attach "${DMG_PATH}" -nobrowse -readonly -mountpoint "${MOUNT_DIR}" >/dev/null
+          APP="${MOUNT_DIR}/DLsite Client.app"
+          test -d "${APP}"
+          test -L "${MOUNT_DIR}/Applications"
+          test -f "${APP}/Contents/Info.plist"
+          test -x "${APP}/Contents/MacOS/DlsiteClient.App"
+          test -x "${APP}/Contents/MacOS/tools/7zz"
+          test -f "${APP}/Contents/MacOS/locales/ja.json"
+          test -f "${APP}/Contents/MacOS/locales/zh-TW.json"
+          test -f "${APP}/Contents/Resources/dlsite-client.icns"
+          plutil -lint "${APP}/Contents/Info.plist"
+          codesign --verify --deep --strict "${APP}"
+          "${APP}/Contents/MacOS/tools/7zz" i | head -n 2
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: macos-dmg
+          path: artifacts/macos/${{ needs.verify-version.outputs.dmg_filename }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
 
   release:
     if: github.repository == 'phillui-37/dlsite-client' && startsWith(github.ref, 'refs/tags/v')
-    needs: [verify-version, windows, linux]
+    needs: [verify-version, windows, linux, macos]
     runs-on: [self-hosted, Windows, X64, dlsite-build]
     timeout-minutes: 15
     permissions:
@@ -211,18 +242,23 @@ jobs:
         with:
           name: linux-appimage
           path: release-assets
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: macos-dmg
+          path: release-assets
       - name: Verify release assets, generate checksums, and publish
         env:
           GH_TOKEN: ${{ github.token }}
           EXPECTED_MSI: ${{ needs.verify-version.outputs.msi_filename }}
           EXPECTED_APPIMAGE: ${{ needs.verify-version.outputs.appimage_filename }}
+          EXPECTED_DMG: ${{ needs.verify-version.outputs.dmg_filename }}
           IS_PRERELEASE: ${{ needs.verify-version.outputs.is_prerelease }}
         run: |
           $ErrorActionPreference = 'Stop'
-          if (-not $env:EXPECTED_MSI -or -not $env:EXPECTED_APPIMAGE) {
+          if (-not $env:EXPECTED_MSI -or -not $env:EXPECTED_APPIMAGE -or -not $env:EXPECTED_DMG) {
             throw 'Missing expected release artifact filenames from verify-version.'
           }
-          [string[]]$expectedNames = @($env:EXPECTED_MSI, $env:EXPECTED_APPIMAGE)
+          [string[]]$expectedNames = @($env:EXPECTED_MSI, $env:EXPECTED_APPIMAGE, $env:EXPECTED_DMG)
           [System.Array]::Sort($expectedNames, [System.StringComparer]::Ordinal)
           [string[]]$actualNames = @(Get-ChildItem -LiteralPath release-assets -File | ForEach-Object { $_.Name })
           [System.Array]::Sort($actualNames, [System.StringComparer]::Ordinal)

@@ -1,6 +1,6 @@
 # DLsite Client
 
-Cross-platform Nest replacement: **Avalonia.FuncUI (F#)** UI + **.NET 11** Core. Windows first; Linux via Proton/Wine + AppImage.
+Cross-platform Nest replacement: **Avalonia.FuncUI (F#)** UI + **.NET 11** Core. Windows (MSI), Linux/SteamOS (AppImage), and macOS Apple Silicon (DMG).
 
 Docs in [`docs/`](docs/) are the source of truth ([`AGENTS.md`](AGENTS.md)). Milestones **M0–M6** are complete ([`docs/MILESTONES.md`](docs/MILESTONES.md)).
 
@@ -43,6 +43,16 @@ dotnet run --project src/DlsiteClient.App -c Release -f net11.0
 ```
 
 Optional runtime: `secret-tool` (libsecret) for credentials; Proton or Wine for Windows game EXEs.
+
+### macOS (Apple Silicon)
+
+```bash
+dotnet build src/DlsiteClient.App/DlsiteClient.App.fsproj -c Release -f net11.0
+dotnet run --project src/DlsiteClient.App -c Release -f net11.0
+./scripts/publish-macos.sh             # self-contained osx-arm64 .app + ad-hoc codesign + .dmg
+```
+
+Uses macOS Keychain for credentials, native apps / OS default open for media and macOS games, and optional Wine / CrossOver / Whisky for Windows EXEs.
 
 Details: [`docs/PACKAGING.md`](docs/PACKAGING.md).
 

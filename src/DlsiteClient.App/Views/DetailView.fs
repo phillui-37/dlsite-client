@@ -166,7 +166,10 @@ let private detail (workno: string) (onBack: unit -> unit) (navigationFlush: Nav
 
         let onLinux = RuntimeInformation.IsOSPlatform OSPlatform.Linux
         let onWindows = RuntimeInformation.IsOSPlatform OSPlatform.Windows
+        let onMacOS = RuntimeInformation.IsOSPlatform OSPlatform.OSX
         let showWindows, showLinux = defaultArg PlatformOverride (onWindows, onLinux)
+        let showMacOS = PlatformOverride.IsNone && onMacOS
+        let showRunnerPicker = showLinux || showMacOS
         let fromWork read = work |> Option.bind (read >> Option.ofObj) |> Option.defaultValue ""
         let notes = ctx.useState (fromWork (fun w -> w.Notes))
         let notesError = ctx.useState ""
@@ -596,7 +599,7 @@ let private detail (workno: string) (onBack: unit -> unit) (navigationFlush: Nav
                 if not isExternalMedia then
                     argsError.Set(readArgs launchArgs.Current)
                     envError.Set(readEnv launchEnv.Current)
-                if showLinux && not isExternalMedia then
+                if showRunnerPicker && not isExternalMedia then
                     run
                         (fun () -> svc.Launcher.DiscoverCompatibilityTools() |> Seq.toList)
                         (fun found -> if active.Value then tools.Set found)
@@ -1068,7 +1071,7 @@ let private detail (workno: string) (onBack: unit -> unit) (navigationFlush: Nav
                     ]
                     for problem in Option.toList envError.Current do
                         TextBlock.create [ TextBlock.text (launchErrorText problem.Key problem.Line); TextBlock.foreground Error ]
-                    if showLinux then
+                    if showRunnerPicker then
                         let selectedRunnerIndex () =
                             let found = tools.Current
                             let customIndex = found.Length + 1

@@ -14,6 +14,7 @@ public static class SteamPaths
                     var name = process.ProcessName;
                     if (name.Equals("steam", StringComparison.OrdinalIgnoreCase) ||
                         name.Equals("steam.exe", StringComparison.OrdinalIgnoreCase) ||
+                        name.Equals("steam_osx", StringComparison.OrdinalIgnoreCase) ||
                         name.Equals("steamwebhelper", StringComparison.OrdinalIgnoreCase) ||
                         name.Equals("steamwebhelper.exe", StringComparison.OrdinalIgnoreCase))
                         return true;

@@ -18,6 +18,21 @@ module Program =
         Console.Error.WriteLine(String.Concat(title, ": ", msg))
         if RuntimeInformation.IsOSPlatform OSPlatform.Windows then
             MessageBoxW(0n, msg, title, 0x10u) |> ignore
+        elif RuntimeInformation.IsOSPlatform OSPlatform.OSX then
+            try
+                let psi =
+                    ProcessStartInfo(
+                        FileName = "/usr/bin/osascript",
+                        UseShellExecute = false,
+                        CreateNoWindow = true)
+                psi.ArgumentList.Add("-e")
+                psi.ArgumentList.Add("on run argv\ndisplay alert (item 1 of argv) message (item 2 of argv) as critical\nend run")
+                psi.ArgumentList.Add("--")
+                psi.ArgumentList.Add(title)
+                psi.ArgumentList.Add(msg)
+                use p = Process.Start(psi)
+                if not (isNull p) then p.WaitForExit(15_000) |> ignore
+            with _ -> ()
         else
             try
                 let psi =
