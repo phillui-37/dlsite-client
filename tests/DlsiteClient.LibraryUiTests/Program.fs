@@ -1741,7 +1741,7 @@ let checkExternalMediaUi () =
         path
     let player = fixtureFile "r6-apps" "external player.exe"
     let otherPlayer = fixtureFile "r6-apps" "second player.exe"
-    if OperatingSystem.IsLinux() then
+    if OperatingSystem.IsLinux() || OperatingSystem.IsMacOS() then
         for path in [player; otherPlayer] do File.SetUnixFileMode(path, UnixFileMode.UserRead ||| UnixFileMode.UserExecute)
     let media =
         [ "SOU", "album.m3u", "detail.openAudio"
