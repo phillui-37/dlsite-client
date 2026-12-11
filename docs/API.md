@@ -67,6 +67,7 @@ Client: Avalonia `WebAuthenticationBroker` (`Avalonia.Controls.WebView` 12.1.x M
 
 - Not in OpenAPI; Range resume client-side; cookie/session required
 - Domains from Nest `appsettings`: ApiDomain, DownloadDomain, LoginDomain, …
+- Download URLs on `www.dlsite.com` issue `302` redirects to download hosts (e.g. `download.dlsite.com`) accompanied by `Set-Cookie` headers (such as CloudFront signed cookies). `DlsiteApiClient.CreateDownloadClient` uses an isolated per-request `CookieContainer` inside `ScopedSessionDownloadHandler` so RFC-scoped redirect cookies are captured and replayed across redirect hops, while `__DLsite_SID` and `Authorization` remain strictly scoped to approved `*.dlsite.com` HTTPS origins (never leaked to cross-origin redirects).
 
 ## Locale query
 

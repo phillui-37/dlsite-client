@@ -3389,6 +3389,70 @@ static async Task CheckR8(string root, Action<bool, string> check)
         && string.IsNullOrEmpty(seenDownloadHeaders[3].Cookie),
         "R8 judge R4/R6: download client scopes SID cookie to DLsite HTTPS origins only (strips cross-origin redirects and loopback in production)");
 
+    // 1b) Redirect Set-Cookie replay (CloudFront signed cookies on .dlsite.com) without leaking across origins or duplicating SID.
+    var cfExpiry = DateTimeOffset.UtcNow.AddHours(1).ToString("R");
+    var cfSeen = new List<(string Url, string Cookie)>();
+    using var cfInner = new R8DelegateHandler(req =>
+    {
+        var url = req.RequestUri!.ToString();
+        var cookie = req.Headers.TryGetValues("Cookie", out var vals) ? string.Join("; ", vals) : "";
+        cfSeen.Add((url, cookie));
+        if (url == "https://www.dlsite.com/maniax/download/split/=/product_id/RJ01755201/file/1")
+        {
+            var redir = new HttpResponseMessage(HttpStatusCode.Found);
+            redir.Headers.Location = new Uri("https://download.dlsite.com/content/RJ01755201.zip");
+            redir.Headers.TryAddWithoutValidation("Set-Cookie", $"CloudFront-Policy=eyJQb2xpY3k_~1; Expires={cfExpiry}; Path=/content/; Domain=.dlsite.com; Secure; HttpOnly; SameSite=None");
+            redir.Headers.TryAddWithoutValidation("Set-Cookie", $"CloudFront-Signature=sig_abc~123; Expires={cfExpiry}; Path=/; Domain=.dlsite.com; Secure; HttpOnly");
+            redir.Headers.TryAddWithoutValidation("Set-Cookie", "CloudFront-Key-Pair-Id=KTEST12345; Path=/; Domain=dlsite.com; Secure; HttpOnly");
+            redir.Headers.TryAddWithoutValidation("Set-Cookie", "__DLsite_SID=stale-server-sid; Path=/; Domain=.dlsite.com; Secure; HttpOnly");
+            redir.Headers.TryAddWithoutValidation("Set-Cookie", "bad=val; Domain=evil.other.example");
+            return redir;
+        }
+        if (url == "https://download.dlsite.com/content/RJ01755201.zip")
+        {
+            var hasAllCf = cookie.Contains("CloudFront-Policy=eyJQb2xpY3k_~1", StringComparison.Ordinal)
+                && cookie.Contains("CloudFront-Signature=sig_abc~123", StringComparison.Ordinal)
+                && cookie.Contains("CloudFront-Key-Pair-Id=KTEST12345", StringComparison.Ordinal);
+            return new HttpResponseMessage(hasAllCf ? HttpStatusCode.OK : HttpStatusCode.Forbidden);
+        }
+        if (url == "https://www.dlsite.com/maniax/download/cross-origin")
+        {
+            var redir = new HttpResponseMessage(HttpStatusCode.Found);
+            redir.Headers.Location = new Uri("https://cdn.other.example/file.zip");
+            redir.Headers.TryAddWithoutValidation("Set-Cookie", "CloudFront-Signature=dlsite-only; Path=/; Domain=.dlsite.com; Secure; HttpOnly");
+            return redir;
+        }
+        if (url == "https://cdn.other.example/step1")
+        {
+            var redir = new HttpResponseMessage(HttpStatusCode.Found);
+            redir.Headers.Location = new Uri("https://cdn.other.example/step2");
+            redir.Headers.TryAddWithoutValidation("Set-Cookie", "cdn_token=ok; Path=/; Secure");
+            return redir;
+        }
+        return new HttpResponseMessage(HttpStatusCode.OK);
+    });
+    using (var cfClient = api.CreateDownloadClient("sid-live-authoritative", cfInner))
+    {
+        using var cfRes = await cfClient.GetAsync("https://www.dlsite.com/maniax/download/split/=/product_id/RJ01755201/file/1");
+        check(cfRes.StatusCode == HttpStatusCode.OK,
+            "Download handler replays .dlsite.com CloudFront Set-Cookie headers across 302 redirect to download.dlsite.com");
+        var hop1Cookie = cfSeen[1].Cookie;
+        check(hop1Cookie.Contains("__DLsite_SID=sid-live-authoritative", StringComparison.Ordinal)
+            && !hop1Cookie.Contains("stale-server-sid", StringComparison.Ordinal)
+            && hop1Cookie.Split("__DLsite_SID=", StringSplitOptions.None).Length == 2,
+            "Download handler keeps authoritative __DLsite_SID without duplication or server overwrite across redirects");
+
+        using var crossRes = await cfClient.GetAsync("https://www.dlsite.com/maniax/download/cross-origin");
+        check(crossRes.StatusCode == HttpStatusCode.OK && string.IsNullOrEmpty(cfSeen[3].Cookie),
+            "Download handler never leaks __DLsite_SID or .dlsite.com redirect cookies to cross-origin redirect targets");
+
+        using var extRes = await cfClient.GetAsync("https://cdn.other.example/step1");
+        check(extRes.StatusCode == HttpStatusCode.OK
+            && cfSeen[5].Cookie.Contains("cdn_token=ok", StringComparison.Ordinal)
+            && !cfSeen[5].Cookie.Contains("__DLsite_SID", StringComparison.Ordinal),
+            "Download handler forwards third-party host-scoped redirect cookies without attaching __DLsite_SID");
+    }
+
     // 2) Download filename sanitization blocks traversal and accepts clean filenames.
     check(DownloadQueueService.SanitizeDownloadFileName("RJ123456.zip") == "RJ123456.zip"
         && DownloadQueueService.SanitizeDownloadFileName("../escape.zip") is null
