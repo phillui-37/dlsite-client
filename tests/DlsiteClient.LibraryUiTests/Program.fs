@@ -2849,6 +2849,46 @@ let checkR9Ui () =
 
 checkR9Ui ()
 
+let checkLiveLoggingSwitch () =
+    let dir1 = Path.Combine(root, "live-log-1")
+    let dir2 = Path.Combine(root, "live-log-2")
+    use sink = new Services.SwitchableFileLogSink()
+    sink.Configure(dir1, "Information")
+    use serilogLogger =
+        Serilog.LoggerConfiguration()
+            .MinimumLevel.ControlledBy(sink.LevelSwitch)
+            .WriteTo.Sink(sink)
+            .CreateLogger()
+    let sc = Microsoft.Extensions.DependencyInjection.ServiceCollection()
+    Microsoft.Extensions.DependencyInjection.LoggingServiceCollectionExtensions.AddLogging(
+        sc,
+        Action<Microsoft.Extensions.Logging.ILoggingBuilder>(fun b ->
+            Microsoft.Extensions.Logging.LoggingBuilderExtensions.ClearProviders(b) |> ignore
+            Microsoft.Extensions.Logging.LoggingBuilderExtensions.SetMinimumLevel(b, Microsoft.Extensions.Logging.LogLevel.Trace) |> ignore
+            Serilog.SerilogLoggingBuilderExtensions.AddSerilog(b, serilogLogger, dispose = false) |> ignore)) |> ignore
+    use sp = Microsoft.Extensions.DependencyInjection.ServiceCollectionContainerBuilderExtensions.BuildServiceProvider(sc)
+    let logger = Microsoft.Extensions.DependencyInjection.ServiceProviderServiceExtensions.GetRequiredService<Microsoft.Extensions.Logging.ILogger<LibraryService>>(sp)
+    Microsoft.Extensions.Logging.LoggerExtensions.LogInformation(logger, "before-switch-info")
+    Microsoft.Extensions.Logging.LoggerExtensions.LogDebug(logger, "before-switch-debug-filtered")
+    sink.Configure(dir2, "Verbose")
+    Microsoft.Extensions.Logging.LoggerExtensions.LogTrace(logger, "after-switch-trace")
+    Microsoft.Extensions.Logging.LoggerExtensions.LogDebug(logger, "after-switch-debug")
+    Microsoft.Extensions.Logging.LoggerExtensions.LogInformation(logger, "after-switch-info")
+    (sink :> IDisposable).Dispose()
+    let dir1Files = Directory.GetFiles(dir1, "dlsite-client-*.log")
+    let dir2Files = Directory.GetFiles(dir2, "dlsite-client-*.log")
+    assertUi (dir1Files.Length = 1 && dir2Files.Length = 1) "Live log switch writes separate files to old and new log folders"
+    let log1 = File.ReadAllText(dir1Files.[0])
+    let log2 = File.ReadAllText(dir2Files.[0])
+    assertUi (log1.Contains("before-switch-info") && not (log1.Contains("before-switch-debug-filtered")) && not (log1.Contains("after-switch-info")))
+        "Old log directory keeps only pre-switch Information entries and stops receiving after switch"
+    assertUi (log2.Contains("after-switch-trace") && log2.Contains("after-switch-debug") && log2.Contains("after-switch-info"))
+        "Already-resolved ILogger immediately writes Verbose/Debug/Information to newly selected log directory"
+    Directory.Delete(dir1, true)
+    Directory.Delete(dir2, true)
+
+checkLiveLoggingSwitch ()
+
 Dialogs.setDefaultOwner None
 Dialogs.pickFolderOverride <- None
 window.Close()
@@ -2856,6 +2896,7 @@ Services.shared <- None
 Views.SettingsView.flushPendingSettings().GetAwaiter().GetResult()
 settings.FlushAsync().GetAwaiter().GetResult()
 provider.DisposeAsync().AsTask().GetAwaiter().GetResult()
+Services.closeLogging ()
 Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools()
 Directory.Delete(root, true)
 Console.WriteLine("Library UI selection checks passed.")

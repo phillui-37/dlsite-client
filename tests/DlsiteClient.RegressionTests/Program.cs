@@ -3094,6 +3094,53 @@ static async Task CheckR8(string root, Action<bool, string> check)
     check(missingArrSync.AccountsFailed >= 1 && r8Library.GetWork("RJ900005")?.AccountIds.Contains("acctB") == true,
         "R8 judge: missing data.purchases rejects page and preserves ownership");
 
+    // 2b. Live Nest past-end pagination shapes (page > 1 returning purchases:null, data:null, data:{}, data:[],
+    // and page 1 returning count:0 + purchases:null) terminate pagination cleanly, while corrupt/error pages still fail.
+    async Task<IReadOnlyList<ProductDto>> FetchWithPageBodies(string page1Body, string? page2Body = null)
+    {
+        var factory = new R9HttpFactory((_, req, _) =>
+        {
+            var query = req.RequestUri?.Query ?? "";
+            var body = query.Contains("page=2") && page2Body is not null ? page2Body : page1Body;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(body, Encoding.UTF8, "application/json")
+            });
+        });
+        var testApi = new DlsiteApiClient(factory, NullLogger<DlsiteApiClient>.Instance);
+        return await testApi.FetchAllPurchasesAsync("ja_JP", sessionIdOverride: "sid-page-end");
+    }
+
+    const string oneWorkPage1 = """{"meta":{"code":200},"data":{"page":1,"count":1,"purchases":[{"workno":"RJ990001","work_name":"Page One","maker_name":"Maker","work_type":"RPG","site_id":"maniax"}]}}""";
+    foreach (var (label, page2Json) in new[]
+    {
+        ("null purchases", """{"meta":{"code":200},"data":{"page":2,"count":0,"purchases":null}}"""),
+        ("null data", """{"meta":{"code":200},"data":null}"""),
+        ("empty data object", """{"meta":{"code":200},"data":{}}"""),
+        ("empty data array", """{"meta":{"code":200},"data":[]}"""),
+    })
+    {
+        var list = await FetchWithPageBodies(oneWorkPage1, page2Json);
+        check(list.Count == 1 && list[0].Workno == "RJ990001",
+            $"Nest past-end page ({label}) terminates pagination cleanly");
+    }
+
+    var zeroAccount = await FetchWithPageBodies("""{"meta":{"code":200},"data":{"page":1,"count":0,"purchases":null}}""");
+    check(zeroAccount.Count == 0, "Nest page 1 with explicit count=0 and null purchases returns empty library");
+
+    foreach (var (label, p1, p2) in new[]
+    {
+        ("page 1 null data", """{"meta":{"code":200},"data":null}""", (string?)null),
+        ("page 2 corrupt purchases string", oneWorkPage1, """{"meta":{"code":200},"data":{"purchases":"corrupt"}}"""),
+        ("page 2 meta error 500", oneWorkPage1, """{"meta":{"code":500},"data":null}"""),
+    })
+    {
+        var threw = false;
+        try { await FetchWithPageBodies(p1, p2); }
+        catch (InvalidOperationException) { threw = true; }
+        check(threw, $"Nest malformed/error purchases response ({label}) still fails loudly");
+    }
+
     // 3. RestoreAsync respects durable NeedsRelogin even if stale credential lingers, and drops removed credentials on rebuild.
     await credentials.SaveAsync(AuthSession.CredentialKeyFor("acctC"), "stale-leftover-sid");
     database.SetAccountNeedsRelogin("acctC", true);

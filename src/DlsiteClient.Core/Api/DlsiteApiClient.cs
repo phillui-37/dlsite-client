@@ -114,15 +114,79 @@ public sealed class DlsiteApiClient
             EnsureAuthedStatus(res);
         res.EnsureSuccessStatusCode();
         await using var stream = await res.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-        var dto = await JsonSerializer.DeserializeAsync(stream, AppJsonContext.Default.PurchaseListResponseDto, ct)
-            .ConfigureAwait(false);
-        if (dto is null) throw new InvalidOperationException("Nest purchases API returned an empty response");
+        using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct).ConfigureAwait(false);
+        return ReadPurchasesPage(doc.RootElement, page, approvedOrigin);
+    }
+
+    private IReadOnlyList<ProductDto> ReadPurchasesPage(JsonElement root, int page, bool approvedOrigin)
+    {
+        if (root.ValueKind != JsonValueKind.Object)
+            throw new InvalidOperationException("Nest purchases API returned an empty response");
+
+        MetaDto? meta = null;
+        if (TryGetPropertyCaseInsensitive(root, "meta", out var metaElem) && metaElem.ValueKind == JsonValueKind.Object)
+            meta = metaElem.Deserialize(AppJsonContext.Default.MetaDto);
+
         if (approvedOrigin)
-            ThrowIfAuthMeta(dto.Meta);
-        if (dto.Meta is not null && dto.Meta.Code is not (0 or 200))
-            throw new InvalidOperationException($"Nest purchases API returned error code {dto.Meta.Code}");
-        return dto.Data?.Purchases
-            ?? throw new InvalidOperationException("Nest purchases API returned missing purchases array");
+            ThrowIfAuthMeta(meta);
+        if (meta is not null && meta.Code is not (0 or 200))
+            throw new InvalidOperationException($"Nest purchases API returned error code {meta.Code}");
+
+        var hasData = TryGetPropertyCaseInsensitive(root, "data", out var dataElem);
+        if (hasData && dataElem.ValueKind == JsonValueKind.Object)
+        {
+            int? dataCount = null;
+            if (TryGetPropertyCaseInsensitive(dataElem, "count", out var countElem)
+                && countElem.ValueKind == JsonValueKind.Number
+                && countElem.TryGetInt32(out var parsedCount))
+            {
+                dataCount = parsedCount;
+            }
+
+            if (TryGetPropertyCaseInsensitive(dataElem, "purchases", out var purchasesElem))
+            {
+                if (purchasesElem.ValueKind == JsonValueKind.Array)
+                    return purchasesElem.Deserialize(AppJsonContext.Default.ListProductDto) ?? [];
+                if (purchasesElem.ValueKind == JsonValueKind.Null && (page > 1 || dataCount == 0))
+                {
+                    _logger.LogDebug("Nest purchases page {Page} returned null purchases array (count={Count}); ending pagination", page, dataCount);
+                    return [];
+                }
+            }
+            else if (page > 1)
+            {
+                _logger.LogDebug("Nest purchases page {Page} omitted purchases array (count={Count}); ending pagination", page, dataCount);
+                return [];
+            }
+        }
+        else if (page > 1 && (!hasData || dataElem.ValueKind == JsonValueKind.Null
+            || (dataElem.ValueKind == JsonValueKind.Array && dataElem.GetArrayLength() == 0)))
+        {
+            _logger.LogDebug("Nest purchases page {Page} returned empty data ({Kind}); ending pagination", page, hasData ? dataElem.ValueKind.ToString() : "missing");
+            return [];
+        }
+
+        _logger.LogWarning(
+            "Nest purchases API missing purchases array on page {Page} (metaCode={MetaCode}, dataKind={DataKind})",
+            page,
+            meta?.Code,
+            hasData ? dataElem.ValueKind.ToString() : "missing");
+        throw new InvalidOperationException("Nest purchases API returned missing purchases array");
+    }
+
+    private static bool TryGetPropertyCaseInsensitive(JsonElement obj, string name, out JsonElement value)
+    {
+        if (obj.TryGetProperty(name, out value)) return true;
+        foreach (var prop in obj.EnumerateObject())
+        {
+            if (prop.Name.Equals(name, StringComparison.OrdinalIgnoreCase))
+            {
+                value = prop.Value;
+                return true;
+            }
+        }
+        value = default;
+        return false;
     }
 
     public async Task<ProductDetailDto?> GetProductDetailAsync(

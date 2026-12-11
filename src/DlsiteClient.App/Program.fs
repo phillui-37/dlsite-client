@@ -60,6 +60,7 @@ module Program =
                 Console.Error.WriteLine("Settings shutdown flush failed: " + ex.ToString())
                 if exitCode = 0 then 1 else exitCode
         svc.Launcher.WaitForActiveOwnedSessionsAsync().GetAwaiter().GetResult()
+        Services.closeLogging ()
         result
 
     let internal dispatchLaunch protocol argv isExternalMedia (openMedia: string -> MediaOpenResult) showMediaError showMissing startDesktop launchGame =

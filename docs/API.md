@@ -33,7 +33,8 @@ Client: Avalonia `WebAuthenticationBroker` (`Avalonia.Controls.WebView` 12.1.x M
 
 ## Library
 
-- `GET /home/api/native-app/nest/purchases?locale&page` → `Product[]`
+- `GET /home/api/native-app/nest/purchases?locale&page` → `{ meta, data: { page, count, purchases: Product[] } }`
+- Live Nest past-end pages (`page > 1` with HTTP 200 and `meta.code` 0/200) may return `data.purchases: null`, `data: null`, `data: {}`, or `data: []`; these terminate pagination cleanly. On `page == 1`, explicit `count: 0` with `purchases: null` is accepted as an empty library, while missing `purchases` without `count: 0` (e.g. `data: {}` or `data: null`) still fails to prevent wiping account ownership on malformed responses.
 - Useful fields: `workno`, `work_name`, `maker_name`, `work_type`, `contents_file_size`, `point`, `regist_date`, `sales_date`, `update_date`, `image_urls`, `tags` (untyped), `site_id`, `floor_id`, `age_category`
 
 ## Detail / download URLs

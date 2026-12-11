@@ -50,7 +50,7 @@ Nest 401/403 (or `meta.code` 401/403) → `NestSessionExpiredException` → clea
 
 ## Logging
 
-Microsoft.Extensions.Logging + file sink with fixed rotation; user sets level + directory only.
+Microsoft.Extensions.Logging (minimum level `Trace`) backed by a single Serilog `LoggingLevelSwitch` and thread-safe swappable file sink with fixed rotation (`20 MiB`, 14 files); user sets level + directory only, and runtime changes take effect immediately for all existing `ILogger<T>` instances while flushing and closing the previous file sink.
 
 ## Platform compilation
 
