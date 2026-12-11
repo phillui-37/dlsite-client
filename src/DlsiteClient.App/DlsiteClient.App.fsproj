@@ -4,7 +4,7 @@
     <Version>0.9.0-rc.1</Version>
     <TargetFrameworks>net11.0-windows;net11.0</TargetFrameworks>
     <Nullable>enable</Nullable>
-    <!-- Windows AOT by default; Linux defaults to trimmed self-contained (override with -p:PublishAot=). -->
+    <!-- Windows AOT by default; Linux/macOS default to trimmed self-contained (override with -p:PublishAot=). -->
     <PublishAot Condition="'$(PublishAot)' == '' and '$(TargetFramework)' == 'net11.0-windows'">true</PublishAot>
     <PublishAot Condition="'$(PublishAot)' == '' and '$(TargetFramework)' == 'net11.0'">false</PublishAot>
     <PublishTrimmed>true</PublishTrimmed>
@@ -46,6 +46,7 @@
     <ProjectReference Include="..\DlsiteClient.Platform\DlsiteClient.Platform.csproj" />
     <ProjectReference Include="..\DlsiteClient.Platform.Windows\DlsiteClient.Platform.Windows.csproj" Condition="'$(TargetFramework)' == 'net11.0-windows'" />
     <ProjectReference Include="..\DlsiteClient.Platform.Linux\DlsiteClient.Platform.Linux.csproj" Condition="'$(TargetFramework)' == 'net11.0'" />
+    <ProjectReference Include="..\DlsiteClient.Platform.MacOS\DlsiteClient.Platform.MacOS.csproj" Condition="'$(TargetFramework)' == 'net11.0'" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Avalonia" Version="12.2.1" />

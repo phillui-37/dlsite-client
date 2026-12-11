@@ -13,6 +13,7 @@ open DlsiteClient.Platform
 open DlsiteClient.Platform.Windows
 #else
 open DlsiteClient.Platform.Linux
+open DlsiteClient.Platform.MacOS
 #endif
 open DlsiteClient.App.Localization
 
@@ -52,40 +53,118 @@ let internal backupError fallback (ex: exn) =
     | _ -> t fallback
 
 let private parseLevel (s: string) =
-    match s.ToLowerInvariant() with
-    | "verbose" | "trace" -> LogEventLevel.Verbose
-    | "debug" -> LogEventLevel.Debug
-    | "warning" -> LogEventLevel.Warning
-    | "error" -> LogEventLevel.Error
-    | "fatal" | "critical" -> LogEventLevel.Fatal
-    | _ -> LogEventLevel.Information
+    if String.IsNullOrWhiteSpace s then LogEventLevel.Information
+    else
+        match s.Trim().ToLowerInvariant() with
+        | "verbose" | "trace" -> LogEventLevel.Verbose
+        | "debug" -> LogEventLevel.Debug
+        | "warning" | "warn" -> LogEventLevel.Warning
+        | "error" -> LogEventLevel.Error
+        | "fatal" | "critical" -> LogEventLevel.Fatal
+        | _ -> LogEventLevel.Information
+
+type internal SwitchableFileLogSink() =
+    let gate = obj ()
+    let levelSwitch = Serilog.Core.LoggingLevelSwitch(LogEventLevel.Information)
+    let mutable currentDir = ""
+    let mutable inner: Serilog.Core.Logger option = None
+    let mutable disposed = false
+
+    member _.LevelSwitch = levelSwitch
+
+    member _.Configure(logDir: string, level: string) =
+        if String.IsNullOrWhiteSpace logDir then
+            invalidArg "logDir" "Log directory must not be empty."
+        let normalizedDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(logDir.Trim()))
+        Directory.CreateDirectory normalizedDir |> ignore
+        let parsedLevel = parseLevel level
+        let comparison =
+            if OperatingSystem.IsWindows() then StringComparison.OrdinalIgnoreCase
+            else StringComparison.Ordinal
+        let mutable toDispose: Serilog.Core.Logger option = None
+        lock gate (fun () ->
+            if not disposed then
+                levelSwitch.MinimumLevel <- parsedLevel
+                let dirChanged =
+                    inner.IsNone
+                    || not (String.Equals(currentDir, normalizedDir, comparison))
+                if dirChanged then
+                    let next =
+                        LoggerConfiguration()
+                            .MinimumLevel.Verbose()
+                            .WriteTo.File(
+                                Path.Combine(normalizedDir, "dlsite-client-.log"),
+                                rollingInterval = RollingInterval.Day,
+                                fileSizeLimitBytes = Nullable(20L * 1024L * 1024L),
+                                rollOnFileSizeLimit = true,
+                                retainedFileCountLimit = Nullable 14)
+                            .CreateLogger()
+                    toDispose <- inner
+                    inner <- Some next
+                    currentDir <- normalizedDir)
+        toDispose |> Option.iter (fun old -> old.Dispose())
+
+    interface Serilog.Core.ILogEventSink with
+        member _.Emit(logEvent) =
+            lock gate (fun () ->
+                if not disposed then
+                    match inner with
+                    | Some logger -> logger.Write(logEvent)
+                    | None -> ())
+
+    member _.Close() =
+        let mutable toDispose: Serilog.Core.Logger option = None
+        lock gate (fun () ->
+            toDispose <- inner
+            inner <- None
+            currentDir <- "")
+        toDispose |> Option.iter (fun old -> old.Dispose())
+
+    interface IDisposable with
+        member _.Dispose() =
+            let mutable toDispose: Serilog.Core.Logger option = None
+            lock gate (fun () ->
+                if not disposed then
+                    disposed <- true
+                    toDispose <- inner
+                    inner <- None
+                    currentDir <- "")
+            toDispose |> Option.iter (fun old -> old.Dispose())
+
+let private rootLogGate = obj ()
+let private rootLogSink = new SwitchableFileLogSink()
+let mutable private rootLoggerInitialized = false
+
+let private ensureRootLogger () =
+    lock rootLogGate (fun () ->
+        if not rootLoggerInitialized then
+            Log.Logger <-
+                LoggerConfiguration()
+                    .MinimumLevel.ControlledBy(rootLogSink.LevelSwitch)
+                    .WriteTo.Sink(rootLogSink)
+                    .CreateLogger()
+            AppDomain.CurrentDomain.ProcessExit.Add(fun _ -> (rootLogSink :> IDisposable).Dispose())
+            rootLoggerInitialized <- true)
 
 let private bootstrapLogger (logDir: string) (level: string) =
-    Directory.CreateDirectory logDir |> ignore
-    Log.Logger <-
-        LoggerConfiguration()
-            .MinimumLevel.Is(parseLevel level)
-            .WriteTo.File(
-                Path.Combine(logDir, "dlsite-client-.log"),
-                rollingInterval = RollingInterval.Day,
-                fileSizeLimitBytes = Nullable(20L * 1024L * 1024L),
-                rollOnFileSizeLimit = true,
-                retainedFileCountLimit = Nullable 14)
-            .CreateLogger()
+    ensureRootLogger ()
+    rootLogSink.Configure(logDir, level)
 
 let build (_args: string[]) : AppServices =
     let paths: IPathConfig =
 #if WINDOWS
         WindowsPathConfig() :> IPathConfig
 #else
-        LinuxPathConfig() :> IPathConfig
+        if OperatingSystem.IsMacOS() then MacPathConfig() :> IPathConfig
+        else LinuxPathConfig() :> IPathConfig
 #endif
 
     let steam: ISteamEnvironment =
 #if WINDOWS
         WindowsSteamEnvironment() :> ISteamEnvironment
 #else
-        LinuxSteamEnvironment() :> ISteamEnvironment
+        if OperatingSystem.IsMacOS() then MacSteamEnvironment() :> ISteamEnvironment
+        else LinuxSteamEnvironment() :> ISteamEnvironment
 #endif
 
     Directory.CreateDirectory paths.AppDataRoot |> ignore
@@ -94,6 +173,7 @@ let build (_args: string[]) : AppServices =
     let localesDir =
         let candidates =
             [ Path.Combine(AppContext.BaseDirectory, "locales")
+              Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "Resources", "locales"))
               Path.GetFullPath(Path.Combine(Directory.GetCurrentDirectory(), "locales"))
               Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "locales")) ]
         candidates |> List.tryFind Directory.Exists |> Option.defaultValue (Path.Combine(AppContext.BaseDirectory, "locales"))
@@ -101,7 +181,8 @@ let build (_args: string[]) : AppServices =
     let sc = ServiceCollection()
     sc.AddLogging(fun b ->
         b.ClearProviders() |> ignore
-        b.AddSerilog(dispose = true) |> ignore) |> ignore
+        b.SetMinimumLevel(Microsoft.Extensions.Logging.LogLevel.Trace) |> ignore
+        b.AddSerilog(Log.Logger, dispose = false) |> ignore) |> ignore
 
 #if WINDOWS
     sc.AddSingleton<IGamepadSource, WindowsGamepadSource>() |> ignore
@@ -112,12 +193,20 @@ let build (_args: string[]) : AppServices =
     sc.AddSingleton<IStartupRegistration, WindowsStartupRegistration>() |> ignore
     sc.AddSingleton<IShell, WindowsShell>() |> ignore
 #else
-    sc.AddSingleton<IGamepadSource, LinuxGamepadSource>() |> ignore
-    sc.AddSingleton<ICredentialStore, LinuxCredentialStore>() |> ignore
-    sc.AddSingleton<IProtocolHandler, LinuxProtocolHandler>() |> ignore
-    sc.AddSingleton<IStartupRegistration, LinuxStartupRegistration>() |> ignore
-    sc.AddSingleton<IShell, LinuxShell>() |> ignore
-    sc.AddSingleton<IProcessLocale, LinuxProcessLocale>() |> ignore
+    if OperatingSystem.IsMacOS() then
+        sc.AddSingleton<IGamepadSource>(fun _ -> new MacGamepadSource() :> IGamepadSource) |> ignore
+        sc.AddSingleton<ICredentialStore>(fun _ -> MacCredentialStore() :> ICredentialStore) |> ignore
+        sc.AddSingleton<IProtocolHandler>(fun _ -> MacProtocolHandler() :> IProtocolHandler) |> ignore
+        sc.AddSingleton<IStartupRegistration>(fun _ -> MacStartupRegistration() :> IStartupRegistration) |> ignore
+        sc.AddSingleton<IShell>(fun _ -> MacShell() :> IShell) |> ignore
+        sc.AddSingleton<IProcessLocale>(fun _ -> MacProcessLocale(paths.AppDataRoot) :> IProcessLocale) |> ignore
+    else
+        sc.AddSingleton<IGamepadSource, LinuxGamepadSource>() |> ignore
+        sc.AddSingleton<ICredentialStore, LinuxCredentialStore>() |> ignore
+        sc.AddSingleton<IProtocolHandler, LinuxProtocolHandler>() |> ignore
+        sc.AddSingleton<IStartupRegistration, LinuxStartupRegistration>() |> ignore
+        sc.AddSingleton<IShell, LinuxShell>() |> ignore
+        sc.AddSingleton<IProcessLocale, LinuxProcessLocale>() |> ignore
 #endif
 
     sc.AddDlsiteCore(paths) |> ignore
@@ -174,6 +263,10 @@ let mutable pendingPlayWorkno: string option = None
 
 let applyLogSettings (logDir: string) (level: string) =
     bootstrapLogger logDir level
+    Log.Information("Log settings applied: {LogDirectory} ({LogLevel})", logDir, level)
+
+let closeLogging () =
+    rootLogSink.Close()
 
 let get () =
     match shared with

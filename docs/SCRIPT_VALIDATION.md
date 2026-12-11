@@ -31,4 +31,8 @@ These follow-up results are from `D:\projects\dlsite-client` after merging the w
 
 ## Release pipeline version gate — 2026-12-11
 
-Added `scripts/check-release-version.py` and removed hardcoded `0.1.2` filenames from `publish-msi.ps1`, `test-msi.ps1`, and `publish-appimage.sh` (all derive the version dynamically from `src/DlsiteClient.App/DlsiteClient.App.fsproj`). The `scripts/` inventory is now 7 scripts (`build.ps1`, `publish-aot.ps1`, `publish-msi.ps1`, `test-msi.ps1`, `bundle-webkit.py`, `publish-appimage.sh`, `check-release-version.py`), enforced by [script_contract_tests.py](../tests/script_contract_tests.py).
+Added `scripts/check-release-version.py` and removed hardcoded `0.1.2` filenames from `publish-msi.ps1`, `test-msi.ps1`, and `publish-appimage.sh` (all derive the version dynamically from `src/DlsiteClient.App/DlsiteClient.App.fsproj`).
+
+## macOS DMG packaging — 2026-12-11
+
+Added `scripts/publish-macos.sh` to package the Apple Silicon (`osx-arm64`) `.app` bundle (with bundled SHA-256-verified 7-Zip `26.06`, generated `.icns`, `Info.plist`, and ad-hoc `codesign`) into `artifacts/macos/DlsiteClient-<version>-macos-arm64.dmg`. The `scripts/` inventory is now 8 scripts (`build.ps1`, `publish-aot.ps1`, `publish-msi.ps1`, `test-msi.ps1`, `bundle-webkit.py`, `publish-appimage.sh`, `publish-macos.sh`, `check-release-version.py`), enforced by [script_contract_tests.py](../tests/script_contract_tests.py).

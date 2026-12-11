@@ -29,9 +29,19 @@ public sealed class ArchiveExtractor
         if (_sevenZipPath is not null) return _sevenZipPath;
         if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS())
         {
-            var searchDirs = (Environment.GetEnvironmentVariable("PATH") ?? "")
-                .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
-                .ToList();
+            var searchDirs = new List<string>();
+            if (OperatingSystem.IsMacOS())
+            {
+                // Prefer 7zz bundled inside DLsite Client.app/Contents/MacOS/tools before PATH/Homebrew.
+                searchDirs.Add(Path.Combine(AppContext.BaseDirectory, "tools"));
+                searchDirs.Add(AppContext.BaseDirectory);
+            }
+            foreach (var dir in (Environment.GetEnvironmentVariable("PATH") ?? "")
+                .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+            {
+                if (!searchDirs.Contains(dir, StringComparer.Ordinal))
+                    searchDirs.Add(dir);
+            }
             if (OperatingSystem.IsMacOS())
             {
                 foreach (var fallback in new[] { "/opt/homebrew/bin", "/usr/local/bin" })

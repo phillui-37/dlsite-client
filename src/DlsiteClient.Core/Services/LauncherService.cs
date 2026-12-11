@@ -100,6 +100,8 @@ public sealed class LauncherService
     public IReadOnlyList<string> FindExecutables(string installPath)
     {
         if (!Directory.Exists(installPath)) return [];
+        if (OperatingSystem.IsMacOS())
+            return FindMacExecutables(installPath);
         return Directory.EnumerateFiles(installPath, "*", new EnumerationOptions
             {
                 RecurseSubdirectories = true,
@@ -110,6 +112,86 @@ public sealed class LauncherService
             .Where(p => !IgnoredExeNames.Contains(Path.GetFileName(p)))
             .OrderBy(p => p.Length)
             .ToList();
+    }
+
+    internal static IReadOnlyList<string> FindMacExecutables(string installPath, Func<string, bool>? isNativeExecutable = null)
+    {
+        var results = new List<string>();
+        var pending = new Stack<string>();
+        pending.Push(installPath);
+        while (pending.Count > 0)
+        {
+            var dir = pending.Pop();
+            IEnumerable<string> subdirs;
+            IEnumerable<string> files;
+            try
+            {
+                subdirs = Directory.EnumerateDirectories(dir);
+                files = Directory.EnumerateFiles(dir);
+            }
+            catch (IOException) { continue; }
+            catch (UnauthorizedAccessException) { continue; }
+
+            foreach (var sub in subdirs)
+            {
+                try
+                {
+                    if ((File.GetAttributes(sub) & FileAttributes.ReparsePoint) != 0) continue;
+                }
+                catch (IOException) { continue; }
+                catch (UnauthorizedAccessException) { continue; }
+
+                if (string.Equals(Path.GetFileName(sub), ".dlsite-client", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (LaunchProfileParser.IsMacAppBundle(sub))
+                {
+                    results.Add(sub);
+                    // Do not descend into internal helpers/frameworks inside an .app bundle.
+                    continue;
+                }
+                pending.Push(sub);
+            }
+
+            foreach (var file in files)
+            {
+                try
+                {
+                    if ((File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0) continue;
+                }
+                catch (IOException) { continue; }
+                catch (UnauthorizedAccessException) { continue; }
+
+                var name = Path.GetFileName(file);
+                if (IgnoredExeNames.Contains(name)) continue;
+                if (file.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
+                    || (isNativeExecutable?.Invoke(file) ?? IsMacNativeExecutable(file)))
+                {
+                    results.Add(file);
+                }
+            }
+        }
+        return results.OrderBy(p => p.Length).ThenBy(p => p, StringComparer.Ordinal).ToList();
+    }
+
+    private static bool IsMacNativeExecutable(string path)
+    {
+        if (!OperatingSystem.IsMacOS()) return false;
+        try
+        {
+            var mode = File.GetUnixFileMode(path);
+            if ((mode & (UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute)) == 0)
+                return false;
+            using var stream = File.OpenRead(path);
+            Span<byte> header = stackalloc byte[4];
+            var count = stream.Read(header);
+            if (count >= 2 && header[0] == '#' && header[1] == '!') return true;
+            if (count < 4) return false;
+            // Mach-O 32/64-bit (little/big endian) and universal fat binary magics.
+            var magic = (uint)((header[0] << 24) | (header[1] << 16) | (header[2] << 8) | header[3]);
+            return magic is 0xFEEDFACEu or 0xFEEDFACFu or 0xCEFAEDFEu or 0xCFFAEDFEu or 0xCAFEBABEu or 0xBEBAFECAu;
+        }
+        catch (IOException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
     }
 
     private static bool IsLaunchable(string path)
@@ -137,7 +219,8 @@ public sealed class LauncherService
         if (string.IsNullOrEmpty(work.InstallPath) || !Directory.Exists(work.InstallPath))
             throw new LaunchConfigurationException("launcher.installMissing");
 
-        if (!string.IsNullOrEmpty(work.SelectedExe) && File.Exists(work.SelectedExe))
+        if (!string.IsNullOrEmpty(work.SelectedExe)
+            && (File.Exists(work.SelectedExe) || (OperatingSystem.IsMacOS() && LaunchProfileParser.IsMacAppBundle(work.SelectedExe))))
             return LaunchDecision.Ready(work.SelectedExe, work.InstallPath, work.UseJapanLocale);
 
         var exes = FindExecutables(work.InstallPath);

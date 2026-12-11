@@ -4,5 +4,6 @@
     <ProjectReference Include="../../src/DlsiteClient.Core/DlsiteClient.Core.csproj" />
     <ProjectReference Include="../../src/DlsiteClient.Platform.Windows/DlsiteClient.Platform.Windows.csproj" />
     <ProjectReference Include="../../src/DlsiteClient.Platform.Linux/DlsiteClient.Platform.Linux.csproj" />
+    <ProjectReference Include="../../src/DlsiteClient.Platform.MacOS/DlsiteClient.Platform.MacOS.csproj" />
   </ItemGroup>
 </Project>

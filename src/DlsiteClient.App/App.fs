@@ -30,6 +30,7 @@ type MainWindow() as this =
             let iconCandidates =
                 [ Path.Combine(AppContext.BaseDirectory, "packaging", "assets", "dlsite-client.ico")
                   Path.Combine(AppContext.BaseDirectory, "dlsite-client.png")
+                  Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "Resources", "dlsite-client.png"))
                   Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "packaging", "assets", "dlsite-client.ico")) ]
             match iconCandidates |> List.tryFind File.Exists with
             | Some iconPath -> base.Icon <- Avalonia.Controls.WindowIcon(iconPath)

@@ -135,17 +135,31 @@ public static class LaunchProfileParser
             && string.Equals(Path.GetFileName(path), "LEProc.exe", StringComparison.OrdinalIgnoreCase)
             && File.Exists(path));
 
+    public static bool IsMacAppBundle(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return false;
+        var trimmed = Path.TrimEndingDirectorySeparator(path.Trim());
+        return trimmed.EndsWith(".app", StringComparison.OrdinalIgnoreCase)
+            && Directory.Exists(trimmed)
+            && File.Exists(Path.Combine(trimmed, "Contents", "Info.plist"));
+    }
+
     public static bool ValidateExternalAppPath(string? path, Func<string, bool>? isExecutable = null)
     {
         if (string.IsNullOrWhiteSpace(path)) return true;
         var trimmed = path.Trim();
         if (trimmed.IndexOfAny(['\0', '\r', '\n']) >= 0
-            || !Path.IsPathFullyQualified(trimmed)
-            || !File.Exists(trimmed)) return false;
+            || !Path.IsPathFullyQualified(trimmed)) return false;
+        if (OperatingSystem.IsMacOS() && IsMacAppBundle(trimmed))
+            return true;
+        if (!File.Exists(trimmed)) return false;
         if (OperatingSystem.IsWindows()
             && Path.GetExtension(trimmed).ToLowerInvariant() is not (".exe" or ".com"))
             return false;
-        return isExecutable?.Invoke(trimmed) ?? (!OperatingSystem.IsLinux() || HasLinuxExecuteAccess(trimmed));
+        if (isExecutable is not null) return isExecutable(trimmed);
+        if (OperatingSystem.IsLinux()) return HasLinuxExecuteAccess(trimmed);
+        if (OperatingSystem.IsMacOS()) return HasMacExecuteAccess(trimmed);
+        return true;
     }
 
     public static bool HasLinuxExecuteAccess(string path)
@@ -157,8 +171,20 @@ public static class LaunchProfileParser
             && CheckAccess(currentDirectory, path, execute, effectiveIds) == 0;
     }
 
+    public static bool HasMacExecuteAccess(string path)
+    {
+        const int currentDirectory = -2; // AT_FDCWD on Darwin
+        const int execute = 1; // X_OK
+        const int effectiveIds = 0x10; // AT_EACCESS on Darwin
+        return OperatingSystem.IsMacOS() && File.Exists(path)
+            && CheckAccessMac(currentDirectory, path, execute, effectiveIds) == 0;
+    }
+
     [DllImport("libc", EntryPoint = "faccessat")]
     private static extern int CheckAccess(int directory, [MarshalAs(UnmanagedType.LPUTF8Str)] string path, int mode, int flags);
+
+    [DllImport("/usr/lib/libSystem.B.dylib", EntryPoint = "faccessat")]
+    private static extern int CheckAccessMac(int directory, [MarshalAs(UnmanagedType.LPUTF8Str)] string path, int mode, int flags);
 
     public static void ApplyEnvironment(ProcessStartInfo process, GameLaunchOptions options)
     {

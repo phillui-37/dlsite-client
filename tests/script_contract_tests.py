@@ -55,12 +55,12 @@ def _extract_workflow_step_script(workflow_text: str, job_name: str, step_name: 
 
 
 class ScriptContracts(unittest.TestCase):
-    def test_inventory_is_exactly_seven_scripts(self):
-        self.assertEqual(7, len(list(SCRIPTS.iterdir())))
+    def test_inventory_is_exactly_eight_scripts(self):
+        self.assertEqual(8, len(list(SCRIPTS.iterdir())))
         self.assertEqual(
             {
                 "build.ps1", "publish-aot.ps1", "publish-msi.ps1", "test-msi.ps1",
-                "bundle-webkit.py", "publish-appimage.sh", "check-release-version.py",
+                "bundle-webkit.py", "publish-appimage.sh", "publish-macos.sh", "check-release-version.py",
             },
             {p.name for p in SCRIPTS.iterdir()},
         )
@@ -90,7 +90,7 @@ class ScriptContracts(unittest.TestCase):
         bash = str(pathlib.Path(git_core).parents[2] / "bin" / "bash.exe")
         if not pathlib.Path(bash).is_file():
             self.skipTest("Git Bash unavailable; no shell syntax claim")
-        for name in ("publish-appimage.sh",):
+        for name in ("publish-appimage.sh", "publish-macos.sh"):
             with self.subTest(script=name):
                 win_path = str(SCRIPTS / name)
                 if len(win_path) > 1 and win_path[1] == ":":
@@ -129,6 +129,23 @@ class ScriptContracts(unittest.TestCase):
         self.assertIn("sha256sum --check --status", source)
         self.assertIn("trap 'rm -f \"$TEMP_IMAGE\"' EXIT", source)
 
+    def test_macos_script_encodes_bundle_signing_and_dmg_contracts(self):
+        source = (SCRIPTS / "publish-macos.sh").read_text(encoding="utf-8")
+        raw_bytes = (SCRIPTS / "publish-macos.sh").read_bytes()
+        self.assertNotIn(b"\r", raw_bytes, "publish-macos.sh must use LF line endings for macOS bash")
+        self.assertIn('test -f "${OUT}/DlsiteClient.App"', source)
+        self.assertIn("--skip-publish)", source)
+        self.assertIn("shasum -a 256 -c -s", source)
+        self.assertIn("b6f17920b4240940461dac8ef4009891881ac44d2a5ead625ede2ec8472185dd", source)
+        self.assertIn('plutil -lint "${APP_BUNDLE}/Contents/Info.plist"', source)
+        self.assertIn('codesign --verify --deep --strict "${APP_BUNDLE}"', source)
+        self.assertIn("hdiutil create", source)
+        self.assertIn("hdiutil verify", source)
+        self.assertIn('trap \'rm -rf "${TEMP_DMG}" "${DMG_STAGE}" "${ICONSET_DIR}"\' EXIT', source)
+        self.assertIn("check-release-version.py", source)
+        self.assertIn("DlsiteClient-${APP_VERSION}-macos-arm64.dmg", source)
+        self.assertIn("DlsiteClient-*-macos-arm64.dmg", source)
+
     def test_msi_maintenance_script_scopes_mutations_to_test_install(self):
         source = (SCRIPTS / "test-msi.ps1").read_text(encoding="utf-8")
         self.assertIn('"artifacts\\msi-test-install"', source)
@@ -164,6 +181,7 @@ class ScriptContracts(unittest.TestCase):
         self.assertEqual("false", meta_100["is_prerelease"])
         self.assertEqual("DlsiteClient-1.0.0-win-x64.msi", meta_100["msi_filename"])
         self.assertEqual("DlsiteClient-1.0.0-linux-x64.AppImage", meta_100["appimage_filename"])
+        self.assertEqual("DlsiteClient-1.0.0-macos-arm64.dmg", meta_100["dmg_filename"])
 
         meta_rc, errs_rc = mod.validate_versions("1.0.0-rc.1", "1.0.0", tag="v1.0.0-rc.1")
         self.assertEqual([], errs_rc)
@@ -171,6 +189,7 @@ class ScriptContracts(unittest.TestCase):
         self.assertEqual("1.0.0", meta_rc["msi_version"])
         self.assertEqual("DlsiteClient-1.0.0-rc.1-win-x64.msi", meta_rc["msi_filename"])
         self.assertEqual("DlsiteClient-1.0.0-rc.1-linux-x64.AppImage", meta_rc["appimage_filename"])
+        self.assertEqual("DlsiteClient-1.0.0-rc.1-macos-arm64.dmg", meta_rc["dmg_filename"])
 
         for bad_app, bad_wxs, bad_tag in (
             ("1.0.0", "0.1.2", None),
@@ -206,6 +225,14 @@ class ScriptContracts(unittest.TestCase):
             self.assertEqual(wxs_ver, pairs["msi_version"])
             self.assertEqual(f"DlsiteClient-{app_ver}-win-x64.msi", pairs["msi_filename"])
             self.assertEqual(f"DlsiteClient-{app_ver}-linux-x64.AppImage", pairs["appimage_filename"])
+            self.assertEqual(f"DlsiteClient-{app_ver}-macos-arm64.dmg", pairs["dmg_filename"])
+            core_res = subprocess.run(
+                [sys.executable, str(SCRIPTS / "check-release-version.py"), "--print-core-version"],
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(0, core_res.returncode, core_res.stderr)
+            self.assertEqual(wxs_ver, core_res.stdout.strip())
 
     def test_ci_workflow_uses_only_ai_infra_self_hosted_runners_and_guards_releases(self):
         wf = WORKFLOW.read_text(encoding="utf-8")
@@ -215,7 +242,8 @@ class ScriptContracts(unittest.TestCase):
             self.assertIn("self-hosted", runner, f"All CI/release jobs must use self-hosted ai-infra runners: {runner}")
         for hosted in ("ubuntu-latest", "windows-latest", "windows-2025", "macos-latest", "macos-15", "macos-14"):
             self.assertNotIn(hosted, wf)
-        self.assertIn("needs: [verify-version, windows, linux]", wf)
+        self.assertIn("needs: [verify-version, windows, linux, macos]", wf)
+        self.assertIn("name: macos-dmg", wf)
         self.assertIn("Clean release staging directory", wf)
         self.assertIn("Cleanup release staging directory", wf)
 
@@ -278,6 +306,7 @@ class ScriptContracts(unittest.TestCase):
                 env["GITHUB_REPOSITORY"] = "phillui-37/dlsite-client"
                 env["EXPECTED_MSI"] = f"DlsiteClient-{app_ver}-win-x64.msi"
                 env["EXPECTED_APPIMAGE"] = f"DlsiteClient-{app_ver}-linux-x64.AppImage"
+                env["EXPECTED_DMG"] = f"DlsiteClient-{app_ver}-macos-arm64.dmg"
                 env["IS_PRERELEASE"] = is_pre
                 res = subprocess.run(
                     [pwsh, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
@@ -290,6 +319,7 @@ class ScriptContracts(unittest.TestCase):
 
             msi_bytes = b"fake-msi-payload"
             appimage_bytes = b"fake-appimage-payload"
+            dmg_bytes = b"fake-dmg-payload"
 
             # 1) Final v1.0.0 release creates release without --prerelease and writes UTF-8 no-BOM LF SHA256SUMS.txt.
             res, staging, calls = run_publish(
@@ -297,6 +327,7 @@ class ScriptContracts(unittest.TestCase):
                 {
                     "DlsiteClient-1.0.0-win-x64.msi": msi_bytes,
                     "DlsiteClient-1.0.0-linux-x64.AppImage": appimage_bytes,
+                    "DlsiteClient-1.0.0-macos-arm64.dmg": dmg_bytes,
                 },
             )
             self.assertEqual(0, res.returncode, res.stderr + res.stdout)
@@ -305,6 +336,7 @@ class ScriptContracts(unittest.TestCase):
             self.assertNotIn(b"\r", sums_raw)
             expected_sums = (
                 f"{hashlib.sha256(appimage_bytes).hexdigest()}  DlsiteClient-1.0.0-linux-x64.AppImage\n"
+                f"{hashlib.sha256(dmg_bytes).hexdigest()}  DlsiteClient-1.0.0-macos-arm64.dmg\n"
                 f"{hashlib.sha256(msi_bytes).hexdigest()}  DlsiteClient-1.0.0-win-x64.msi\n"
             ).encode("utf-8")
             self.assertEqual(expected_sums, sums_raw)
@@ -318,6 +350,7 @@ class ScriptContracts(unittest.TestCase):
                 {
                     "DlsiteClient-1.0.0-rc.1-win-x64.msi": msi_bytes,
                     "DlsiteClient-1.0.0-rc.1-linux-x64.AppImage": appimage_bytes,
+                    "DlsiteClient-1.0.0-rc.1-macos-arm64.dmg": dmg_bytes,
                 },
             )
             self.assertEqual(0, res_rc.returncode, res_rc.stderr + res_rc.stdout)
@@ -329,6 +362,7 @@ class ScriptContracts(unittest.TestCase):
                 {
                     "DlsiteClient-1.0.0-win-x64.msi": msi_bytes,
                     "DlsiteClient-1.0.0-linux-x64.AppImage": appimage_bytes,
+                    "DlsiteClient-1.0.0-macos-arm64.dmg": dmg_bytes,
                 },
             )
             self.assertEqual(0, res_draft.returncode, res_draft.stderr + res_draft.stdout)
@@ -341,6 +375,7 @@ class ScriptContracts(unittest.TestCase):
                 {
                     "DlsiteClient-1.0.0-win-x64.msi": msi_bytes,
                     "DlsiteClient-1.0.0-linux-x64.AppImage": appimage_bytes,
+                    "DlsiteClient-1.0.0-macos-arm64.dmg": dmg_bytes,
                 },
             )
             self.assertNotEqual(0, res_pub.returncode)
@@ -352,18 +387,31 @@ class ScriptContracts(unittest.TestCase):
                 {
                     "DlsiteClient-1.0.0-win-x64.msi": msi_bytes,
                     "DlsiteClient-1.0.0-linux-x64.AppImage": appimage_bytes,
+                    "DlsiteClient-1.0.0-macos-arm64.dmg": dmg_bytes,
                     "DlsiteClient-0.1.2-win-x64.msi": b"stale",
                 },
             )
             self.assertNotEqual(0, res_stale.returncode)
             self.assertEqual([], calls_stale)
 
-            # 6) Empty binary asset fails before calling gh.
+            # 6) Missing macOS DMG fails before calling gh.
+            res_missing_dmg, _, calls_missing_dmg = run_publish(
+                "v1.0.0", "1.0.0", "false", "missing",
+                {
+                    "DlsiteClient-1.0.0-win-x64.msi": msi_bytes,
+                    "DlsiteClient-1.0.0-linux-x64.AppImage": appimage_bytes,
+                },
+            )
+            self.assertNotEqual(0, res_missing_dmg.returncode)
+            self.assertEqual([], calls_missing_dmg)
+
+            # 7) Empty binary asset fails before calling gh.
             res_empty, _, calls_empty = run_publish(
                 "v1.0.0", "1.0.0", "false", "missing",
                 {
                     "DlsiteClient-1.0.0-win-x64.msi": b"",
                     "DlsiteClient-1.0.0-linux-x64.AppImage": appimage_bytes,
+                    "DlsiteClient-1.0.0-macos-arm64.dmg": dmg_bytes,
                 },
             )
             self.assertNotEqual(0, res_empty.returncode)

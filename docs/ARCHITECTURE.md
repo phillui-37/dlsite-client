@@ -9,6 +9,7 @@
 | `DlsiteClient.Platform` | C# | Abstractions |
 | `DlsiteClient.Platform.Windows` | C# | Creds, Nest import, protocol (`dlsite-client://play/{workno}`), soft JP locale env, startup |
 | `DlsiteClient.Platform.Linux` | C# | XDG paths, libsecret/`secret-tool`, `.desktop` protocol/autostart, Proton/Wine launch, `xdg-open` |
+| `DlsiteClient.Platform.MacOS` | C# | macOS Library paths, Keychain (`security -i`), LaunchAgent autostart, `.app`/Wine launch, `open`, macOS Steam |
 
 ## Data flow
 
@@ -50,11 +51,11 @@ Nest 401/403 (or `meta.code` 401/403) → `NestSessionExpiredException` → clea
 
 ## Logging
 
-Microsoft.Extensions.Logging + file sink with fixed rotation; user sets level + directory only.
+Microsoft.Extensions.Logging (minimum level `Trace`) backed by a single Serilog `LoggingLevelSwitch` and thread-safe swappable file sink with fixed rotation (`20 MiB`, 14 files); user sets level + directory only, and runtime changes take effect immediately for all existing `ILogger<T>` instances while flushing and closing the previous file sink.
 
 ## Platform compilation
 
-The app target `net11.0-windows` defines `WINDOWS` and references the Windows platform project. The neutral `net11.0` target is the Linux app and references the Linux platform project. NestImportPrompt.fs is included only for Windows. F# #if WINDOWS blocks control its startup call, settings action, importer service field and registration. The Linux platform has no Nest importer implementation.
+The app target `net11.0-windows` defines `WINDOWS` and references `DlsiteClient.Platform.Windows` exclusively. The neutral `net11.0` target serves both Linux and macOS (zero Apple workloads required on Windows/Linux hosts), referencing `DlsiteClient.Platform.Linux` and `DlsiteClient.Platform.MacOS` and dispatching at runtime via `OperatingSystem.IsMacOS()` in `Services.fs`. `NestImportPrompt.fs` and `DlsiteClient.Platform.Windows` remain strictly compiled into `net11.0-windows` only.
 
 ## Metadata and launch state
 
@@ -64,7 +65,7 @@ LauncherService owns Preparing / Starting / Running / Failed state and emits Cha
 
 ## Local CI runners
 
-GitHub Actions runs exclusively on the self-hosted `ai-infra` runners: Windows workstation (`dlsite-build`), XPS 15 Linux host (`xps`, rootless Podman Ubuntu 24.04 container `localhost/ci-dlsite-ubuntu2404:latest`), and MacBook Pro (`mbp`, ARM64 cross-platform test runner). `verify-version` validates manifest/tag SemVer parity on XPS before platform jobs start. Tag releases (`refs/tags/v*`) run on `dlsite-build` only after `verify-version`, `windows`, and `linux` succeed, emitting versioned MSI + AppImage binaries and a UTF-8 no-BOM LF `SHA256SUMS.txt`.
+GitHub Actions runs exclusively on the self-hosted `ai-infra` runners: Windows workstation (`dlsite-build`), XPS 15 Linux host (`xps`, rootless Podman Ubuntu 24.04 container `localhost/ci-dlsite-ubuntu2404:latest`), and MacBook Pro (`mbp`, ARM64 macOS test + `.dmg` packaging runner). `verify-version` validates manifest/tag SemVer parity on XPS before platform jobs start. Tag releases (`refs/tags/v*`) run on `dlsite-build` only after `verify-version`, `windows`, `linux`, and `macos` succeed, emitting versioned Windows MSI, Linux AppImage, and macOS Apple Silicon DMG binaries plus a UTF-8 no-BOM LF `SHA256SUMS.txt`.
 
 Tag queries reuse an in-memory per-work parsed set keyed by the current tags JSON. The library view coalesces service notifications on a 100 ms dispatcher timer and limits tag-choice controls to batches of 60; searching still covers all cached tags.
 

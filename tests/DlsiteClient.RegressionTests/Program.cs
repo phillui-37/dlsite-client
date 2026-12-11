@@ -13,6 +13,7 @@ using DlsiteClient.Core.Services;
 using DlsiteClient.Core.Storage;
 using DlsiteClient.Platform;
 using DlsiteClient.Platform.Linux;
+using DlsiteClient.Platform.MacOS;
 using DlsiteClient.Platform.Windows;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
@@ -2855,6 +2856,7 @@ using(var holder=System.Diagnostics.Process.Start(leaseStart)!)
 }
 
 await CheckR9(root, Check);
+await CheckMacOSPlatform(root, Check, Write);
 
 Console.WriteLine($"{passed} checks passed. Test data: {root}");
 
@@ -3093,6 +3095,53 @@ static async Task CheckR8(string root, Action<bool, string> check)
     httpFactory.MissingPurchasesForAcctB = false;
     check(missingArrSync.AccountsFailed >= 1 && r8Library.GetWork("RJ900005")?.AccountIds.Contains("acctB") == true,
         "R8 judge: missing data.purchases rejects page and preserves ownership");
+
+    // 2b. Live Nest past-end pagination shapes (page > 1 returning purchases:null, data:null, data:{}, data:[],
+    // and page 1 returning count:0 + purchases:null) terminate pagination cleanly, while corrupt/error pages still fail.
+    async Task<IReadOnlyList<ProductDto>> FetchWithPageBodies(string page1Body, string? page2Body = null)
+    {
+        var factory = new R9HttpFactory((_, req, _) =>
+        {
+            var query = req.RequestUri?.Query ?? "";
+            var body = query.Contains("page=2") && page2Body is not null ? page2Body : page1Body;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(body, Encoding.UTF8, "application/json")
+            });
+        });
+        var testApi = new DlsiteApiClient(factory, NullLogger<DlsiteApiClient>.Instance);
+        return await testApi.FetchAllPurchasesAsync("ja_JP", sessionIdOverride: "sid-page-end");
+    }
+
+    const string oneWorkPage1 = """{"meta":{"code":200},"data":{"page":1,"count":1,"purchases":[{"workno":"RJ990001","work_name":"Page One","maker_name":"Maker","work_type":"RPG","site_id":"maniax"}]}}""";
+    foreach (var (label, page2Json) in new[]
+    {
+        ("null purchases", """{"meta":{"code":200},"data":{"page":2,"count":0,"purchases":null}}"""),
+        ("null data", """{"meta":{"code":200},"data":null}"""),
+        ("empty data object", """{"meta":{"code":200},"data":{}}"""),
+        ("empty data array", """{"meta":{"code":200},"data":[]}"""),
+    })
+    {
+        var list = await FetchWithPageBodies(oneWorkPage1, page2Json);
+        check(list.Count == 1 && list[0].Workno == "RJ990001",
+            $"Nest past-end page ({label}) terminates pagination cleanly");
+    }
+
+    var zeroAccount = await FetchWithPageBodies("""{"meta":{"code":200},"data":{"page":1,"count":0,"purchases":null}}""");
+    check(zeroAccount.Count == 0, "Nest page 1 with explicit count=0 and null purchases returns empty library");
+
+    foreach (var (label, p1, p2) in new[]
+    {
+        ("page 1 null data", """{"meta":{"code":200},"data":null}""", (string?)null),
+        ("page 2 corrupt purchases string", oneWorkPage1, """{"meta":{"code":200},"data":{"purchases":"corrupt"}}"""),
+        ("page 2 meta error 500", oneWorkPage1, """{"meta":{"code":500},"data":null}"""),
+    })
+    {
+        var threw = false;
+        try { await FetchWithPageBodies(p1, p2); }
+        catch (InvalidOperationException) { threw = true; }
+        check(threw, $"Nest malformed/error purchases response ({label}) still fails loudly");
+    }
 
     // 3. RestoreAsync respects durable NeedsRelogin even if stale credential lingers, and drops removed credentials on rebuild.
     await credentials.SaveAsync(AuthSession.CredentialKeyFor("acctC"), "stale-leftover-sid");
@@ -3880,6 +3929,220 @@ static async Task CheckR9(string root, Action<bool, string> check)
     await Task.WhenAll(mFirst, pJoin);
     await revCoalesceSvc.CheckForUpdatesAsync(manual: false);
     check(revCoalesceHits == 1, "R9 judge R8: manual check joined by passive check marks passive completion and does not re-fetch");
+}
+
+static async Task CheckMacOSPlatform(string root, Action<bool, string> check, Action<string, string> write)
+{
+    var macRoot = Path.Combine(root, "macos-platform");
+    var fakeHome = Path.Combine(macRoot, "home");
+    var paths = new MacPathConfig(fakeHome);
+    check(paths.AppDataRoot == Path.Combine(fakeHome, "Library", "Application Support", "DlsiteClient")
+        && paths.DefaultLibraryDirectory == Path.Combine(paths.AppDataRoot, "Library")
+        && paths.DefaultCacheDirectory == Path.Combine(fakeHome, "Library", "Caches", "DlsiteClient")
+        && paths.DefaultLogDirectory == Path.Combine(fakeHome, "Library", "Logs", "DlsiteClient"),
+        "macOS MacPathConfig follows ~/Library conventions");
+
+    // MacCredentialStore interactive command encoding & key injection protection.
+    var rawSecret = "sid_abc!@# \"quoted\" & spaced";
+    var expectedHex = Convert.ToHexString(Encoding.UTF8.GetBytes(rawSecret));
+    var saveCmd = MacCredentialStore.BuildSaveInteractiveCommand("session_id:acct1", rawSecret);
+    check(saveCmd == $"add-generic-password -U -s \"dlsite-client\" -a \"session_id:acct1\" -X \"{expectedHex}\"",
+        "macOS MacCredentialStore encodes secrets as hex for stdin interactive mode");
+
+    var badKeyRejected = true;
+    foreach (var badKey in new[] { "", "   ", "bad\nkey", "bad\rkey", "bad\"key", "bad\\key", "bad\0key" })
+    {
+        try
+        {
+            MacCredentialStore.ValidateKey(badKey);
+            badKeyRejected = false;
+        }
+        catch (ArgumentException) { }
+    }
+    check(badKeyRejected, "macOS MacCredentialStore rejects control characters, quotes, and backslashes in keys");
+
+    var missingToolStore = new MacCredentialStore(securityTool: Path.Combine(macRoot, "no-such-security-binary"));
+    var missingToolSaveThrew = false;
+    try { await missingToolStore.SaveAsync("session_id:missing", "secret"); }
+    catch (InvalidOperationException ex) when (ex.Message == MacCredentialStore.UnavailableErrorCode) { missingToolSaveThrew = true; }
+    check(missingToolSaveThrew && await missingToolStore.GetAsync("session_id:missing") is null,
+        "macOS MacCredentialStore maps missing security tool to keychain-unavailable on save and null on lookup");
+
+    if (OperatingSystem.IsMacOS())
+    {
+        var tempKeychain = Path.Combine(macRoot, "ci-test.keychain-db");
+        Directory.CreateDirectory(macRoot);
+        static void RunSecurity(params string[] secArgs)
+        {
+            var psi = new ProcessStartInfo("/usr/bin/security")
+            {
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true
+            };
+            foreach (var a in secArgs) psi.ArgumentList.Add(a);
+            using var p = Process.Start(psi) ?? throw new Exception("Failed to launch /usr/bin/security");
+            var err = p.StandardError.ReadToEnd();
+            p.WaitForExit(15_000);
+            if (p.ExitCode != 0) throw new Exception($"security {string.Join(' ', secArgs)} failed ({p.ExitCode}): {err}");
+        }
+        RunSecurity("create-keychain", "-p", "ci-pass", tempKeychain);
+        try
+        {
+            RunSecurity("unlock-keychain", "-p", "ci-pass", tempKeychain);
+            var kcStore = new MacCredentialStore(tempKeychain);
+            const string kcKey = "session_id:macos-ci";
+            await kcStore.SaveAsync(kcKey, "sid_live_001!@#");
+            var got1 = await kcStore.GetAsync(kcKey);
+            await kcStore.SaveAsync(kcKey, "sid_live_002_updated");
+            var got2 = await kcStore.GetAsync(kcKey);
+            await kcStore.DeleteAsync(kcKey);
+            var got3 = await kcStore.GetAsync(kcKey);
+            await kcStore.DeleteAsync(kcKey); // idempotent when already deleted
+            check(got1 == "sid_live_001!@#" && got2 == "sid_live_002_updated" && got3 is null,
+                "macOS live Keychain round-trip saves, updates, reads, and deletes via isolated temp keychain");
+        }
+        finally
+        {
+            try { RunSecurity("delete-keychain", tempKeychain); } catch { }
+        }
+    }
+
+    // MacProtocolHandler.
+    var proto = new MacProtocolHandler();
+    check(proto.TryParsePlayWorkno(["dlsite-client://play/RJ123456"], out var parsedWorkno) && parsedWorkno == "RJ123456"
+        && proto.TryParsePlayWorkno(["--flag", "dlsite-client://play/BJ999999/"], out var parsedSlash) && parsedSlash == "BJ999999"
+        && !proto.TryParsePlayWorkno(["dlsite-client://open/RJ123456"], out _)
+        && !proto.TryParsePlayWorkno(["dlsite-client://play/"], out _),
+        "macOS MacProtocolHandler parses dlsite-client://play/<workno> URLs");
+
+    // MacStartupRegistration LaunchAgent plist lifecycle.
+    var plistPath = Path.Combine(macRoot, "LaunchAgents", "com.phillui.dlsite-client.plist");
+    var fakeAppExe = Path.Combine(macRoot, "DLsite Client.app", "Contents", "MacOS", "DlsiteClient.App");
+    var startup = new MacStartupRegistration(plistPath, () => fakeAppExe);
+    check(!startup.IsEnabled, "macOS MacStartupRegistration starts disabled");
+    startup.SetEnabled(true);
+    var plistBytes = File.ReadAllBytes(plistPath);
+    var plistXml = Encoding.UTF8.GetString(plistBytes);
+    check(startup.IsEnabled
+        && !(plistBytes.Length >= 3 && plistBytes[0] == 0xEF && plistBytes[1] == 0xBB && plistBytes[2] == 0xBF)
+        && plistXml.Contains(MacStartupRegistration.LaunchAgentLabel, StringComparison.Ordinal)
+        && plistXml.Contains(Path.GetFullPath(fakeAppExe), StringComparison.Ordinal)
+        && plistXml.Contains("<true />", StringComparison.Ordinal),
+        "macOS MacStartupRegistration writes UTF-8 no-BOM LaunchAgent plist");
+    startup.SetEnabled(false);
+    check(!startup.IsEnabled && !File.Exists(plistPath),
+        "macOS MacStartupRegistration removes LaunchAgent plist when disabled");
+
+    // MacShell .app bundle vs standalone binary invocation.
+    var mediaAppBundle = Path.Combine(macRoot, "Player.app");
+    write(Path.Combine(mediaAppBundle, "Contents", "Info.plist"), "<plist/>");
+    write(Path.Combine(mediaAppBundle, "Contents", "MacOS", "Player"), "stub");
+    var mediaFile = Path.Combine(macRoot, "track.flac");
+    write(mediaFile, "audio");
+    var openPathPsi = MacShell.BuildOpenPathStartInfo(mediaFile);
+    var openAppPsi = MacShell.BuildOpenWithAppStartInfo(mediaAppBundle + Path.DirectorySeparatorChar, mediaFile);
+    var openBinPath = Path.Combine(macRoot, "custom-player");
+    write(openBinPath, "stub");
+    var openBinPsi = MacShell.BuildOpenWithAppStartInfo(openBinPath, mediaFile);
+    check(openPathPsi.FileName == "/usr/bin/open" && openPathPsi.ArgumentList.SequenceEqual([mediaFile])
+        && openAppPsi.FileName == "/usr/bin/open" && openAppPsi.ArgumentList.SequenceEqual(["-a", mediaAppBundle, mediaFile])
+        && openBinPsi.FileName == openBinPath && openBinPsi.ArgumentList.SequenceEqual([mediaFile]),
+        "macOS MacShell routes .app bundles through /usr/bin/open -a and direct binaries directly");
+
+    // MacProcessLocale: .app bundle, native binary, CrossOver/Whisky/Wine discovery, and validation errors.
+    var macLocale = new MacProcessLocale(paths.AppDataRoot);
+    var gameDir = Path.Combine(macRoot, "work-install");
+    var gameBundle = Path.Combine(gameDir, "MyGame.app");
+    write(Path.Combine(gameBundle, "Contents", "Info.plist"), "<plist/>");
+    write(Path.Combine(gameBundle, "Contents", "MacOS", "MyGame"), "macho");
+    write(Path.Combine(gameBundle, "Contents", "MacOS", "Helper"), "helper");
+    write(Path.Combine(gameBundle, "Contents", "PlugIns", "Nested.app", "Contents", "Info.plist"), "<plist/>");
+    write(Path.Combine(gameBundle, "Contents", "PlugIns", "Nested.app", "Contents", "MacOS", "Nested"), "nested");
+    var winGameExe = Path.Combine(gameDir, "Game.exe");
+    write(winGameExe, "mz");
+    var nativeBin = Path.Combine(gameDir, "run-game");
+    write(nativeBin, "#!/bin/sh\n");
+
+    var bundlePsi = macLocale.BuildStartInfo(gameBundle, gameDir, new GameLaunchOptions
+    {
+        Args = ["--fullscreen"],
+        EnvOverrides = [new KeyValuePair<string, string>("TEST_VAR", "1")]
+    });
+    check(bundlePsi.FileName == "/usr/bin/open"
+        && bundlePsi.ArgumentList.SequenceEqual(["-W", "-a", Path.GetFullPath(gameBundle), "--args", "--fullscreen"])
+        && bundlePsi.Environment["TEST_VAR"] == "1",
+        "macOS MacProcessLocale launches .app bundles with /usr/bin/open -W -a and --args");
+
+    var nativePsi = macLocale.BuildStartInfo(nativeBin, gameDir, new GameLaunchOptions { Args = ["-v"] });
+    check(nativePsi.FileName == nativeBin && nativePsi.ArgumentList.SequenceEqual(["-v"]),
+        "macOS MacProcessLocale launches native non-.exe binaries directly");
+
+    var crossOverApp = Path.Combine(macRoot, "CrossOver.app");
+    var crossOverWine = Path.Combine(crossOverApp, "Contents", "SharedSupport", "CrossOver", "bin", "wine");
+    write(crossOverWine, "wine-stub");
+    var brewBinDir = Path.Combine(macRoot, "homebrew", "bin");
+    var brewWine64 = Path.Combine(brewBinDir, "wine64");
+    write(brewWine64, "wine64-stub");
+    Func<string, bool> fakeExec = p => File.Exists(p);
+
+    var discovered = macLocale.DiscoverCompatibilityTools(brewBinDir, [crossOverWine], fakeExec);
+    check(discovered.Count == 2
+        && discovered[0].Name == "CrossOver Wine" && discovered[0].Path == Path.GetFullPath(crossOverWine)
+        && discovered[1].Name == "wine64" && discovered[1].Path == Path.GetFullPath(brewWine64),
+        "macOS MacProcessLocale discovers CrossOver and PATH wine64 in priority order");
+
+    var winPsi = macLocale.BuildStartInfo(
+        winGameExe,
+        gameDir,
+        new GameLaunchOptions { GlobalProtonPath = crossOverApp, Args = ["--lang=ja"] },
+        appDataRoot: paths.AppDataRoot,
+        pathEnvOverride: "",
+        extraWineCandidates: [],
+        isExecutable: fakeExec);
+    check(winPsi.FileName == Path.GetFullPath(crossOverWine)
+        && winPsi.ArgumentList.SequenceEqual([winGameExe, "--lang=ja"])
+        && winPsi.Environment.TryGetValue("WINEPREFIX", out var macPrefix)
+        && !string.IsNullOrWhiteSpace(macPrefix)
+        && macPrefix.StartsWith(Path.Combine(paths.AppDataRoot, "compatdata"), StringComparison.Ordinal)
+        && Directory.Exists(macPrefix),
+        "macOS MacProcessLocale resolves CrossOver.app bundle and isolates per-work WINEPREFIX for .exe");
+
+    var invalidRunnerThrew = false;
+    try
+    {
+        macLocale.BuildStartInfo(winGameExe, gameDir, new GameLaunchOptions { WorkProtonPath = Path.Combine(macRoot, "missing-wine") },
+            appDataRoot: paths.AppDataRoot, pathEnvOverride: "", extraWineCandidates: [], isExecutable: fakeExec);
+    }
+    catch (LaunchConfigurationException ex) when (ex.ErrorKey == "launcher.runnerInvalid") { invalidRunnerThrew = true; }
+    var missingRunnerThrew = false;
+    try
+    {
+        macLocale.BuildStartInfo(winGameExe, gameDir, new GameLaunchOptions(),
+            appDataRoot: paths.AppDataRoot, pathEnvOverride: "", extraWineCandidates: [], isExecutable: _ => false);
+    }
+    catch (LaunchConfigurationException ex) when (ex.ErrorKey == "launcher.runnerMissing") { missingRunnerThrew = true; }
+    check(invalidRunnerThrew && missingRunnerThrew,
+        "macOS MacProcessLocale throws launcher.runnerInvalid and launcher.runnerMissing for broken/absent runners");
+
+    // LauncherService.FindMacExecutables & IsMacAppBundle.
+    var emptyAppDir = Path.Combine(macRoot, "NotAnApp.app");
+    Directory.CreateDirectory(emptyAppDir);
+    var macExes = LauncherService.FindMacExecutables(gameDir);
+    check(LaunchProfileParser.IsMacAppBundle(gameBundle)
+        && !LaunchProfileParser.IsMacAppBundle(emptyAppDir)
+        && macExes.Contains(gameBundle, StringComparer.Ordinal)
+        && macExes.Contains(winGameExe, StringComparer.Ordinal)
+        && !macExes.Any(e => e.Contains("Helper", StringComparison.Ordinal) || e.Contains("Nested.app", StringComparison.Ordinal)),
+        "macOS FindMacExecutables discovers top-level .app bundles and .exe without descending into bundle internals");
+
+    // MacSteamEnvironment & MacGamepadSource safe baseline behavior.
+    var macSteam = new MacSteamEnvironment();
+    var macRoots = macSteam.DiscoverUserdataRoots();
+    using var macPad = new MacGamepadSource();
+    check(macRoots.All(Directory.Exists) && !macPad.TryPoll(out _),
+        "macOS MacSteamEnvironment and MacGamepadSource behave safely without native desktop dependencies");
 }
 
 sealed class R8DelegateHandler(Func<HttpRequestMessage, HttpResponseMessage> handler) : HttpMessageHandler
