@@ -159,6 +159,9 @@ public sealed class AppSettings
 
     /// <summary>Optional absolute path to a Proton build (Linux). Empty = auto-detect.</summary>
     public string? ProtonPath { get; set; }
+
+    /// <summary>Prefer discrete GPU offload on Linux hybrid-GPU systems when driver support is active.</summary>
+    public bool UseDiscreteGpu { get; set; } = true;
 }
 
 public enum WorkRevisionStatus { Found, Empty, Unavailable }

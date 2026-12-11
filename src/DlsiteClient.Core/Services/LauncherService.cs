@@ -61,6 +61,7 @@ public sealed class LauncherService
     public string GetLaunchError(string workno) => _errors.GetValueOrDefault(workno).Key ?? "launcher.startFailed";
     public int GetLaunchErrorLine(string workno) => _errors.GetValueOrDefault(workno).Line;
     public IReadOnlyList<CompatibilityTool> DiscoverCompatibilityTools() => _process.DiscoverCompatibilityTools();
+    public DiscreteGpuInfo DetectDiscreteGpu() => _process.DetectDiscreteGpu();
     public bool TryBeginPreparation(string workno)
     {
         lock (_launchGate)
@@ -323,10 +324,20 @@ public sealed class LauncherService
             EnvOverrides = env,
             JapanLocale = useJapanLocale,
             UseLocaleEmulator = work.UseLocaleEmulator,
-            LocaleEmulatorPath = settings?.LocaleEmulatorPath
+            LocaleEmulatorPath = settings?.LocaleEmulatorPath,
+            UseDiscreteGpu = settings?.UseDiscreteGpu ?? true
         };
         var wd = Path.GetDirectoryName(exePath) ?? work.InstallPath!;
-        _logger.LogInformation("Launching {Exe} for {Workno}", exePath, workno);
+        var gpu = _process.DetectDiscreteGpu();
+        if (gpu.Status == DiscreteGpuStatus.DriverMissing)
+        {
+            _logger.LogWarning(
+                "Discrete GPU ({Vendor}, driver={Driver}) lacks working driver support on {Distro}; launching on default GPU. Suggested install: {Command}",
+                gpu.Vendor, gpu.DriverName ?? "none", gpu.DistroName ?? gpu.DistroId ?? "Linux", gpu.InstallCommand ?? "distro packages");
+        }
+        _logger.LogInformation(
+            "Launching {Exe} for {Workno} (useDiscreteGpu={UseDiscreteGpu}, gpuStatus={GpuStatus}, gpuVendor={GpuVendor})",
+            exePath, workno, options.UseDiscreteGpu, gpu.Status, gpu.Vendor);
         if (always)
             _db.SetSelectedExe(workno, exePath, useJapanLocale);
         var wrapped = (OperatingSystem.IsWindows()

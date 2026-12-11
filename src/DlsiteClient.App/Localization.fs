@@ -92,3 +92,32 @@ let metadataError fallback (ex: exn) =
     match ex with
     | :? WorkMetadataException as validation -> t validation.ErrorKey
     | _ -> t fallback
+
+let gpuVendorLabel (vendor: DlsiteClient.Platform.GpuVendor) =
+    match vendor with
+    | DlsiteClient.Platform.GpuVendor.Nvidia -> "NVIDIA"
+    | DlsiteClient.Platform.GpuVendor.Amd -> "AMD"
+    | DlsiteClient.Platform.GpuVendor.Intel -> "Intel"
+    | _ -> "GPU"
+
+let gpuStatusMessage (gpu: DlsiteClient.Platform.DiscreteGpuInfo) : string * bool =
+    let vendor = gpuVendorLabel gpu.Vendor
+    let driver = if String.IsNullOrWhiteSpace gpu.DriverName then "-" else gpu.DriverName
+    let distro =
+        if not (String.IsNullOrWhiteSpace gpu.DistroName) then gpu.DistroName
+        elif not (String.IsNullOrWhiteSpace gpu.DistroId) then gpu.DistroId
+        else "Linux"
+    match gpu.Status with
+    | DlsiteClient.Platform.DiscreteGpuStatus.ReadyNvidia ->
+        tf "gpu.readyNvidia" [| box driver |], false
+    | DlsiteClient.Platform.DiscreteGpuStatus.ReadyMesaPrime ->
+        tf "gpu.readyMesaPrime" [| box vendor; box driver |], false
+    | DlsiteClient.Platform.DiscreteGpuStatus.DriverMissing ->
+        if gpu.IsImmutableOs then
+            tf "gpu.driverMissingImmutable" [| box vendor; box distro |], true
+        elif not (String.IsNullOrWhiteSpace gpu.InstallCommand) then
+            tf "gpu.driverMissingCommand" [| box vendor; box distro; box gpu.InstallCommand |], true
+        else
+            tf "gpu.driverMissingGeneric" [| box vendor; box distro |], true
+    | _ ->
+        t "gpu.defaultOnly", false

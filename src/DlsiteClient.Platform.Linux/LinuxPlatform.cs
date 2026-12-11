@@ -162,28 +162,39 @@ public sealed class LinuxProtocolHandler : IProtocolHandler
     }
 }
 
-/// <summary>Native process, or Proton/Wine for Windows EXEs.</summary>
+/// <summary>Native process, or Proton/Wine for Windows EXEs, with optional discrete GPU offload.</summary>
 public sealed class LinuxProcessLocale : IProcessLocale
 {
     public Process? StartWithLocale(string exePath, string workingDirectory, GameLaunchOptions options) =>
         Process.Start(BuildStartInfo(exePath, workingDirectory, options));
 
+    public DiscreteGpuInfo DetectDiscreteGpu() => LinuxGpuOffload.Detect();
+
     public ProcessStartInfo BuildStartInfo(string exePath, string workingDirectory, GameLaunchOptions options,
         IEnumerable<string>? steamRootsOverride = null, string? pathEnvOverride = null, string? dataHomeOverride = null,
-        Func<string, bool>? isExecutable = null)
+        Func<string, bool>? isExecutable = null, IEnumerable<string>? extraCompatDirsOverride = null,
+        DiscreteGpuInfo? gpuOverride = null)
     {
         var psi = new ProcessStartInfo(exePath) { WorkingDirectory = workingDirectory, UseShellExecute = false };
         LinuxHostEnvironment.Restore(psi);
+        if (options.UseDiscreteGpu)
+            LinuxGpuOffload.ApplyOffloadEnvironment(psi, gpuOverride ?? LinuxGpuOffload.Detect());
         if (exePath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+        {
+            var extraCompatDirs = extraCompatDirsOverride
+                ?? (steamRootsOverride is null ? SystemCompatToolDirs() : []);
             ConfigureWindowsRunner(psi, exePath, options, steamRootsOverride ?? SteamRoots(),
-                pathEnvOverride ?? HostPath(), dataHomeOverride ?? LinuxDesktopEntry.DataHome, isExecutable ?? IsExecutableFile);
+                extraCompatDirs, pathEnvOverride ?? HostPath(), dataHomeOverride ?? LinuxDesktopEntry.DataHome,
+                isExecutable ?? IsExecutableFile);
+        }
         foreach (var arg in options.Args) psi.ArgumentList.Add(arg);
         LaunchProfileParser.ApplyEnvironment(psi, options);
         return psi;
     }
 
     private static void ConfigureWindowsRunner(ProcessStartInfo psi, string exePath, GameLaunchOptions options,
-        IEnumerable<string> steamRoots, string path, string dataHome, Func<string, bool> isExecutable)
+        IEnumerable<string> steamRoots, IEnumerable<string> extraCompatDirs, string path, string dataHome,
+        Func<string, bool> isExecutable)
     {
         var roots = steamRoots.ToArray();
         var libraries = SteamLibraries(roots);
@@ -204,7 +215,7 @@ public sealed class LinuxProcessLocale : IProcessLocale
         }
         else
         {
-            proton = ProtonCandidates(libraries, isExecutable).FirstOrDefault();
+            proton = ProtonCandidates(libraries, extraCompatDirs, isExecutable).FirstOrDefault();
         }
 
         var installKey = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
@@ -223,7 +234,7 @@ public sealed class LinuxProcessLocale : IProcessLocale
         }
         else if (proton is not null)
         {
-            var runtime = ResolveSteamRuntime(proton, libraries, isExecutable);
+            var runtime = TryResolveSteamRuntime(proton, libraries, isExecutable);
             psi.FileName = runtime ?? proton;
             psi.Environment["STEAM_COMPAT_DATA_PATH"] = prefix;
             psi.Environment["STEAM_COMPAT_INSTALL_PATH"] = psi.WorkingDirectory;
@@ -239,7 +250,7 @@ public sealed class LinuxProcessLocale : IProcessLocale
                 psi.ArgumentList.Add(proton);
             }
             var steam = roots.FirstOrDefault(Directory.Exists);
-            if (steam is not null) psi.Environment["STEAM_COMPAT_CLIENT_INSTALL_PATH"] = steam;
+            psi.Environment["STEAM_COMPAT_CLIENT_INSTALL_PATH"] = steam ?? prefix;
             psi.ArgumentList.Add(runtime is null ? "run" : "waitforexitandrun");
         }
         else
@@ -256,20 +267,25 @@ public sealed class LinuxProcessLocale : IProcessLocale
 
     public IReadOnlyList<CompatibilityTool> DiscoverCompatibilityTools(
         IEnumerable<string>? steamRootsOverride = null, string? pathEnvOverride = null,
-        Func<string, bool>? isExecutable = null)
+        Func<string, bool>? isExecutable = null, IEnumerable<string>? extraCompatDirsOverride = null)
     {
         isExecutable ??= IsExecutableFile;
         var libraries = SteamLibraries(steamRootsOverride ?? SteamRoots());
+        var extraCompatDirs = extraCompatDirsOverride
+            ?? (steamRootsOverride is null ? SystemCompatToolDirs() : []);
         var tools = new Dictionary<string, CompatibilityTool>(StringComparer.Ordinal);
-        foreach (var proton in ProtonCandidates(libraries, isExecutable))
+        foreach (var proton in ProtonCandidates(libraries, extraCompatDirs, isExecutable))
             AddTool(Path.GetFileName(Path.GetDirectoryName(proton))!, proton, CompatibilityToolKind.Proton);
         var path = pathEnvOverride ?? HostPath();
         foreach (var name in new[] { "wine64", "wine" })
             foreach (var wine in PathCandidates(name, path, isExecutable))
                 AddTool(name, wine, CompatibilityToolKind.Wine);
 
-        return tools.Values.OrderBy(tool => tool.Name, StringComparer.Ordinal)
-            .ThenBy(tool => tool.Path, StringComparer.Ordinal).ToArray();
+        return tools.Values
+            .OrderBy(tool => tool.Kind == CompatibilityToolKind.Proton ? 0 : 1)
+            .ThenBy(tool => tool.Name, StringComparer.Ordinal)
+            .ThenBy(tool => tool.Path, StringComparer.Ordinal)
+            .ToArray();
 
         void AddTool(string name, string executable, CompatibilityToolKind kind)
         {
@@ -314,10 +330,10 @@ public sealed class LinuxProcessLocale : IProcessLocale
         return null;
     }
 
-    private static string? ResolveSteamRuntime(string proton, IEnumerable<string> libraries, Func<string, bool> isExecutable)
+    private static string? TryResolveSteamRuntime(string proton, IEnumerable<string> libraries, Func<string, bool> isExecutable)
     {
         var required = ReadVdfField(Path.Combine(Path.GetDirectoryName(proton)!, "toolmanifest.vdf"), "require_tool_appid");
-        if (string.IsNullOrEmpty(required)) return null; // Older stand-alone Proton builds.
+        if (string.IsNullOrEmpty(required)) return null; // Stand-alone Proton build.
         if (required.All(char.IsAsciiDigit))
             foreach (var library in libraries)
             {
@@ -326,20 +342,63 @@ public sealed class LinuxProcessLocale : IProcessLocale
                 var entry = Path.Combine(library, "steamapps", "common", directory, "_v2-entry-point");
                 if (isExecutable(entry)) return entry;
             }
-        throw new LaunchConfigurationException("launcher.steamRuntimeMissing");
+        // ADR-037: if Steam Linux Runtime is not installed, fall back to direct host Proton execution
+        // (supports system/AUR builds like /usr/share/steam/compatibilitytools.d/proton-ge-bin).
+        return null;
     }
 
-    private static IEnumerable<string> ProtonCandidates(IEnumerable<string> libraries, Func<string, bool> isExecutable)
+    private static IEnumerable<string> ProtonCandidates(
+        IEnumerable<string> libraries, IEnumerable<string> extraCompatDirs, Func<string, bool> isExecutable)
     {
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        bool TryYield(string candidate)
+        {
+            if (!isExecutable(candidate)) return false;
+            try { return seen.Add(CanonicalPath(candidate)); }
+            catch (IOException) { return false; }
+            catch (UnauthorizedAccessException) { return false; }
+        }
+
+        // Prefer custom/GE Proton builds across Steam libraries and system compatibilitytools.d first.
         foreach (var root in libraries)
         {
-            foreach (var dir in ReadDirectories(Path.Combine(root, "compatibilitytools.d"), "*")
-                .Concat(ReadDirectories(Path.Combine(root, "steamapps", "common"), "Proton*")))
+            foreach (var dir in ReadDirectories(Path.Combine(root, "compatibilitytools.d"), "*"))
             {
                 var proton = Path.Combine(dir, "proton");
-                if (isExecutable(proton)) yield return proton;
+                if (TryYield(proton)) yield return proton;
             }
         }
+
+        foreach (var extra in extraCompatDirs)
+        {
+            if (string.IsNullOrWhiteSpace(extra) || !Directory.Exists(extra)) continue;
+            var direct = Path.Combine(extra, "proton");
+            if (TryYield(direct)) yield return direct;
+            foreach (var dir in ReadDirectories(extra, "*"))
+            {
+                var proton = Path.Combine(dir, "proton");
+                if (TryYield(proton)) yield return proton;
+            }
+        }
+
+        // Then standard Steam Proton builds in steamapps/common.
+        foreach (var root in libraries)
+        {
+            foreach (var dir in ReadDirectories(Path.Combine(root, "steamapps", "common"), "Proton*"))
+            {
+                var proton = Path.Combine(dir, "proton");
+                if (TryYield(proton)) yield return proton;
+            }
+        }
+    }
+
+    private static IEnumerable<string> SystemCompatToolDirs()
+    {
+        var extraEnv = Environment.GetEnvironmentVariable("STEAM_EXTRA_COMPAT_TOOLS_PATHS") ?? "";
+        foreach (var entry in extraEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            yield return entry;
+        yield return "/usr/share/steam/compatibilitytools.d";
+        yield return "/usr/local/share/steam/compatibilitytools.d";
     }
 
     private static IEnumerable<string> ReadDirectories(string path, string pattern)
@@ -387,8 +446,10 @@ public sealed class LinuxProcessLocale : IProcessLocale
         {
             Environment.GetEnvironmentVariable("STEAM_COMPAT_CLIENT_INSTALL_PATH") ?? "",
             Path.Combine(home, ".steam", "steam"),
+            Path.Combine(home, ".steam", "root"),
             Path.Combine(home, ".local", "share", "Steam"),
-            Path.Combine(home, ".var", "app", "com.valvesoftware.Steam", "data", "Steam")
+            Path.Combine(home, ".var", "app", "com.valvesoftware.Steam", "data", "Steam"),
+            Path.Combine(home, ".var", "app", "com.valvesoftware.Steam", ".local", "share", "Steam")
         }.Where(r => !string.IsNullOrWhiteSpace(r));
     }
 
