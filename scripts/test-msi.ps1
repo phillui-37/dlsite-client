@@ -3,7 +3,17 @@
 param([switch]$SkipIfInstalled)
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
-$package = Join-Path $root "artifacts\msi\DlsiteClient-0.1.2-win-x64.msi"
+$fsproj = Join-Path $root "src\DlsiteClient.App\DlsiteClient.App.fsproj"
+[xml]$fsprojXml = Get-Content -LiteralPath $fsproj -Raw
+$appVersion = ([string]($fsprojXml.Project.PropertyGroup.Version | Where-Object { $_ } | Select-Object -First 1)).Trim()
+if ($appVersion -notmatch '^((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?$') {
+    throw "Invalid <Version> '$appVersion' in $fsproj"
+}
+$expectedMsiVersion = $Matches[1]
+$package = Join-Path $root "artifacts\msi\DlsiteClient-$appVersion-win-x64.msi"
+if (-not (Test-Path -LiteralPath $package -PathType Leaf)) {
+    throw "Built MSI not found: $package"
+}
 $target = Join-Path $root "artifacts\msi-test-install"
 $logs = Join-Path $root "artifacts\msi-test-logs"
 New-Item -ItemType Directory -Force -Path $logs | Out-Null
@@ -19,10 +29,12 @@ function Get-MsiProperty([string]$prop) {
 }
 $product = Get-MsiProperty 'ProductCode'
 $upgrade = Get-MsiProperty 'UpgradeCode'
+$productVersion = Get-MsiProperty 'ProductVersion'
 $manufacturer = Get-MsiProperty 'Manufacturer'
 $arpIcon = Get-MsiProperty 'ARPPRODUCTICON'
 $arpNoModify = Get-MsiProperty 'ARPNOMODIFY'
 $arpUrl = Get-MsiProperty 'ARPURLINFOABOUT'
+if ($productVersion -ne $expectedMsiVersion) { throw "Unexpected MSI ProductVersion: $productVersion (expected $expectedMsiVersion)" }
 if ($manufacturer -ne 'Phil Lui') { throw "Unexpected MSI Manufacturer: $manufacturer" }
 if ($arpIcon -ne 'AppIcon.ico') { throw "Missing or wrong ARPPRODUCTICON: $arpIcon" }
 if ($arpNoModify -ne '1') { throw "Missing or wrong ARPNOMODIFY: $arpNoModify" }
@@ -32,7 +44,7 @@ $iconView = $db.OpenView("SELECT ``Name`` FROM ``Icon`` WHERE ``Name``='AppIcon.
 $iconRec = $iconView.Fetch()
 [void]$iconView.Close()
 if (-not $iconRec) { throw "Missing AppIcon.ico entry in MSI Icon table" }
-Write-Output "PASS MSI discoverability metadata (Manufacturer, ARPPRODUCTICON, ARPNOMODIFY, Icon)"
+Write-Output "PASS MSI metadata (ProductVersion=$productVersion, Manufacturer, ARPPRODUCTICON, ARPNOMODIFY, Icon)"
 [void][Runtime.InteropServices.Marshal]::ReleaseComObject($db)
 # ProductCode changes between builds; the family check also protects older installs.
 if (@($installer.RelatedProducts($upgrade)).Count -gt 0) {

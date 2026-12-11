@@ -14,15 +14,17 @@ Install:
 
 ```powershell
 .\scripts\publish-msi.ps1
-msiexec /i artifacts\msi\DlsiteClient-0.1.2-win-x64.msi
+msiexec /i artifacts\msi\DlsiteClient-<version>-win-x64.msi
 ```
+
+The version is derived automatically from `<Version>` in [`src/DlsiteClient.App/DlsiteClient.App.fsproj`](../src/DlsiteClient.App/DlsiteClient.App.fsproj) and must match the numeric `Major.Minor.Patch` `Version` in [`packaging/windows/Product.wxs`](../packaging/windows/Product.wxs) (enforced by [`scripts/check-release-version.py`](../scripts/check-release-version.py)). `publish-msi.ps1` clears stale `DlsiteClient-*-win-x64.{msi,wixpdb}` files in `artifacts/msi/` before building.
 
 The installer asks for the account scope. **Install for me** goes to `%LOCALAPPDATA%\Programs\DlsiteClient` and does not request UAC. **Install for all users** goes to `%ProgramFiles%\DlsiteClient` and requests UAC. A silent all-users install must already be elevated: `msiexec /i <msi> ALLUSERS=1`.
 
 ## Linux (M5)
 
 - **AppImage** is the target distribution format (single file, no root).
-- Script: [`scripts/publish-appimage.sh`](../scripts/publish-appimage.sh) — publishes `linux-x64` self-contained (or AOT when toolchain present), wraps with [`packaging/linux/AppRun`](../packaging/linux/AppRun) + desktop/icon metadata under `artifacts/appimage/`.
+- Script: [`scripts/publish-appimage.sh`](../scripts/publish-appimage.sh) — publishes `linux-x64` self-contained (or AOT when toolchain present), wraps with [`packaging/linux/AppRun`](../packaging/linux/AppRun) + desktop/icon metadata into `artifacts/appimage/DlsiteClient-<version>-linux-x64.AppImage` (version derived from `DlsiteClient.App.fsproj`), swapping atomically and cleaning other stale AppImage files.
 - Runtime deps: Avalonia native deps; a desktop Secret Service (KWallet or GNOME Keyring) for credential storage; Proton or Wine to run Windows game EXEs.
 - Protocol: `dlsite-client://play/{workno}` via user `.desktop` + `xdg-mime`.
 - Tracked under milestone M5 in [`MILESTONES.md`](MILESTONES.md).
@@ -54,15 +56,26 @@ Build the AppImage on Ubuntu 24.04 amd64. Install `libwebkit2gtk-4.1-0 glib-netw
 
 The runtime baseline is Ubuntu 24.04, not a promise of compatibility with older Linux releases. SteamOS runtime checks are in `docs/STEAMOS.md`.
 
-## GitHub Actions on self-hosted hosts
+## GitHub Actions on self-hosted `ai-infra` runners
 
-The `Local CI and release` workflow (`.github/workflows/ci.yml`) runs in parallel across three self-hosted hosts on `main` / `codex/release-*` pushes, `v*` tags, and manual `workflow_dispatch`. Because the repository is public, `pull_request` events from forks or unmerged branches do not execute on self-hosted runners.
+The `Local CI and release` workflow (`.github/workflows/ci.yml`) runs entirely on the self-hosted `ai-infra` runners (zero GitHub-hosted minutes) on `main` / `codex/release-*` pushes, `v*` tags, and manual `workflow_dispatch`. Because the repository is public, `pull_request` events from forks or unmerged branches do not execute on self-hosted runners.
 
-All three jobs provision the .NET SDK pinned in `global.json` under `${{ runner.temp }}/dotnet`. GitHub runner credentials and host unit files stay outside this repository.
+All .NET build/test jobs provision the SDK pinned in `global.json` under `${{ runner.temp }}/dotnet`. GitHub runner credentials and host unit files stay outside this repository.
 
-1. **Windows (`[self-hosted, Windows, X64, dlsite-build]`)**: Runs on the Windows workstation (`D:/actions-runner/dlsite-client`, started at account sign-in). Executes `lint_contract_tests.py`, `sdk_contract_tests.py`, `script_contract_tests.py`, `DlsiteClient.RegressionTests`, `DlsiteClient.LibraryUiTests`, `scripts/publish-msi.ps1` (Native AOT + WiX 7 MSI), and `scripts/test-msi.ps1 -SkipIfInstalled`, then uploads `windows-msi` and `installer-check-logs` with 14-day retention.
-2. **Linux (`[self-hosted, Linux, X64, xps, linux-x64, dlsite-appimage]`)**: Runs on the XPS 15 Linux host (`xps-dlsite-client`, `systemd --user` unit `gh-runner-dlsite-client.service`). Executes inside rootless Podman image `localhost/ci-dlsite-ubuntu2404:latest` (`ubuntu:24.04` with WebKitGTK 4.1, `7zip`, `xdg-utils`, `squashfs-tools`, and packaging dependencies) with `--userns=keep-id`, `/opt/dotnet:ro`, and persistent `dlsite-nuget-cache` volume. Runs all contract checks, `DlsiteClient.RegressionTests`, `DlsiteClient.LibraryUiTests`, `scripts/publish-appimage.sh`, and AppImage extraction/WebKit verification in `/tmp/appimage-check`, then uploads `linux-appimage` with 14-day retention. SteamOS Gaming Mode validation remains a separate check (`docs/STEAMOS.md`).
-3. **macOS (`[self-hosted, macOS, ARM64, mbp, macos-arm64]`)**: Runs on the MacBook Pro (`mbp-dlsite-client`, system `LaunchDaemon` `com.phil.gh-runner.dlsite-client`). Uses Homebrew `7zz` (`/opt/homebrew/bin`) alongside the `global.json` SDK to run contract checks, `DlsiteClient.RegressionTests`, and `DlsiteClient.LibraryUiTests`. Can be skipped on manual `workflow_dispatch` via `skip_macos=true`.
-4. **Release (`tags: v*`)**: Depends on `[windows, linux]` and publishes `windows-msi`, `linux-appimage`, and `SHA256SUMS.txt` to the GitHub Release.
+1. **Version gate (`verify-version`, `[self-hosted, Linux, X64, xps, linux-x64, dlsite-appimage]`)**: Runs `scripts/check-release-version.py` on the XPS runner before any build starts. Validates strict SemVer in `DlsiteClient.App.fsproj`, Windows Installer numeric core parity (`0..255.0..255.0..65535`) in `Product.wxs`, and—on `refs/tags/v*`—exact equality between the tag and `<Version>`. Exports `app_version`, `msi_version`, `is_prerelease`, `msi_filename`, and `appimage_filename` to downstream jobs.
+2. **Windows (`[self-hosted, Windows, X64, dlsite-build]`)**: Runs on the Windows workstation (`D:/actions-runner/dlsite-client`, started at account sign-in). Executes `lint_contract_tests.py`, `sdk_contract_tests.py`, `script_contract_tests.py`, `DlsiteClient.RegressionTests`, `DlsiteClient.LibraryUiTests`, `scripts/publish-msi.ps1` (Native AOT + WiX 7 MSI), and `scripts/test-msi.ps1 -SkipIfInstalled` (verifying `ProductVersion` and ARP metadata), then uploads the exact versioned MSI (`windows-msi`) and `installer-check-logs` with 14-day retention.
+3. **Linux (`[self-hosted, Linux, X64, xps, linux-x64, dlsite-appimage]`)**: Runs on the XPS 15 Linux host (`xps-dlsite-client`, `systemd --user` unit `gh-runner-dlsite-client.service`). Executes inside rootless Podman image `localhost/ci-dlsite-ubuntu2404:latest` (`ubuntu:24.04` with WebKitGTK 4.1, `7zip`, `xdg-utils`, `squashfs-tools`, and packaging dependencies) with `--userns=keep-id`, `/opt/dotnet:ro`, and persistent `dlsite-nuget-cache` volume. Runs all contract checks, `DlsiteClient.RegressionTests`, `DlsiteClient.LibraryUiTests`, `scripts/publish-appimage.sh`, and AppImage extraction/locale/WebKit verification in `/tmp/appimage-check`, then uploads the exact versioned AppImage (`linux-appimage`) with 14-day retention. SteamOS Gaming Mode validation remains a separate hardware check (`docs/STEAMOS.md`).
+4. **macOS (`[self-hosted, macOS, ARM64, mbp, macos-arm64]`)**: Runs on the MacBook Pro (`mbp-dlsite-client`, system `LaunchDaemon` `com.phil.gh-runner.dlsite-client`). Uses Homebrew `7zz` (`/opt/homebrew/bin`) alongside the `global.json` SDK to run contract checks, `DlsiteClient.RegressionTests`, and `DlsiteClient.LibraryUiTests`. Can be skipped on manual `workflow_dispatch` via `skip_macos=true`.
+5. **Release (`tags: v*`, `[self-hosted, Windows, X64, dlsite-build]`)**: Depends on `[verify-version, windows, linux]`. Wipes `release-assets/` before downloading `windows-msi` and `linux-appimage`, verifies the exact two expected non-empty binaries, writes a sorted UTF-8 (no BOM) LF `SHA256SUMS.txt` compatible with Linux `sha256sum -c`, and publishes via `gh release`:
+   - Tags containing a SemVer prerelease suffix (e.g. `v1.0.0-rc.1`) pass `--prerelease` so `/releases/latest` and `AppUpdateService` ignore release candidates.
+   - If a draft release already exists for the tag (for curated release notes), assets are uploaded to the draft with `--clobber` without auto-publishing.
+   - If a non-draft release already exists for the tag, the job fails rather than mutating published release assets.
+   - Cleans `release-assets/` in an `always()` step afterward.
+
+### Cutting a release (e.g. `v1.0.0`)
+
+1. Bump `<Version>` in `src/DlsiteClient.App/DlsiteClient.App.fsproj` and numeric `Version` in `packaging/windows/Product.wxs` (run `python scripts/check-release-version.py --tag v1.0.0` locally to confirm).
+2. Merge via PR and wait for the `main` CI run on all `ai-infra` runners to pass; download `windows-msi` and `linux-appimage` artifacts from that run for real-hardware verification.
+3. Once real-hardware checks pass, push the annotated/signed tag `v1.0.0` (or pre-create a draft `v1.0.0` release with curated notes, then push tag `v1.0.0`) to trigger the `release` job.
 
 MSI checks enumerate the package's entire UpgradeCode family before installation. Manual execution refuses a host with a related installed or advertised product. CI uses `-SkipIfInstalled` and records a notice instead of upgrading a personal installation. Use a clean account or VM to run maintenance checks in that case. The initial release validation on this PC ran the maintenance checks with no related product installed.

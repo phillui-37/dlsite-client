@@ -64,7 +64,7 @@ LauncherService owns Preparing / Starting / Running / Failed state and emits Cha
 
 ## Local CI runners
 
-GitHub Actions uses a Windows runner on the build PC and a Linux runner inside its VMware SteamOS VM. AppImage packaging uses an Ubuntu 24.04 chroot in that VM. The Windows job starts the prepared VM and its runner through the existing serial command agent. Each runner uses a separate checkout. Tag releases run only after both jobs pass.
+GitHub Actions runs exclusively on the self-hosted `ai-infra` runners: Windows workstation (`dlsite-build`), XPS 15 Linux host (`xps`, rootless Podman Ubuntu 24.04 container `localhost/ci-dlsite-ubuntu2404:latest`), and MacBook Pro (`mbp`, ARM64 cross-platform test runner). `verify-version` validates manifest/tag SemVer parity on XPS before platform jobs start. Tag releases (`refs/tags/v*`) run on `dlsite-build` only after `verify-version`, `windows`, and `linux` succeed, emitting versioned MSI + AppImage binaries and a UTF-8 no-BOM LF `SHA256SUMS.txt`.
 
 Tag queries reuse an in-memory per-work parsed set keyed by the current tags JSON. The library view coalesces service notifications on a 100 ms dispatcher timer and limits tag-choice controls to batches of 60; searching still covers all cached tags.
 
