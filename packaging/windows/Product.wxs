@@ -4,7 +4,7 @@
   <Package
     Name="DLsite Client"
     Manufacturer="Phil Lui"
-    Version="0.1.2"
+    Version="0.9.0"
     UpgradeCode="A7C3E2B1-5D4F-4A8E-9C21-0F6B8D3E1A42"
     Scope="perUserOrMachine"
     Compressed="yes"
