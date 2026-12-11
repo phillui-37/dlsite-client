@@ -173,6 +173,7 @@ let build (_args: string[]) : AppServices =
     let localesDir =
         let candidates =
             [ Path.Combine(AppContext.BaseDirectory, "locales")
+              Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "Resources", "locales"))
               Path.GetFullPath(Path.Combine(Directory.GetCurrentDirectory(), "locales"))
               Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "locales")) ]
         candidates |> List.tryFind Directory.Exists |> Option.defaultValue (Path.Combine(AppContext.BaseDirectory, "locales"))

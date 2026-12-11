@@ -202,13 +202,14 @@ jobs:
           test -L "${MOUNT_DIR}/Applications"
           test -f "${APP}/Contents/Info.plist"
           test -x "${APP}/Contents/MacOS/DlsiteClient.App"
-          test -x "${APP}/Contents/MacOS/tools/7zz"
-          test -f "${APP}/Contents/MacOS/locales/ja.json"
-          test -f "${APP}/Contents/MacOS/locales/zh-TW.json"
+          test -x "${APP}/Contents/MacOS/7zz"
+          test -z "$(find "${APP}/Contents/MacOS" -name '*.dll')"
+          test -f "${APP}/Contents/Resources/locales/ja.json"
+          test -f "${APP}/Contents/Resources/locales/zh-TW.json"
           test -f "${APP}/Contents/Resources/dlsite-client.icns"
           plutil -lint "${APP}/Contents/Info.plist"
           codesign --verify --deep --strict "${APP}"
-          "${APP}/Contents/MacOS/tools/7zz" i | head -n 2
+          "${APP}/Contents/MacOS/7zz" i | head -n 2
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: macos-dmg

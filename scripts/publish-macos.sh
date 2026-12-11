@@ -44,17 +44,24 @@ if [[ "${SKIP_PUBLISH}" != "true" ]]; then
     --self-contained true \
     -p:PublishAot=false \
     -p:PublishTrimmed=true \
-    -p:PublishSingleFile=false \
+    -p:PublishSingleFile=true \
+    -p:IncludeNativeLibrariesForSelfExtract=false \
+    -p:DebugType=none \
+    -p:DebugSymbols=false \
     -o "${OUT}")
 fi
 test -f "${OUT}/DlsiteClient.App"
 
 echo "==> Stage ${APP_BUNDLE}"
 rm -rf "${APP_BUNDLE}" "${DMG_STAGE}" "${ICONSET_DIR}"
-mkdir -p "${APP_BUNDLE}/Contents/MacOS/tools" "${APP_BUNDLE}/Contents/Resources"
-cp -a "${OUT}/." "${APP_BUNDLE}/Contents/MacOS/"
+mkdir -p "${APP_BUNDLE}/Contents/MacOS" "${APP_BUNDLE}/Contents/Resources/locales"
+cp "${OUT}/DlsiteClient.App" "${APP_BUNDLE}/Contents/MacOS/DlsiteClient.App"
 chmod +x "${APP_BUNDLE}/Contents/MacOS/DlsiteClient.App"
-cp "${ROOT}/packaging/assets/dlsite-client.png" "${APP_BUNDLE}/Contents/MacOS/dlsite-client.png"
+while IFS= read -r -d '' dylib; do
+  cp -a "${dylib}" "${APP_BUNDLE}/Contents/MacOS/"
+done < <(find "${OUT}" -maxdepth 1 -type f -name '*.dylib' -print0)
+cp -a "${OUT}/locales/." "${APP_BUNDLE}/Contents/Resources/locales/"
+cp "${ROOT}/packaging/assets/dlsite-client.png" "${APP_BUNDLE}/Contents/Resources/dlsite-client.png"
 
 # Bundle the official universal macOS 7-Zip binary so archive extraction works without Homebrew.
 SEVEN_VERSION="26.06"
@@ -68,8 +75,8 @@ if [[ ! -f "${SEVEN_ARCHIVE}" ]]; then
 fi
 echo "b6f17920b4240940461dac8ef4009891881ac44d2a5ead625ede2ec8472185dd  ${SEVEN_ARCHIVE}" | shasum -a 256 -c -s
 tar -xf "${SEVEN_ARCHIVE}" -C "${SEVEN_DIR}"
-cp "${SEVEN_DIR}/7zz" "${APP_BUNDLE}/Contents/MacOS/tools/7zz"
-chmod +x "${APP_BUNDLE}/Contents/MacOS/tools/7zz"
+cp "${SEVEN_DIR}/7zz" "${APP_BUNDLE}/Contents/MacOS/7zz"
+chmod +x "${APP_BUNDLE}/Contents/MacOS/7zz"
 cp "${SEVEN_DIR}/License.txt" "${APP_BUNDLE}/Contents/Resources/7zip-License.txt"
 
 echo "==> Build application icon (.icns)"

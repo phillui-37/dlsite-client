@@ -32,7 +32,7 @@ The installer asks for the account scope. **Install for me** goes to `%LOCALAPPD
 ## macOS (Apple Silicon)
 
 - **DMG (`.app` bundle)** is the target distribution format (`osx-arm64`).
-- Script: [`scripts/publish-macos.sh`](../scripts/publish-macos.sh) — publishes `osx-arm64` self-contained (`net11.0`, trimmed), bundles official 7-Zip `26.06` (`7z2606-mac.tar.xz`, SHA-256 verified, `tools/7zz` + `License.txt`), generates `dlsite-client.icns` from `packaging/assets/dlsite-client.png` (`sips` + `iconutil`), writes `Info.plist` (with `dlsite-client://` URL scheme), ad-hoc signs with `codesign`, and wraps `artifacts/macos/DlsiteClient-<version>-macos-arm64.dmg` with an `/Applications` drag link via `hdiutil`.
+- Script: [`scripts/publish-macos.sh`](../scripts/publish-macos.sh) — publishes `osx-arm64` self-contained single-file (`net11.0`, trimmed, native `.dylib`s alongside `DlsiteClient.App` so `Contents/MacOS/` holds only Mach-O binaries), bundles official 7-Zip `26.06` (`7z2606-mac.tar.xz`, SHA-256 verified, `Contents/MacOS/7zz` + `Contents/Resources/7zip-License.txt`), places `locales/` and `dlsite-client.icns` (generated from `packaging/assets/dlsite-client.png` via `sips` + `iconutil`) in `Contents/Resources/`, writes `Info.plist` (with `dlsite-client://` URL scheme), ad-hoc signs bottom-up with `codesign` (`codesign --verify --deep --strict`), and wraps `artifacts/macos/DlsiteClient-<version>-macos-arm64.dmg` with an `/Applications` drag link via `hdiutil`.
 - Runtime deps: macOS Keychain for credential storage; native macOS apps and OS default media handlers work out of the box; Wine / CrossOver / Whisky is optional for Windows `.exe` works.
 - Note: builds are ad-hoc signed (not notarized with Apple Developer ID). On first launch after downloading from GitHub Releases, clear quarantine (`xattr -dr com.apple.quarantine "/Applications/DLsite Client.app"`) or allow in System Settings → Privacy & Security.
 
@@ -82,7 +82,7 @@ All .NET build/test jobs provision the SDK pinned in `global.json` under `${{ ru
 ### Cutting a release (e.g. `v1.0.0`)
 
 1. Bump `<Version>` in `src/DlsiteClient.App/DlsiteClient.App.fsproj` and numeric `Version` in `packaging/windows/Product.wxs` (run `python scripts/check-release-version.py --tag v1.0.0` locally to confirm).
-2. Merge via PR and wait for the `main` CI run on all `ai-infra` runners to pass; download `windows-msi` and `linux-appimage` artifacts from that run for real-hardware verification.
+2. Merge via PR and wait for the `main` CI run on all `ai-infra` runners to pass; download `windows-msi`, `linux-appimage`, and `macos-dmg` artifacts from that run for real-hardware verification.
 3. Once real-hardware checks pass, push the annotated/signed tag `v1.0.0` (or pre-create a draft `v1.0.0` release with curated notes, then push tag `v1.0.0`) to trigger the `release` job.
 
 MSI checks enumerate the package's entire UpgradeCode family before installation. Manual execution refuses a host with a related installed or advertised product. CI uses `-SkipIfInstalled` and records a notice instead of upgrading a personal installation. Use a clean account or VM to run maintenance checks in that case. The initial release validation on this PC ran the maintenance checks with no related product installed.
