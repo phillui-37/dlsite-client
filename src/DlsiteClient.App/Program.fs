@@ -6,6 +6,7 @@ open System.IO
 open System.Runtime.InteropServices
 open System.Threading
 open Avalonia
+open Avalonia.Media
 open DlsiteClient.Core.Services
 open DlsiteClient.App.Services
 
@@ -49,12 +50,36 @@ module Program =
                 if not (isNull p) then p.WaitForExit(15_000) |> ignore
             with _ -> ()
 
+    let internal createFontManagerOptions (isMacOS: bool) (locale: string | null) : FontManagerOptions option =
+        if not isMacOS then
+            None
+        else
+            let normalizedLocale =
+                match Option.ofObj locale with
+                | Some value -> value.Trim()
+                | None -> ""
+            let families =
+                match normalizedLocale with
+                | "zh-TW" | "zh_TW" | "zh-Hant" ->
+                    [| "PingFang TC"; "Hiragino Sans"; "PingFang SC" |]
+                | _ ->
+                    [| "Hiragino Sans"; "PingFang TC"; "PingFang SC" |]
+            let fallbacks =
+                families |> Array.map (fun family -> FontFallback(FontFamily = FontFamily(family)))
+            Some (FontManagerOptions(FontFallbacks = (fallbacks :> System.Collections.Generic.IReadOnlyList<FontFallback>)))
+
+    let internal configurePlatformFonts (locale: string | null) (builder: AppBuilder) : AppBuilder =
+        match createFontManagerOptions (OperatingSystem.IsMacOS()) locale with
+        | Some options -> builder.With(options)
+        | None -> builder
+
     let private startDesktop (svc: AppServices) argv =
         AppDomain.CurrentDomain.UnhandledException.Add(fun args ->
             let ex = args.ExceptionObject :?> Exception
             showFatal "DLsite Client" ("Unhandled: " + ex.ToString()))
 
         let builder = AppBuilder.Configure<App>()
+        configurePlatformFonts svc.Settings.Current.UiLocale builder |> ignore
         if OperatingSystem.IsLinux() &&
            (not (Directory.Exists "/dev/dri") ||
             Directory.GetFiles("/dev/dri", "renderD*").Length = 0) then

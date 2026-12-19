@@ -84,7 +84,7 @@ if args.Length = 3 && args.[1] = "--delayed-open-exit" then
     Environment.Exit(int args.[2])
 
 let screenshotDirectory = Environment.GetEnvironmentVariable("DLSITE_UI_SCREENSHOTS")
-AppBuilder.Configure<App>().UseSkia().WithInterFont().UseHeadless(AvaloniaHeadlessPlatformOptions(UseHeadlessDrawing = false)).SetupWithoutStarting() |> ignore
+AppBuilder.Configure<App>().UseSkia().WithInterFont() |> Program.configurePlatformFonts "ja" |> fun b -> b.UseHeadless(AvaloniaHeadlessPlatformOptions(UseHeadlessDrawing = false)).SetupWithoutStarting() |> ignore
 let root = Path.Combine(Path.GetTempPath(), "dlsite-library-ui-" + Guid.NewGuid().ToString("N"))
 Directory.CreateDirectory root |> ignore
 let paths =
@@ -2931,6 +2931,67 @@ let checkDiscreteGpuUi () =
         Localization.globalI18n.Load(originalLocale, localeDir)
 
 checkDiscreteGpuUi ()
+
+let checkMacOsFontFallback () =
+    assertUi (Program.createFontManagerOptions false "ja" |> Option.isNone) "Non-macOS ja returns None for FontManagerOptions"
+    assertUi (Program.createFontManagerOptions false "zh-TW" |> Option.isNone) "Non-macOS zh-TW returns None for FontManagerOptions"
+
+    let fallbackNames (opts: Avalonia.Media.FontManagerOptions) =
+        opts.FontFallbacks
+        |> Seq.map (fun fb -> fb.FontFamily.Name)
+        |> Seq.toList
+
+    match Program.createFontManagerOptions true "ja" with
+    | Some opts ->
+        assertUi (isNull opts.DefaultFamilyName) "macOS ja FontManagerOptions preserves default Latin family"
+        assertUi (fallbackNames opts = [ "Hiragino Sans"; "PingFang TC"; "PingFang SC" ]) "macOS ja FontFallbacks prioritizes Hiragino Sans"
+    | None -> assertUi false "macOS ja expected Some FontManagerOptions"
+
+    for twLocale in [ "zh-TW"; "zh_TW"; "zh-Hant" ] do
+        match Program.createFontManagerOptions true twLocale with
+        | Some opts ->
+            assertUi (isNull opts.DefaultFamilyName) ("macOS " + twLocale + " FontManagerOptions preserves default Latin family")
+            assertUi (fallbackNames opts = [ "PingFang TC"; "Hiragino Sans"; "PingFang SC" ]) ("macOS " + twLocale + " FontFallbacks prioritizes PingFang TC")
+        | None -> assertUi false ("macOS " + twLocale + " expected Some FontManagerOptions")
+
+    match Program.createFontManagerOptions true null with
+    | Some opts ->
+        assertUi (fallbackNames opts = [ "Hiragino Sans"; "PingFang TC"; "PingFang SC" ]) "macOS null locale defaults to Hiragino Sans first"
+    | None -> assertUi false "macOS null locale expected Some FontManagerOptions"
+
+    let fm = Avalonia.Media.FontManager.Current
+    let culture = Globalization.CultureInfo.CurrentUICulture
+    let resolveChar (ch: char) (weight: Avalonia.Media.FontWeight) =
+        let matched, tf = fm.TryMatchCharacter(int ch, Avalonia.Media.FontStyle.Normal, weight, Avalonia.Media.FontStretch.Normal, Avalonia.Media.FontFamily.Default, culture)
+        if not matched then None
+        else
+            let gotGt, gt = fm.TryGetGlyphTypeface(tf)
+            if gotGt then Some gt else None
+
+    let semiBoldRa = resolveChar 'ラ' Avalonia.Media.FontWeight.SemiBold
+    let boldRa = resolveChar 'ラ' Avalonia.Media.FontWeight.Bold
+
+    if OperatingSystem.IsMacOS() then
+        match semiBoldRa, boldRa with
+        | Some semiGt, Some boldGt ->
+            assertUi (int semiGt.Weight >= int Avalonia.Media.FontWeight.Medium) "macOS SemiBold Katakana resolves to Medium (W5) or heavier"
+            assertUi (int boldGt.Weight >= int Avalonia.Media.FontWeight.SemiBold) "macOS Bold Katakana resolves to SemiBold (W6) or heavier"
+            assertUi (int boldGt.Weight >= int semiGt.Weight) "macOS Bold Katakana is at least as heavy as SemiBold"
+        | _ -> assertUi false "macOS SemiBold/Bold Katakana did not resolve a GlyphTypeface"
+
+    for ch in [ 'ナ'; 'シ'; '【'; 'で'; '修' ] do
+        match resolveChar ch Avalonia.Media.FontWeight.Normal with
+        | Some gt ->
+            assertUi (int gt.Weight < int Avalonia.Media.FontWeight.SemiBold && (gt.FontSimulations &&& Avalonia.Media.FontSimulations.Bold) = Avalonia.Media.FontSimulations.None)
+                ("Normal weight probe '" + string ch + "' resolves below SemiBold without synthetic bold")
+            if OperatingSystem.IsMacOS() then
+                let semiWeight = semiBoldRa |> Option.map (fun s -> int s.Weight) |> Option.defaultValue (int Avalonia.Media.FontWeight.Medium)
+                assertUi (int gt.Weight < semiWeight) ("macOS Normal probe '" + string ch + "' is lighter than SemiBold Katakana")
+        | None ->
+            if OperatingSystem.IsMacOS() then
+                assertUi false ("macOS Normal probe '" + string ch + "' failed to resolve a GlyphTypeface")
+
+checkMacOsFontFallback ()
 
 Dialogs.setDefaultOwner None
 Dialogs.pickFolderOverride <- None
